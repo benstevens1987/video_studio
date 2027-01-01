@@ -203,3 +203,105 @@ test("reject warning: failed clips aren't counted as example clips", () => {
   shot.videos.push(clip("v3", "a"));
   assert.match(L.rejectImageWarning(shot, shot.images[0]), /1 example clip\b/);
 });
+
+// Fixes after testing the first screens (task 08b) ----------------------------------------------------
+test("08b-1: a short description names the video but never fills in the product", () => {
+  const body = L.newProjectBody("A red fox exploring a snowy city at night", { aspect_ratio: "16:9", duration_seconds: 15 });
+  assert.equal(body.name, "A red fox exploring a snowy city at night");
+  assert.equal(body.brief.description, "A red fox exploring a snowy city at night");
+  assert.ok(!("product" in body.brief), "product must not come from the description");
+  assert.ok(!("video_type" in body.brief), "left to the studio's guess when not chosen");
+  for (const text of ["Aurora cold brew", "A shoe.", "x".repeat(200), "One line\nand more"]) {
+    assert.ok(!("product" in L.newProjectBody(text).brief), text);
+  }
+  assert.equal(L.newProjectBody("A long description of a quiet morning in the hills with a dog").name, "A long description of a quiet…");
+  assert.equal(L.newProjectBody("A fox", { video_type: "short_film" }).brief.video_type, "short_film");
+});
+
+test("08b-5: an old cancel watch is never written back after new clips were asked for", () => {
+  const planning = project({ images: [img("a")], videos: [clip("v1", "a", { status: "running" })] }, { busy: { action: "video_prompts" } });
+  const watch = { ...L.planCancelClips(planning, []).watch, id: "w1" };
+  // While the cancels were being sent, the person asked for new clips: the watch was dropped.
+  assert.deepEqual(L.watchAfterCancel(null, watch, ["v4"], false), { write: false });
+  assert.deepEqual(L.watchAfterCancel(null, watch, ["v4"], true), { write: false });
+  // ...or replaced by a newer "Cancel clips" watch: leave that one alone.
+  assert.deepEqual(L.watchAfterCancel({ id: "w2", known: ["v1"] }, watch, ["v4"], true), { write: false });
+  // Still the same watch (or the same one, sealed for the old planning): add what was cancelled.
+  const sealed = L.watchOnNewClipRequest(planning, watch);
+  const next = L.watchAfterCancel(sealed, watch, ["v4"], false);
+  assert.equal(next.write, true);
+  assert.deepEqual(next.value.known.sort(), ["v1", "v4"]);
+  assert.equal(next.value.sealed, true, "a sealed watch stays sealed");
+  assert.deepEqual(L.watchAfterCancel(watch, watch, ["v4"], true), { write: true, value: null });
+  assert.deepEqual(L.watchAfterCancel(watch, watch, [], false), { write: false });
+  // Watches saved before ids existed still match themselves.
+  const old = { known: ["v1"] };
+  assert.equal(L.watchAfterCancel({ known: ["v1"] }, old, ["v2"], false).write, true);
+});
+
+test("08b-6: Make example clips includes an approved image whose clips all failed", () => {
+  const shot = project({
+    images: [img("a", { favorite: true }), img("b", { favorite: true }), img("c", { favorite: true }), img("d", { favorite: true })],
+    videos: [clip("v1", "a", { status: "failed" }), clip("v2", "a", { status: "cancelled" }), clip("v3", "b"), clip("v4", "c", { status: "queued" })],
+  }).shots[0];
+  const need = L.imagesNeedingClips(shot, shot.images, [{ t: "clips", image: "d" }]);
+  assert.deepEqual(need.map((c) => c.id), ["a"], "a: only failed/cancelled clips · b: done · c: on the way · d: already waiting");
+  // The same rule as clipsMadeFrom.
+  for (const c of shot.images) {
+    assert.equal(L.imagesNeedingClips(shot, [c], []).length === 1, L.clipsMadeFrom(shot, c.id).length === 0, c.id);
+  }
+});
+
+test("08b-7: starting the image round never calls itself again when it sends nothing", async () => {
+  const sendNothing = () => { throw new Error("nothing should be sent"); };
+  // Concept chosen, but it isn't in the list and there are no shots: nothing can be sent.
+  const stuck = project({}, { concepts: [], concept_id: "gone", shots: [] });
+  assert.equal(L.setupAction(stuck), "start", "the screen would start it by itself…");
+  const out = await L.runBootstrap(stuck, { send: sendNothing });
+  assert.deepEqual(out.sent, []);
+  assert.ok(out.stuck, "…so the runner records why it's stuck");
+  assert.equal(L.setupAction(out.p, { failure: { message: out.stuck } }), "blocked", "and it isn't started again by itself");
+  // One concept without an id: nothing can be chosen, nothing is sent.
+  const noId = project({}, { concept_id: null, shots: [], concepts: [{ title: "x" }] });
+  const out2 = await L.runBootstrap(noId, { send: sendNothing });
+  assert.deepEqual(out2.sent, []);
+  assert.ok(out2.stuck);
+
+  // A server that accepts everything but changes nothing: each request is sent once, then it stops.
+  const calls = [];
+  const fresh = project({}, { concept_id: null, shots: [], concepts: [] });
+  const echo = async (m, path) => { calls.push(path); if (calls.length > 10) throw new Error("loop"); return fresh; };
+  await assert.rejects(L.runBootstrap(fresh, { send: echo }), /couldn't be saved/);
+  assert.equal(calls.length, 1);
+  const chosen = project({}, { shots: [] });
+  calls.length = 0;
+  const out3 = await L.runBootstrap(chosen, { send: async (m, path) => { calls.push(path); return chosen; } });
+  assert.deepEqual(calls, ["/api/projects/p1/concepts/k1/select"], "shots gone: choosing the concept again, once");
+  assert.ok(out3.stuck);
+
+  // The normal path: concept from the description, choose it, start the images; then nothing left.
+  let cur = project({}, { concept_id: null, shots: [], concepts: [] });
+  calls.length = 0;
+  const server = async (m, path) => {
+    calls.push(path);
+    if (path.endsWith("/concepts/custom")) cur = { ...cur, concepts: [{ id: "k9" }] };
+    else if (path.endsWith("/select")) cur = { ...cur, concept_id: "k9", shots: project().shots };
+    else cur = { ...cur, busy: { action: "image_prompts" } };
+    return cur;
+  };
+  const ok = await L.runBootstrap(cur, { send: server });
+  assert.deepEqual(calls, ["/api/projects/p1/concepts/custom", "/api/projects/p1/concepts/k9/select", "/api/projects/p1/shots/s1/images"]);
+  assert.equal(ok.stuck, null);
+  assert.equal(L.setupAction(ok.p), "wait");
+  assert.deepEqual(L.bootstrapStep(project({ images: [img("a")] })), { done: true });
+});
+
+test("08b-4: errors are shown in plain words", () => {
+  assert.match(L.plainError("ComfyUI error: MPS backend out of memory (MPS allocated: 30 GB)"), /ran out of memory/);
+  assert.match(L.plainError("Can't reach ComfyUI at http://127.0.0.1:8188 (<urlopen error [Errno 61] Connection refused>). Is it running?"), /Couldn't reach ComfyUI/);
+  assert.equal(L.plainError(""), "Something went wrong while making it.");
+  assert.equal(L.plainError("Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: the seed is too big"), "the seed is too big");
+  const long = L.plainError("ComfyUI error: " + "a".repeat(600));
+  assert.ok(long.length <= 200 && long.startsWith("ComfyUI stopped: "), long);
+  assert.equal(L.plainError("FLUX.1 schnell isn't installed."), "FLUX.1 schnell isn't installed.", "plain messages stay as they are");
+});
