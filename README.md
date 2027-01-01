@@ -1,12 +1,13 @@
 # Video Studio
 
-A local ad studio for your Mac. You describe a product, and it makes professional-looking
-**advert images and short video clips**, keeping costs down:
+A local video studio for your Mac. You describe a video in plain words (an advert, a short
+film, a music video, an explainer, a documentary piece, a social clip...) and it plans it and
+makes professional-looking **stills and short video shots**, keeping costs down:
 
 - **A frontier AI (Claude) is the creative director.** It reads your brief and references,
   pitches concepts with shot lists, writes a tailored prompt for every model, reviews the
-  results with vision, writes motion direction and ad copy. That's a handful of small API
-  calls per ad (typically **$0.20–0.60** with Claude Opus 5, less with Sonnet).
+  results with vision, writes motion direction and (for adverts) ad copy, all worded
+  for the kind of video you asked for. That's a handful of small API calls per video (typically **$0.20–0.60** with Claude Opus 5, less with Sonnet).
 - **Open-source models in ComfyUI do the rendering**, free and on your own machine.
 
 ```
@@ -19,15 +20,20 @@ A local ad studio for your Mac. You describe a product, and it makes professiona
  Director writes motion prompts ──► 4 video models animate it (~3 s each) ──► you pick a clip
         │
         ▼
- Ad copy (headline, CTA, caption, voiceover) ──► export: clips + end card as one MP4
+ Optional copy (headline, CTA, caption, voiceover) ──► export: clips (+ end card) as one MP4
 ```
+
+Concepts get enough shots to fill the length you ask for at the clip length setting: a 30 s
+short film at 3 s clips is planned as 10 shots. Adverts also get an end card and ad copy by
+default; for other kinds of video both are optional and off by default.
 
 Everything is planned around a **MacBook Pro M1 Max** (Apple silicon, Metal/MPS, unified memory).
 
 ## What's included
 
-- **Creative flow**: brief wizard (product, message, audience, tone, platform presets that
-  set the aspect ratio, brand kit with colours/tagline/CTA/logo) → director concepts (or
+- **Creative flow**: brief wizard (a plain description and the kind of video, length, tone,
+  platform presets that set the aspect ratio; for adverts also product, message, audience and a
+  brand kit with colours/tagline/CTA/logo) → director concepts (or
   write your own) → multi-shot storyboard → image round → video round → copy → export.
 - **Reference uploads** (from the first version): drag-and-drop, paste or browse images/videos,
   or paste links (YouTube, Vimeo, TikTok, Loom, web pages). Tag each one (product, style,
@@ -41,7 +47,7 @@ Everything is planned around a **MacBook Pro M1 Max** (Apple silicon, Metal/MPS,
   result), prompt editing, favourites, 2× upscale, and automatic director scoring plus a pick.
 - **Video round**: 3-second image-to-video clips from LTX-Video (distilled + full),
   Wan 2.2 5B and Stable Video Diffusion (Wan 2.1 14B optional), each with its own motion prompt.
-- **Finish**: ad copy, end card, and ffmpeg export that stitches the chosen shots into one MP4.
+- **Finish**: optional ad copy (or titles and narration), optional end card, and ffmpeg export that stitches the chosen shots into one MP4.
 - **Queue** with live progress (from ComfyUI's websocket), ETAs learnt from your Mac's real run
   times, cancel, and automatic recovery after a restart.
 - **Models page data**: install status per model, missing files and sizes, and a one-line download command.
@@ -137,7 +143,8 @@ python3 -m unittest -v
 ```
 
 The tests cover the workflow graphs for every model and aspect ratio, the full pipeline in
-demo mode, a fake ComfyUI server, and a stubbed Anthropic client. No GPU or API key is needed.
+demo mode (adverts and non-advert videos such as a 30 s short film), a fake ComfyUI server,
+and a stubbed Anthropic client. No GPU or API key is needed.
 
 ## Code map
 

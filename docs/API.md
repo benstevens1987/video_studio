@@ -16,6 +16,19 @@ Live updates: open `GET /api/events` (Server-Sent Events). It sends `event: chan
 re-fetch the affected project(s). It sends a comment keepalive every 15 s. Reconnect with
 `?after=<seq>` to avoid missing events.
 
+### Kinds of video
+`brief.video_type` is one of `advert`, `short_film`, `music_video`, `explainer`, `documentary`, `social`,
+`other` (labels in `GET /api/presets`). The director's concepts and prompts are worded for that kind:
+only adverts get product hero shots, brand colours, ad copy and an end card. When `video_type` is left
+out it is guessed from the description ("a short film about…", "a music video for…", "how to…"), else
+`advert` if a product or brand is given, else `other`. Projects saved before video types existed load
+as adverts with their old behaviour.
+
+### Shot planning
+Concepts get enough shots to fill `brief.duration_seconds` at the `clip_seconds` setting:
+`round(length / clip_seconds)`, where an advert's length first loses the 2.5 s end card (1–30 shots).
+A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end card.
+
 ---
 
 ## Objects
@@ -23,13 +36,19 @@ re-fetch the affected project(s). It sends a comment keepalive every 15 s. Recon
 ### Project
 ```jsonc
 {
-  "id": "a1b2c3d4e5f6", "name": "Aurora cold brew launch",
+  "id": "a1b2c3d4e5f6", "name": "A short film about a lighthouse keeper",
   "created_at": "2027-01-01T16:00:00+00:00", "updated_at": "…", "version": 42,
   "stage": "brief | concepts | images_needed | generating_images | pick_image | videos_needed | generating_videos | pick_video | done | finish",
   "brief": {
-    "product": "Aurora cold brew", "description": "…", "audience": "…", "message": "key message",
-    "tone": "premium", "style_notes": "…", "avoid": "…",
-    "platform": "instagram_reel", "aspect_ratio": "9:16", "duration_seconds": 15,
+    "description": "A short film about a lighthouse keeper",  // the video in plain words (alias on input: "idea")
+    "video_type": "short_film",       // see /api/presets video_types; inferred if left out (below)
+    "duration_seconds": 30,           // 3–60, default 15; sets how many shots are planned
+    "end_card": false,                // export a closing card by default (default: true only for adverts)
+    "ad_copy": false,                 // this project uses headline/CTA copy (default: true only for adverts)
+    "tone": "cinematic", "style_notes": "…", "avoid": "…",
+    "platform": "youtube", "aspect_ratio": "16:9",
+    // Advert fields: optional, only used when video_type is "advert".
+    "product": "", "audience": "", "message": "key message",
     "brand": {"name": "", "tagline": "", "cta": "", "colors": ["#0B3D2E"], "logo_reference_id": null},
     "reference_ids": ["…"]            // ids from /api/references
   },
@@ -84,6 +103,10 @@ shot has a chosen clip (`finish`).
 ```
 
 ### AdCopy
+For adverts: headline, tagline, call to action, caption, hashtags, voiceover. For other kinds of video
+the same fields hold a title (`headline`), subtitle (`tagline`), an optional closing line (`cta`, often
+empty), a caption to post it with, hashtags and narration (`voiceover`, empty when narration doesn't suit,
+e.g. a music video). Only show it by default when `brief.ad_copy` is true.
 ```jsonc
 {"headline": "…", "tagline": "…", "cta": "Shop now", "caption": "…", "hashtags": ["coldbrew"],
  "voiceover": "…", "end_card_color": "#111111", "updated_at": "…"}
@@ -126,8 +149,8 @@ Installing a model: `python3 scripts/download_models.py --models <id>` (show thi
 | --- | --- | --- |
 | GET | `/api/health` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: {provider: "claude"\|"offline", model?, effort?, ok, error?}, ffmpeg: bool, sips: bool, mock_mode: bool}` |
 | GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls`. |
-| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-sonnet-5`), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `concept_count` (1–6), `shots_per_concept` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd`. |
-| GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], reference_roles: [...], aspect_ratios: [...], director_efforts: [...]}` |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-sonnet-5`), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `concept_count` (1–6), `shots_per_concept` (1–6; no longer used: the shot count now comes from the brief's length, see Shot planning), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd`. |
+| GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
 | GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
 | POST | `/api/queue/cancel` | `{project_id?}` cancels everything (or one project's work). |
@@ -146,10 +169,10 @@ Installing a model: `python3 scripts/download_models.py --models <id>` (show thi
 ### Projects
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/projects` | Summaries: `[{id, name, created_at, updated_at, stage, aspect_ratio, product, thumbnail_url, shots, busy, director_cost_usd}]` |
-| POST | `/api/projects` | `{name?, brief: {...Brief fields}, image_models?, video_models?, auto_concepts?: bool}` → 201 Project. With `auto_concepts: true` the director starts on concepts right away. |
+| GET | `/api/projects` | Summaries: `[{id, name, created_at, updated_at, stage, aspect_ratio, product, video_type, thumbnail_url, shots, busy, director_cost_usd}]` |
+| POST | `/api/projects` | `{name?, brief: {...Brief fields}, image_models?, video_models?, auto_concepts?: bool}` → 201 Project. The smallest brief is `{"description": "…"}`. `name` defaults to the product, else the start of the description. With `auto_concepts: true` the director starts on concepts right away. |
 | GET | `/api/projects/<id>` | Full Project. |
-| PATCH | `/api/projects/<id>` | `{name?, brief?: {partial brief}, image_models?, video_models?}` |
+| PATCH | `/api/projects/<id>` | `{name?, brief?: {partial brief}, image_models?, video_models?}`. Changing `video_type` without sending `end_card` / `ad_copy` resets those to the new type's defaults. |
 | DELETE | `/api/projects/<id>` | 204. Cancels its queued work. |
 | POST | `/api/projects/<id>/duplicate` | New project with the same brief. |
 | GET | `/projects/<id>/assets/<file>` | Generated files. `?download=1` for a download. |
@@ -174,9 +197,9 @@ Installing a model: `python3 scripts/download_models.py --models <id>` (show thi
 | POST | `/api/projects/<id>/candidates/<cid>/cancel` | Cancel queued/running work. |
 | DELETE | `/api/projects/<id>/candidates/<cid>` | Remove a candidate and its file. |
 | POST | `/api/projects/<id>/shots/<sid>/videos` | *async*. Requires a chosen image. `{models?: [ids], variations?: 1-4, prompts?: {model_id: {prompt, negative_prompt, motion_intensity}}, reuse_prompts?: bool}`. The director looks at the chosen still and writes a motion prompt per video model, then ~3 s clips queue (one per model). |
-| POST | `/api/projects/<id>/copy` | *async (director)*. Writes headline, tagline, CTA, caption, hashtags, voiceover, end-card colour. |
+| POST | `/api/projects/<id>/copy` | *async (director)*. Writes headline, tagline, CTA, caption, hashtags, voiceover, end-card colour (worded as titles and narration, not sales, when the video isn't an advert). Works for any project; offer it by default only when `brief.ad_copy` is true. |
 | PATCH | `/api/projects/<id>/copy` | Edit any AdCopy field (`hashtags` as array or comma string). |
-| POST | `/api/projects/<id>/export` | *async*. `{shot_ids?: [order], end_card?: true, headline?, cta?, color?, music_reference_id?}` → concatenates the chosen clips (+ a 2.5 s end card with headline + CTA) into one MP4 (needs ffmpeg). Watch `project.exports`. |
+| POST | `/api/projects/<id>/export` | *async*. `{shot_ids?: [order], end_card?: bool, headline?, cta?, color?, music_reference_id?}` → concatenates the chosen clips (+ an optional 2.5 s end card with headline + CTA; `end_card` defaults to `brief.end_card`) into one MP4 (needs ffmpeg). Watch `project.exports`. |
 
 ### Legacy
 `GET/POST /api/jobs`: the original simple request queue (`{output_type, prompt, aspect_ratio, duration_seconds, reference_ids}`), kept for compatibility.

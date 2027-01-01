@@ -1,9 +1,10 @@
 # UI brief: Video Studio (for ChatGPT to design and build)
 
 You are designing and building the complete browser UI for **Video Studio**, a local app on
-a MacBook Pro (M1 Max) that makes professional-looking **ads**: still images and short videos.
+a MacBook Pro (M1 Max) that makes professional-looking **short videos of any kind**: adverts,
+short films, music videos, explainers, documentaries and social clips (stills and video shots).
 A frontier AI (Claude) acts as the **creative director**: it writes concepts, prompts, reviews
-and ad copy. Open-source models in **ComfyUI** on the Mac do the actual rendering to keep costs down.
+and, for adverts, ad copy. Open-source models in **ComfyUI** on the Mac do the actual rendering to keep costs down.
 The backend is finished. Your job is the whole front end. It must feel like a modern,
 premium creative tool (think Linear × Runway × Figma), not a form on a page.
 
@@ -60,20 +61,29 @@ checklist card on the Projects page: ① Start ComfyUI (`./scripts/start.sh`), �
 
 ### 2. Projects home (`#/projects`)
 Grid of project cards: thumbnail (chosen hero image or latest image, aspect-correct), name,
-product, stage pill (human labels: "Brief", "Choosing concept", "Generating images",
+kind of video (`video_type` label from `/api/presets`) and, for adverts, the product, stage pill (human labels: "Brief", "Choosing concept", "Generating images",
 "Pick a hero image", "Animating", "Pick a clip", "Ready to export"), updated time ("2 h ago"),
 director cost. Card menu: Open, Rename, Duplicate, Delete (confirm). Search/filter by stage.
-Big "New ad" primary button. An empty state with a short explainer of the workflow
+Big "New video" primary button. An empty state with a short explainer of the workflow
 (Brief → Concept → Hero image → Motion → Export) as a visual 5-step strip.
 
-### 3. New ad wizard (modal or full page, 5 steps with progress, back/next, draft autosave)
-1. **Product & message**: product/subject name, description, key message.
-2. **Audience & tone**: audience, tone as selectable chips (from `/api/presets`), style notes,
-   "things to avoid". **Platform** as visual cards showing the aspect-ratio frame
+### 3. New video wizard (modal or full page, 5 steps with progress, back/next, draft autosave)
+1. **The idea**: a large "Describe your video" field (`brief.description`, e.g. "A short film
+   about a lighthouse keeper") and the **kind of video** (`brief.video_type`, options from
+   `/api/presets` `video_types`; may be left unset, the server guesses it from the description).
+   A description alone is a valid brief. Only when the kind is **Advert**, also show product /
+   subject name and key message.
+2. **Look & tone**: tone as selectable chips (from `/api/presets`), style notes,
+   "things to avoid"; audience only for adverts. **Platform** as visual cards showing the aspect-ratio frame
    (Reels/TikTok 9:16, Feed 4:5, Square 1:1, YouTube 16:9…). Picking one sets `aspect_ratio`;
-   allow an override. Target total length (seconds).
-3. **Brand kit**: brand name, tagline, CTA, colour swatches (add with a colour picker or hex,
-   remove, reorder), logo upload (stored as a reference; set `brand.logo_reference_id`).
+   allow an override. Target total length (`brief.duration_seconds`, 3–60). Show the planned
+   shot count next to it: `round(length / clip_seconds)` (advert: length minus the 2.5 s end
+   card), e.g. 30 s at 3 s clips = 10 shots.
+   Toggles for **End card** (`brief.end_card`) and **Ad copy** (`brief.ad_copy`); both default on
+   for adverts and off for everything else, and follow the kind of video until the user changes them.
+3. **Brand kit** (adverts only; skip this step for other kinds, or offer just a colour palette):
+   brand name, tagline, CTA, colour swatches (add with a colour picker or hex, remove, reorder),
+   logo upload (stored as a reference; set `brand.logo_reference_id`).
 4. **References** (reuse and polish the existing upload experience): a large drop zone (drag &
    drop, click to browse, **paste images from the clipboard**), multiple files, per-file upload
    progress bars (use `XMLHttpRequest` to `POST /api/references/upload`), a paste-a-link field
@@ -158,13 +168,15 @@ toast when a round finishes.
   (or still/placeholder if not done), duration labels, drag to reorder (`PATCH index`), click
   to jump to that shot, "+ Add shot". A total-length readout vs the brief's target length.
 - **Preview player**: plays the chosen clips back to back in an aspect-correct frame, ending
-  with an **end-card preview** rendered in HTML/CSS (background = `end_card_color`, headline,
+  (only when the end card is on) with an **end-card preview** rendered in HTML/CSS (background = `end_card_color`, headline,
   CTA button, brand name). Safe-area guides toggle for 9:16 (UI overlays of TikTok/Reels).
-- **Ad copy**: "Write copy with the director" (`POST …/copy`), then editable fields for headline,
+- **Ad copy** (shown when `brief.ad_copy` is true; otherwise collapsed behind "Add titles &
+  caption", where the same fields mean title, subtitle, closing line, caption and narration):
+  "Write copy with the director" (`POST …/copy`), then editable fields for headline,
   tagline, CTA, caption (with character counts per platform), hashtags (chip input), voiceover
   script (with a words-per-second fit indicator against total length) and the end-card colour.
   Copy buttons on each field.
-- **Export**: options (include end card, headline/CTA overrides, optional music from an
+- **Export**: options (include end card, defaulting to `brief.end_card`; headline/CTA overrides, optional music from an
   uploaded reference) → `POST …/export`; exports list with status (rendering spinner / done
   with inline player + Download / failed with error). Also "Download all assets" (chosen
   stills and clips as individual downloads).
@@ -188,13 +200,13 @@ Sections: **ComfyUI** (URL with "Test connection" using `/api/health`, device an
 model select with `claude-opus-5` (best), `claude-sonnet-5` (cheaper), `claude-haiku-4-5`
 (cheapest), effort select, API key password field with "Saved (…abcd)" state and a Replace
 button, spend this month vs budget meter, budget input), **Generation defaults** (clip length,
-variations, concepts count, shots per concept, auto-review toggle, free memory between stages
+variations, concepts count, auto-review toggle, free memory between stages
 toggle), **Appearance** (theme). Save each setting optimistically with a subtle "Saved" tick.
 
 ## Interaction details that matter
 - Optimistic UI where safe (favourite, select), but re-sync from the server response.
 - Each async action disables its button and shows inline progress until the project updates.
-- Keyboard: `N` new ad, `G` generate (in a step), `←/→` in lightbox, `Enter` select, `F`
+- Keyboard: `N` new video, `G` generate (in a step), `←/→` in lightbox, `Enter` select, `F`
   favourite, `C` compare, `Esc` close, `?` shortcut help.
 - Friendly time formatting ("~4 min", "1 h 10 min"), relative timestamps, costs as "$0.04".
 - Empty/loading/error states for every view. No blank screens.
