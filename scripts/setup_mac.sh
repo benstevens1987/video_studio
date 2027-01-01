@@ -92,6 +92,11 @@ if [[ -z "$FOUND_ENV" && "$INSTALL" == 1 ]]; then
   "$COMFY_DIR/venv/bin/python" -m pip install -r "$COMFY_DIR/requirements.txt"
   GGUF=1
   eval "$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy --env --no-search --comfy-dir "$COMFY_DIR")"
+  # A fresh install has no shared models folder on its command line: tell start.sh it may start it
+  # with no extra options (otherwise it would wait to see how you start it).
+  mkdir -p "$REPO_DIR/data"
+  (cd "$REPO_DIR" && "$PY" -m studio.local_comfy --remember-fresh-install "$REPO_DIR/data/comfy_launch.json" \
+    --comfy-dir "$COMFY_DIR")
 fi
 
 if [[ -n "$COMFY_BASE_DIR" ]]; then

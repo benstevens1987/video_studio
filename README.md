@@ -115,13 +115,15 @@ python3 -m studio.local_comfy                             # just show what it fi
 ```
 
 How it picks: a folder you name (`--comfy-dir`, or `comfy_dir` in Settings) → the ComfyUI that's **running**
-(matched by the folder it runs from, then its version against each install's `comfyui_version.py`) → the only one
-found. It looks in `~/ComfyUI`, `~/Documents/ComfyUI`, the ComfyUI desktop app, Pinokio, and searches three levels
+(matched by its command line or the folder it runs from, then its version against each install's
+`comfyui_version.py`) → the only one found. A folder you named only takes the running ComfyUI's model-folder options
+when it is matched by its command line or the folder it runs from; a matching version alone isn't enough. It looks in `~/ComfyUI`, `~/Documents/ComfyUI`, the ComfyUI desktop app, Pinokio, and searches three levels
 into your home folder (so `~/Some-Folder/<name>/` installs are found). **If it finds several and none is running,
 it lists them and asks; it never guesses.** Paths with spaces work everywhere.
 
 Models are read from that install's `models/` folder **plus every folder in its `extra_model_paths.yaml`** (for
-example a models folder shared by several installs). If you point ComfyUI at a shared folder on its command line
+example a models folder shared by several installs). Like ComfyUI, the studio reads that file only from the code
+folder (next to `main.py`), never from a `--base-directory` folder. If you point ComfyUI at a shared folder on its command line
 instead (`--extra-model-paths-config …` or `--base-directory …`), the studio reads that from the running ComfyUI
 (`/system_stats`) and remembers it in `data/comfy_launch.json`, so it still knows when ComfyUI is off. When ComfyUI
 is running, the studio asks ComfyUI itself which files it can load; when it's off, it scans those folders, so the
@@ -132,7 +134,8 @@ how it was started), otherwise starts the recorded install with its own venv and
 with (or opens the desktop app, which uses port 8000, so the studio moves to 8010). **If it has never seen your
 ComfyUI running, it won't start it without your shared models folder:** it asks you to start ComfyUI the way you
 usually do once, then run `./scripts/start.sh` again. (`COMFY_START=plain ./scripts/start.sh` starts it with no
-extra options.) Both scripts run with the bash 3.2 that comes with macOS.
+extra options.) A ComfyUI installed by `setup_mac.sh --install-comfyui` is recorded as started with no extra
+options, so `start.sh` starts it straight away. Both scripts run with the bash 3.2 that comes with macOS.
 
 ### Which models are installed (nothing is downloaded for you)
 

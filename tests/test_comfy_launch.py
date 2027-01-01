@@ -84,6 +84,20 @@ class LaunchOptionsTests(unittest.TestCase):
         best, _, _ = lc.pick_install(str(other), OFF, stats=self.stats(), cwd="")
         self.assertEqual(best["extra_yamls"], [])
 
+    def test_extra_model_paths_yaml_is_read_only_from_the_code_folder(self):
+        decoy = self.root / "Decoy Models"
+        touch(decoy / "checkpoints" / "decoy.safetensors")
+        (self.base / "extra_model_paths.yaml").write_text(f"decoy:\n    base_path: {decoy}\n    checkpoints: checkpoints\n")
+        stats = {"system": {"argv": [str(self.code / "main.py"), "--base-directory", str(self.base)]}}
+        best, _, _ = lc.pick_install(None, OFF, installs=[], stats=stats, cwd="")
+        self.assertEqual(Path(best["base_dir"]), self.base)
+        files = lc.scan_folders(lc.model_folders(best))
+        self.assertNotIn("decoy.safetensors", files.get("checkpoints", []))  # ComfyUI doesn't read that one
+        self.assertIn("ae.safetensors", files["vae"])  # <base-directory>/models still counts
+        (self.code / "extra_model_paths.yaml").write_text(self.yaml.read_text())
+        files = lc.scan_folders(lc.model_folders(best))
+        self.assertIn("ltxv-2b-0.9.6-dev-04-25.safetensors", files["checkpoints"])  # the code folder's one does
+
     def test_remembered_launch_round_trip_and_shell_flags(self):
         path = self.root / "data" / "comfy_launch.json"
         self.assertIsNone(lc.remembered_launch(path, self.code))
@@ -103,16 +117,28 @@ class LaunchOptionsTests(unittest.TestCase):
         self.assertEqual(out.returncode, 4)
         self.assertIn("LAUNCH_KNOWN=0", out.stdout)
 
-    def test_relative_argv_without_cwd_is_matched_by_version(self):
+    def test_version_only_match_neither_passes_on_nor_saves_launch_options(self):
+        # Relative main.py and no known working folder: only the version ties it to the chosen folder.
         stats = {"system": {"comfyui_version": "0.42.5",
                             "argv": ["main.py", "--base-directory", "../Comfy Data"]}}
-        inst = lc.install_at(self.code)
         self.assertIsNone(lc.running_launch(OFF, stats=stats, cwd="")["code_dir"])  # no folder, no guess
-        got = lc.running_launch(OFF, stats=stats, cwd="", installs=[inst])
-        self.assertEqual(Path(got["code_dir"]), self.code)
-        self.assertEqual(Path(got["base_directory"]), self.base)  # relative to its code folder, no "/../"
-        old = make_install(self.root / "Old", "0.3.10")
-        self.assertIsNone(lc.running_launch(OFF, stats=stats, cwd="", installs=[lc.install_at(old)])["code_dir"])
+        self.assertFalse(lc.remember_launch(self.root / "data" / lc.LAUNCH_FILE,
+                                            lc.running_launch(OFF, stats=stats, cwd="")))
+        best, _, _ = lc.pick_install(str(self.code), OFF, stats=stats, cwd="")
+        self.assertEqual(Path(best["base_dir"]), self.code)  # its options were not passed on
+        self.assertIsNone(best["launch"])
+        # The Studio doesn't save them either.
+        data = self.root / "data"
+        s = Studio(data, backend=ComfyClient(OFF), start_worker=False)
+        s.settings.override({"comfy_dir": str(self.code), "comfy_url": OFF})
+        real_pick = lc.pick_install
+        with mock.patch.object(lc, "pick_install",
+                               lambda d, u, **kw: real_pick(d, u, **{**kw, "stats": stats, "cwd": ""})):
+            s.models(refresh=True)
+        self.assertFalse((data / lc.LAUNCH_FILE).exists())
+        # Matched by the folder it runs from, they are used (relative paths resolved against it).
+        best, _, _ = lc.pick_install(str(self.code), OFF, stats=stats, cwd=str(self.code))
+        self.assertEqual(Path(best["base_dir"]), self.base)
 
     def test_studio_remembers_and_uses_it_when_comfyui_is_off(self):
         data = self.root / "data"
@@ -145,6 +171,145 @@ class LaunchOptionsTests(unittest.TestCase):
         self.assertIn("haven't seen how you usually start it", r.stdout)
         self.assertNotIn("unbound variable", r.stderr)
         self.assertFalse((data_repo / "data" / "comfyui.log").exists())  # ComfyUI was not started
+
+
+FAKE_COMFY_MAIN = r"""
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+port = int(sys.argv[sys.argv.index("--port") + 1])
+open(os.environ["FAKE_COMFY_ARGV"], "w").write(json.dumps({"argv": sys.argv, "pid": os.getpid()}))
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"system": {"argv": sys.argv, "comfyui_version": "0.9.9"}, "devices": []}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+"""
+
+# A python that fakes "-m venv" / "-m pip" and the studio server, and runs everything else for real.
+FAKE_PYTHON = """#!/bin/bash
+if [[ "$1" == -m && "$2" == venv ]]; then
+  mkdir -p "$3/bin"; cp "$0" "$3/bin/python"; chmod +x "$3/bin/python"; exit 0
+fi
+if [[ "$1" == -m && "$2" == pip ]]; then exit 0; fi
+if [[ "$1" == -m && "$2" == studio.server ]]; then echo "STUDIO SERVER $*"; exit 0; fi
+exec {real} "$@"
+"""
+
+FAKE_GIT = """#!/bin/bash
+# git clone URL DIR -> a fake ComfyUI checkout
+if [[ "$1" == clone ]]; then
+  if [[ "$2" != */ComfyUI.git ]]; then mkdir -p "$3"; : > "$3/requirements.txt"; exit 0; fi  # a custom node
+  mkdir -p "$3/comfy" "$3/models/checkpoints" "$3/custom_nodes"
+  cp "$FAKE_COMFY_SRC" "$3/main.py"
+  echo '__version__ = "0.9.9"' > "$3/comfyui_version.py"
+  : > "$3/requirements.txt"
+  exit 0
+fi
+exit 0
+"""
+
+
+class InstallThenStartTests(unittest.TestCase):
+    """setup_mac.sh --install-comfyui, then start.sh starts the ComfyUI it just installed."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "Ben Home"
+        self.home.mkdir()
+        self.repo = self.root / "video studio"
+        (self.repo / "scripts").mkdir(parents=True)
+        for name in ("setup_mac.sh", "start.sh", "models_status.py"):
+            (self.repo / "scripts" / name).write_text((REPO / "scripts" / name).read_text())
+        (self.repo / "requirements.txt").write_text("")
+        os.symlink(REPO / "studio", self.repo / "studio")
+        bin_ = self.root / "bin"
+        brew_py = self.root / "brew python" / "bin"
+        brew_py.mkdir(parents=True)
+        bin_.mkdir()
+        scripts = {
+            bin_ / "uname": '#!/bin/bash\ncase "$1" in -m) echo arm64 ;; *) echo Darwin ;; esac\n',
+            bin_ / "brew": f'#!/bin/bash\n[[ "$1" == --prefix ]] && echo "{self.root / "brew python"}"\nexit 0\n',
+            bin_ / "git": FAKE_GIT,
+            brew_py / "python3.12": FAKE_PYTHON.replace("{real}", json.dumps(sys.executable)),
+        }
+        for path, text in scripts.items():
+            path.write_text(text)
+            path.chmod(0o755)
+        (self.root / "fake_main.py").write_text(FAKE_COMFY_MAIN)
+        self.argv_file = self.root / "comfy argv.json"
+        self.env = {"PATH": f"{bin_}:{os.environ.get('PATH', '/usr/bin:/bin')}", "HOME": str(self.home),
+                    "FAKE_COMFY_SRC": str(self.root / "fake_main.py"), "FAKE_COMFY_ARGV": str(self.argv_file)}
+
+    def tearDown(self):
+        with contextlib.suppress(OSError, ValueError, ProcessLookupError):
+            os.kill(json.loads(self.argv_file.read_text())["pid"], 15)  # never leave the fake ComfyUI running
+        self.tmp.cleanup()
+
+    def run_script(self, name, env=None):
+        return subprocess.run(["bash", str(self.repo / "scripts" / name), *([] if env else ["--install-comfyui"])],
+                              env={**self.env, **(env or {})}, capture_output=True, text=True, timeout=120)
+
+    def test_install_then_start(self):
+        r = self.run_script("setup_mac.sh")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        comfy = self.home / "ComfyUI"
+        self.assertTrue((comfy / "main.py").is_file())
+        entry = lc.remembered_launch(self.repo / "data" / lc.LAUNCH_FILE, comfy)
+        self.assertIsNotNone(entry, "setup_mac.sh --install-comfyui must record a launch for the new ComfyUI")
+        self.assertEqual(lc.launch_flags(entry), [])
+        self.assertEqual(json.loads((self.repo / "data" / "settings.json").read_text())["comfy_dir"], str(comfy))
+
+        port = free_port()
+        r = self.run_script("start.sh", env={"COMFY_PORT": str(port), "STUDIO_PORT": str(free_port())})
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertNotIn("haven't seen how you usually start it", out)
+        self.assertIn(f"Starting ComfyUI ({comfy}) on :{port}", out)
+        self.assertIn("STUDIO SERVER", out)  # ComfyUI answered and the studio was started
+        argv = json.loads(self.argv_file.read_text())["argv"]
+        self.assertEqual(argv[1:], ["--listen", "127.0.0.1", "--port", str(port)])  # no extra options
+
+    def test_fresh_install_entry_keeps_a_launch_already_seen(self):
+        comfy = make_install(self.root / "Comfy", "0.9.9")
+        path = self.root / "data" / lc.LAUNCH_FILE
+        self.assertFalse(lc.remember_fresh_install(path, self.root / "nothing here"))
+        self.assertFalse(path.exists())
+        seen = {"code_dir": str(comfy), "base_directory": str(self.root / "Data"), "extra_model_paths_config": []}
+        self.assertTrue(lc.remember_launch(path, seen))
+        self.assertTrue(lc.remember_fresh_install(path, comfy))
+        self.assertEqual(lc.remembered_launch(path, comfy)["base_directory"], str(self.root / "Data"))
+
+
+class LaunchFileWriteTests(unittest.TestCase):
+    """comfy_launch.json is written through a temporary file of its own."""
+
+    def test_unique_temporary_file_and_nothing_left_behind(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / lc.LAUNCH_FILE
+            (Path(d) / "comfy_launch.tmp").write_text("someone else's")  # the old fixed name is not touched
+            names = []
+            real_mkstemp = tempfile.mkstemp
+
+            def spy(*a, **kw):
+                fd, name = real_mkstemp(*a, **kw)
+                names.append(name)
+                return fd, name
+
+            with mock.patch.object(lc.tempfile, "mkstemp", spy):
+                for n in range(2):
+                    lc.remember_launch(path, {"code_dir": f"{d}/c{n}", "base_directory": None,
+                                              "extra_model_paths_config": []})
+            self.assertEqual(len(set(names)), 2)
+            self.assertTrue(all(Path(n).parent == Path(d) for n in names))  # same folder: an atomic rename
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["comfy_launch.json", "comfy_launch.tmp"])
+            self.assertEqual(len(json.loads(path.read_text())), 2)
+            with mock.patch.object(lc.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    lc.remember_launch(path, {"code_dir": f"{d}/c9", "extra_model_paths_config": []})
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["comfy_launch.json", "comfy_launch.tmp"])
 
 
 class Bash32Tests(unittest.TestCase):

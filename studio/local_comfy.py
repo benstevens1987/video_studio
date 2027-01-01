@@ -28,6 +28,7 @@ Paths may contain spaces everywhere; nothing is passed through a shell.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import json
 import os
@@ -35,6 +36,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -310,6 +312,10 @@ def with_launch(install: dict, launch: dict | None) -> dict:
     return out
 
 
+# How a running ComfyUI can be tied to an install for certain (a shared version number is not enough).
+SURE_MATCHES = ("its command line", "the folder it runs from")
+
+
 def running_install(installs: list[dict], comfy_url: str, stats=None, cwd=None) -> tuple[dict | None, str]:
     """``(install, how)`` for the ComfyUI answering at ``comfy_url`` (or the other usual port).
 
@@ -350,11 +356,11 @@ def running_install(installs: list[dict], comfy_url: str, stats=None, cwd=None) 
     return None, "running, but couldn't tell which install it is"
 
 
-def running_launch(comfy_url: str, stats=None, cwd=None, installs=None) -> dict | None:
+def running_launch(comfy_url: str, stats=None, cwd=None) -> dict | None:
     """The running ComfyUI's launch options plus its code folder, or None if it isn't running.
 
-    If its command line and working folder don't say which install it is, ``installs`` are
-    matched as in ``running_install`` (e.g. by version).
+    The code folder comes only from its command line (an absolute main.py) or the folder it runs
+    from; if neither says, it is None (a matching version number is not taken as proof).
     """
     url = comfy_url
     if stats is None:
@@ -366,11 +372,6 @@ def running_launch(comfy_url: str, stats=None, cwd=None, installs=None) -> dict 
     argv = [a for a in (stats.get("system") or {}).get("argv") or [] if isinstance(a, str)]
     launch = launch_options(argv, cwd or None)
     code = str(Path(launch["main"]).parent) if launch["main"] and os.path.isabs(launch["main"]) else (cwd or None)
-    if not code and installs:
-        inst, _ = running_install(installs, url or comfy_url, stats=stats, cwd="")
-        if inst:
-            return {**(inst.get("launch") or {}), "main": launch["main"], "code_dir": inst["code_dir"],
-                    "url": url, "argv": argv}
     return {**launch, "code_dir": code, "url": url, "argv": argv}
 
 
@@ -384,9 +385,11 @@ def pick_install(comfy_dir=None, comfy_url="http://127.0.0.1:8188", installs=Non
         inst = install_at(comfy_dir)
         if not inst:
             return None, [], f"no ComfyUI at {comfy_dir}"
-        running, _ = running_install([inst], comfy_url, stats=stats, cwd=cwd)
-        if not (running and _same(running["code_dir"], inst["code_dir"])):
-            running = None  # some other ComfyUI is running: keep the one you chose, as it is
+        running, how = running_install([inst], comfy_url, stats=stats, cwd=cwd)
+        if not (running and _same(running["code_dir"], inst["code_dir"])) or how not in SURE_MATCHES:
+            # Some other ComfyUI is running, or it only has the same version (which proves nothing):
+            # keep the one you chose, as it is.
+            running = None
         best = running or inst
         return best, [best], "you chose it"
     installs = installs if installs is not None else find_installs(search_depth=search_depth)
@@ -409,12 +412,7 @@ def remember_launch(path, launch: dict | None) -> bool:
     if not launch or not launch.get("code_dir"):
         return False
     p = Path(path)
-    try:
-        data = json.loads(p.read_text())
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
+    data = _read_launches(p)
     key = os.path.realpath(launch["code_dir"])
     entry = {"base_directory": launch.get("base_directory"),
              "extra_model_paths_config": launch.get("extra_model_paths_config") or []}
@@ -426,10 +424,46 @@ def remember_launch(path, launch: dict | None) -> bool:
     if data.get(key) == entry:
         return True
     data[key] = entry
+    _write_launches(p, data)
+    return True
+
+
+def _read_launches(p: Path) -> dict:
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_launches(p: Path, data: dict) -> None:
+    """Write ``data`` to ``p`` through a temporary file of its own, so two writers never share one."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(p)
+    fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(data, indent=2))
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def remember_fresh_install(path, code_dir) -> bool:
+    """Record that ``code_dir`` (just installed by setup_mac.sh) is started with no model-folder options.
+
+    A launch already remembered for it is kept. False if ``code_dir`` isn't a ComfyUI folder.
+    """
+    if not code_dir or not is_comfy_dir(Path(code_dir).expanduser()):
+        return False
+    p = Path(path)
+    data = _read_launches(p)
+    key = os.path.realpath(str(Path(code_dir).expanduser()))
+    if isinstance(data.get(key), dict):
+        return True
+    data[key] = {"base_directory": None, "extra_model_paths_config": [], "fresh_install": True}
+    _write_launches(p, data)
     return True
 
 
@@ -533,9 +567,11 @@ def model_folders(install: dict | None = None, models_dir=None) -> dict:
             add(f, root / f)
     if install:
         yamls = []
-        for d in (install.get("code_dir"), install.get("base_dir")):
-            if d:
-                yamls.append((Path(d) / "extra_model_paths.yaml", d))
+        # ComfyUI reads extra_model_paths.yaml only from its code folder (next to main.py), never
+        # from a --base-directory folder. Without a known code folder, the install folder is it.
+        code = install.get("code_dir") or (None if install.get("launch") else install.get("base_dir"))
+        if code:
+            yamls.append((Path(code) / "extra_model_paths.yaml", code))
         if install.get("kind") == "desktop":
             yamls.append((Path.home() / "Library" / "Application Support" / "ComfyUI" / "extra_models_config.yaml",
                           install["base_dir"]))
@@ -708,6 +744,8 @@ def main(argv=None) -> int:
                     help="write an extra_model_paths.yaml pointing ComfyUI at MODELS_DIR")
     ap.add_argument("--remember-launch", metavar="FILE",
                     help="if ComfyUI is running, save how it was started (its model-folder options) to FILE")
+    ap.add_argument("--remember-fresh-install", metavar="FILE",
+                    help="record in FILE that --comfy-dir (just installed) starts with no model-folder options")
     ap.add_argument("--launch-flags", metavar="FILE",
                     help="print LAUNCH_KNOWN / LAUNCH_ARGS (shell) for --comfy-dir from FILE; exit 4 if never seen")
     args = ap.parse_args(argv)
@@ -715,13 +753,17 @@ def main(argv=None) -> int:
         Path(args.extra_paths_yaml[1]).write_text(extra_paths_yaml(args.extra_paths_yaml[0]))
         return 0
     if args.remember_launch:
-        chosen = install_at(args.comfy_dir) if args.comfy_dir else None
-        launch = running_launch(args.comfy_url, installs=[chosen] if chosen else None)
+        launch = running_launch(args.comfy_url)
         if not remember_launch(args.remember_launch, launch):
             return 1
         flags = launch_flags(launch)
         print("ComfyUI was started with: " + (" ".join(shlex.quote(f) for f in flags) if flags
                                              else "no model-folder options") + " (remembered for next time)")
+        return 0
+    if args.remember_fresh_install:
+        if not remember_fresh_install(args.remember_fresh_install, args.comfy_dir):
+            print(f"No ComfyUI at {args.comfy_dir}", file=sys.stderr)
+            return 1
         return 0
     if args.launch_flags:
         got = remembered_launch(args.launch_flags, args.comfy_dir)
