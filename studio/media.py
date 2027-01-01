@@ -1,0 +1,239 @@
+"""Small media helpers: placeholder images/clips for demo mode, image size
+sniffing, macOS ``sips`` conversions and ffmpeg-based export.
+
+Standard library only. ffmpeg (``brew install ffmpeg``) is optional: without it,
+exports fall back to the raw chosen clips.
+"""
+from __future__ import annotations
+
+import colorsys
+import shutil
+import struct
+import subprocess
+import tempfile
+import zlib
+from pathlib import Path
+
+
+# -- encoders -------------------------------------------------------------
+
+def encode_png(width: int, height: int, rgb_rows) -> bytes:
+    """``rgb_rows`` yields ``bytes`` of length width*3 per row."""
+    raw = b"".join(b"\x00" + bytes(row) for row in rgb_rows)
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def _lzw_uncompressed(indices: bytes) -> bytes:
+    """GIF LZW stream that never grows the code table (clear code every 250 symbols)."""
+    clear, eoi, bits, nbits = 256, 257, 0, 0
+    out = bytearray()
+
+    def emit(code):
+        nonlocal bits, nbits
+        bits |= code << nbits
+        nbits += 9
+        while nbits >= 8:
+            out.append(bits & 0xFF)
+            bits >>= 8
+            nbits -= 8
+
+    for i, px in enumerate(indices):
+        if i % 250 == 0:
+            emit(clear)
+        emit(px)
+    emit(eoi)
+    if nbits:
+        out.append(bits & 0xFF)
+    return bytes(out)
+
+
+def encode_gif(width: int, height: int, palette: list[tuple[int, int, int]], frames: list[bytes],
+               delay_cs: int = 8) -> bytes:
+    pal = b"".join(bytes(c) for c in palette[:256]).ljust(768, b"\x00")
+    data = bytearray(b"GIF89a" + struct.pack("<HHBBB", width, height, 0xF7, 0, 0) + pal)
+    data += b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\x00\x00\x00"  # loop forever
+    for frame in frames:
+        data += b"\x21\xF9\x04\x00" + struct.pack("<H", delay_cs) + b"\x00\x00"
+        data += b"\x2C" + struct.pack("<HHHHB", 0, 0, width, height, 0) + b"\x08"
+        lzw = _lzw_uncompressed(frame)
+        for i in range(0, len(lzw), 255):
+            block = lzw[i:i + 255]
+            data += bytes([len(block)]) + block
+        data += b"\x00"
+    data += b"\x3B"
+    return bytes(data)
+
+
+# -- placeholders for demo mode --------------------------------------------
+
+def _hue(seed: int) -> float:
+    return (seed * 0.61803398875) % 1.0
+
+
+def placeholder_png(width: int, height: int, seed: int) -> bytes:
+    """A soft two-tone gradient with a 'subject' disc, coloured by seed."""
+    h = _hue(seed)
+    a = [int(c * 255) for c in colorsys.hsv_to_rgb(h, 0.55, 0.95)]
+    b = [int(c * 255) for c in colorsys.hsv_to_rgb((h + 0.15) % 1, 0.75, 0.35)]
+    cx, cy, r2 = width * 0.5, height * 0.55, (min(width, height) * 0.22) ** 2
+
+    def rows():
+        for y in range(height):
+            t = y / max(1, height - 1)
+            base = [int(a[i] * (1 - t) + b[i] * t) for i in range(3)]
+            row = bytearray()
+            dy2 = (y - cy) ** 2
+            for x in range(width):
+                if (x - cx) ** 2 + dy2 < r2:
+                    row += bytes((255, 255, 255))
+                else:
+                    row += bytes(base)
+            yield row
+
+    return encode_png(width, height, rows())
+
+
+def placeholder_gif(width: int, height: int, seed: int, frames: int = 24) -> bytes:
+    """A looping clip: a disc drifting across a gradient (stands in for a real render)."""
+    h = _hue(seed)
+    palette = [tuple(int(c * 255) for c in colorsys.hsv_to_rgb((h + 0.15 * i / 63) % 1, 0.7, 0.95 - 0.6 * i / 63))
+               for i in range(64)] + [(255, 255, 255)]
+    white = 64
+    rows = [bytes([min(63, y * 64 // height)]) * width for y in range(height)]
+    out, r = [], min(width, height) * 0.2
+    for f in range(frames):
+        cx = width * (0.25 + 0.5 * f / max(1, frames - 1))
+        cy = height * 0.55
+        buf = bytearray(b"".join(rows))
+        for y in range(max(0, int(cy - r)), min(height, int(cy + r) + 1)):
+            span = max(0.0, r * r - (y - cy) ** 2) ** 0.5
+            x0, x1 = max(0, int(cx - span)), min(width, int(cx + span) + 1)
+            buf[y * width + x0:y * width + x1] = bytes([white]) * (x1 - x0)
+        out.append(bytes(buf))
+    return encode_gif(width, height, palette, out)
+
+
+# -- inspection -----------------------------------------------------------
+
+def image_size(data: bytes) -> tuple[int, int] | None:
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return struct.unpack(">II", data[16:24])
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return struct.unpack("<HH", data[6:10])
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2):
+                hgt, wid = struct.unpack(">HH", data[i + 5:i + 9])
+                return wid, hgt
+            i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        if data[12:16] == b"VP8X":
+            w = 1 + int.from_bytes(data[24:27], "little")
+            return w, 1 + int.from_bytes(data[27:30], "little")
+    return None
+
+
+def which(cmd: str) -> str | None:
+    return shutil.which(cmd)
+
+
+def to_jpeg_for_vision(path: Path, max_edge: int = 1568) -> tuple[bytes, str] | None:
+    """Image bytes suitable for a vision model (<5 MB, jpeg/png/gif/webp).
+
+    Uses macOS ``sips`` to downscale/convert (HEIC, AVIF, huge photos) when
+    available; otherwise passes small supported files through untouched.
+    """
+    data = path.read_bytes()
+    ext = path.suffix.lower()
+    supported = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                 ".gif": "image/gif", ".webp": "image/webp"}
+    if ext in supported and len(data) < 3_500_000:
+        return data, supported[ext]
+    sips = which("sips")
+    if not sips:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        dst = Path(tmp) / "v.jpg"
+        r = subprocess.run([sips, "-s", "format", "jpeg", "-Z", str(max_edge), str(path), "--out", str(dst)],
+                           capture_output=True, timeout=60)
+        if r.returncode == 0 and dst.exists():
+            return dst.read_bytes(), "image/jpeg"
+    return None
+
+
+def video_frame_jpeg(path: Path, at: float = 1.5) -> bytes | None:
+    ff = which("ffmpeg")
+    if not ff:
+        return None
+    r = subprocess.run([ff, "-v", "error", "-ss", str(at), "-i", str(path), "-frames:v", "1",
+                        "-vf", "scale='min(1024,iw)':-2", "-f", "image2", "-c:v", "mjpeg", "-"],
+                       capture_output=True, timeout=60)
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+
+# -- export ---------------------------------------------------------------
+
+FONT_CANDIDATES = ["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Helvetica.ttc",
+                   "/Library/Fonts/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+
+
+def _font() -> str | None:
+    return next((f for f in FONT_CANDIDATES if Path(f).exists()), None)
+
+
+def _esc(text: str) -> str:
+    return text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "’").replace("%", "\\%")
+
+
+def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_card: dict | None = None,
+              music: Path | None = None, fps: int = 24) -> Path:
+    """Concatenate ``clips`` (scaled/padded to one size) and optionally append a
+    2.5 s end card with headline + call to action. Requires ffmpeg."""
+    ff = which("ffmpeg")
+    if not ff:
+        raise RuntimeError("ffmpeg is not installed (brew install ffmpeg).")
+    width, height = width - width % 2, height - height % 2
+    inputs, filters, labels = [], [], []
+    norm = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format=yuv420p,setsar=1")
+    for i, clip in enumerate(clips):
+        inputs += ["-i", str(clip)]
+        filters.append(f"[{i}:v]{norm}[v{i}]")
+        labels.append(f"[v{i}]")
+    if end_card:
+        n = len(clips)
+        color = (end_card.get("color") or "#111111").lstrip("#")
+        inputs += ["-f", "lavfi", "-t", "2.5", "-i", f"color=c=0x{color}:s={width}x{height}:r={fps}"]
+        font = _font()
+        parts = [f"[{n}:v]format=yuv420p,setsar=1"]
+        fontarg = f"fontfile='{font}':" if font else ""
+        size = max(24, height // 14)
+        for text, y, scale in ((end_card.get("headline"), "(h/2)-th", 1.0),
+                               (end_card.get("cta"), "(h/2)+th*0.6", 0.6)):
+            if text:
+                parts.append(f"drawtext={fontarg}text='{_esc(text)}':fontcolor=white:fontsize={int(size * scale)}:"
+                             f"x=(w-tw)/2:y={y}")
+        filters.append(",".join(parts) + f"[v{n}]")
+        labels.append(f"[v{n}]")
+    filters.append("".join(labels) + f"concat=n={len(labels)}:v=1:a=0[outv]")
+    cmd = [ff, "-y", "-v", "error", *inputs]
+    maps = ["-map", "[outv]"]
+    if music and music.exists():
+        cmd += ["-i", str(music)]
+        maps += ["-map", f"{len(labels)}:a", "-shortest"]
+    cmd += ["-filter_complex", ";".join(filters), *maps, "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", str(out_path)]
+    r = subprocess.run(cmd, capture_output=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg failed: " + r.stderr.decode(errors="replace")[-800:])
+    return out_path

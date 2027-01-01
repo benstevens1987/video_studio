@@ -1,6 +1,9 @@
 """HTTP server for Video Studio (standard library only).
 
-Run:  python -m studio.server [--port 8000] [--data-dir data]
+Run:  python -m studio.server [--port 8000] [--data-dir data] [--mock]
+
+The JSON API is documented in docs/API.md. The browser UI lives in
+``studio/static/`` and only talks to this API.
 """
 from __future__ import annotations
 
@@ -12,16 +15,32 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .comfy import ComfyError
+from .director import DirectorError
 from .jobs import JobStore
-from .references import MAX_VIDEO_BYTES, ReferenceError, ReferenceStore, guess_type
+from .pipeline import Studio
+from .projects import PLATFORMS, TONES, ProjectError
+from .references import MAX_VIDEO_BYTES, ROLES, ReferenceError, ReferenceStore, guess_type
+from .settings import SettingsError
 
 STATIC_DIR = Path(__file__).parent / "static"
 CHUNK = 1024 * 1024
+ID = r"([0-9a-f]+)"
+
+ROUTES: list[tuple[str, re.Pattern, str]] = []
 
 
-def make_handler(refs: ReferenceStore, jobs: JobStore):
+def route(method: str, pattern: str):
+    def deco(fn):
+        ROUTES.append((method, re.compile(pattern + r"$"), fn.__name__))
+        return fn
+    return deco
+
+
+def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = None):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "VideoStudio/1.0"
+        server_version = "VideoStudio/2.0"
+        protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):  # quieter logs
             pass
@@ -32,11 +51,17 @@ def make_handler(refs: ReferenceStore, jobs: JobStore):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
 
         def _error(self, status: int, message: str) -> None:
             self._json(status, {"error": message})
+
+        def _no_content(self) -> None:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def _body(self, limit: int) -> bytes:
             length = int(self.headers.get("Content-Length") or 0)
@@ -53,7 +78,10 @@ def make_handler(refs: ReferenceStore, jobs: JobStore):
                 raise ReferenceError("Request body must be a JSON object.")
             return data
 
-        def _send_file(self, path: Path, content_type: str) -> None:
+        def _query(self) -> dict:
+            return {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+
+        def _send_file(self, path: Path, content_type: str, download: str | None = None) -> None:
             size = path.stat().st_size
             start, end = 0, size - 1
             rng = self.headers.get("Range")
@@ -68,6 +96,7 @@ def make_handler(refs: ReferenceStore, jobs: JobStore):
                 if start > end:
                     self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                     self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 self.send_response(HTTPStatus.PARTIAL_CONTENT)
@@ -78,7 +107,11 @@ def make_handler(refs: ReferenceStore, jobs: JobStore):
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(end - start + 1))
             self.send_header("X-Content-Type-Options", "nosniff")
+            if download:
+                self.send_header("Content-Disposition", f'attachment; filename="{download}"')
             self.end_headers()
+            if self.command == "HEAD":
+                return
             with path.open("rb") as f:
                 f.seek(start)
                 remaining = end - start + 1
@@ -89,78 +122,343 @@ def make_handler(refs: ReferenceStore, jobs: JobStore):
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
 
-        # -- routes ----------------------------------------------------------
-        def do_GET(self):
+        def _need_studio(self):
+            if studio is None:
+                raise ProjectError("The studio pipeline is not running.")
+            return studio
+
+        # -- dispatch --------------------------------------------------------
+        def _dispatch(self, method: str):
             path = urlparse(self.path).path
-            if path == "/api/references":
-                return self._json(200, [r.to_dict() for r in refs.list()])
-            if path == "/api/jobs":
-                return self._json(200, jobs.list())
-            m = re.fullmatch(r"/references/([0-9a-f]+)/file", path)
-            if m:
-                ref = refs.get(m.group(1))
-                file = refs.path_for(ref) if ref else None
-                if not file or not file.exists():
-                    return self._error(404, "Reference file not found.")
-                return self._send_file(file, ref.media_type or guess_type(file.name))
+            for m, pattern, name in ROUTES:
+                if m != method:
+                    continue
+                match = pattern.match(path)
+                if match:
+                    try:
+                        return getattr(self, name)(*match.groups())
+                    except KeyError:
+                        return self._error(404, "Not found.")
+                    except (ReferenceError, ProjectError, SettingsError) as e:
+                        return self._error(400, str(e))
+                    except DirectorError as e:
+                        return self._error(502, str(e))
+                    except ComfyError as e:
+                        return self._error(502, str(e))
+                    except (BrokenPipeError, ConnectionResetError):
+                        return None
+            if method in ("GET", "HEAD"):
+                return self._static(path)
+            self._error(404, "Not found.")
+
+        def do_GET(self):
+            self._dispatch("GET")
+
+        def do_HEAD(self):
+            self._dispatch("GET")
+
+        def do_POST(self):
+            self._dispatch("POST")
+
+        def do_PATCH(self):
+            self._dispatch("PATCH")
+
+        def do_PUT(self):
+            self._dispatch("PUT")
+
+        def do_DELETE(self):
+            self._dispatch("DELETE")
+
+        def _static(self, path: str):
             name = "index.html" if path in ("/", "") else path.lstrip("/")
             file = (STATIC_DIR / name).resolve()
             if STATIC_DIR.resolve() in file.parents and file.is_file():
                 return self._send_file(file, guess_type(file.name))
+            # Single-page app: unknown non-API paths fall back to index.html.
+            index = STATIC_DIR / "index.html"
+            if not path.startswith(("/api/", "/references/", "/projects/")) and "." not in Path(path).name and index.exists():
+                return self._send_file(index, "text/html")
             self._error(404, "Not found.")
 
-        def do_POST(self):
-            url = urlparse(self.path)
-            try:
-                if url.path == "/api/references/upload":
-                    # Raw file body; metadata in the query string.
-                    q = {k: v[0] for k, v in parse_qs(url.query).items()}
-                    data = self._body(MAX_VIDEO_BYTES)
-                    ref = refs.add_upload(
-                        data, unquote(q.get("filename", "upload")),
-                        declared_type=self.headers.get("Content-Type", ""),
-                        notes=q.get("notes", ""), role=q.get("role", "general"))
-                    return self._json(201, ref.to_dict())
-                if url.path == "/api/references/link":
-                    body = self._json_body()
-                    ref = refs.add_link(body.get("url", ""), notes=body.get("notes", ""),
-                                        role=body.get("role", "general"),
-                                        title=body.get("title", ""))
-                    return self._json(201, ref.to_dict())
-                if url.path == "/api/jobs":
-                    return self._json(201, jobs.create(self._json_body()))
-            except ReferenceError as e:
-                return self._error(400, str(e))
-            self._error(404, "Not found.")
+        # -- references (uploads & links) ------------------------------------
+        @route("GET", r"/api/references")
+        def list_refs(self):
+            self._json(200, [r.to_dict() for r in refs.list()])
 
-        def do_PATCH(self):
-            m = re.fullmatch(r"/api/references/([0-9a-f]+)", urlparse(self.path).path)
-            if not m:
-                return self._error(404, "Not found.")
-            try:
-                body = self._json_body()
-                ref = refs.update(m.group(1), notes=body.get("notes"), role=body.get("role"))
-            except KeyError:
+        @route("GET", rf"/references/{ID}/file")
+        def ref_file(self, rid):
+            ref = refs.get(rid)
+            file = refs.path_for(ref) if ref else None
+            if not file or not file.exists():
+                return self._error(404, "Reference file not found.")
+            self._send_file(file, ref.media_type or guess_type(file.name))
+
+        @route("POST", r"/api/references/upload")
+        def upload_ref(self):
+            q = self._query()
+            data = self._body(MAX_VIDEO_BYTES)
+            ref = refs.add_upload(data, unquote(q.get("filename", "upload")),
+                                  declared_type=self.headers.get("Content-Type", ""),
+                                  notes=q.get("notes", ""), role=q.get("role", "general"))
+            self._json(201, ref.to_dict())
+
+        @route("POST", r"/api/references/link")
+        def link_ref(self):
+            body = self._json_body()
+            ref = refs.add_link(body.get("url", ""), notes=body.get("notes", ""),
+                                role=body.get("role", "general"), title=body.get("title", ""))
+            self._json(201, ref.to_dict())
+
+        @route("PATCH", rf"/api/references/{ID}")
+        def patch_ref(self, rid):
+            body = self._json_body()
+            self._json(200, refs.update(rid, notes=body.get("notes"), role=body.get("role")).to_dict())
+
+        @route("DELETE", rf"/api/references/{ID}")
+        def delete_ref(self, rid):
+            if not refs.delete(rid):
                 return self._error(404, "Reference not found.")
-            except ReferenceError as e:
-                return self._error(400, str(e))
-            self._json(200, ref.to_dict())
+            self._no_content()
 
-        def do_DELETE(self):
-            m = re.fullmatch(r"/api/references/([0-9a-f]+)", urlparse(self.path).path)
-            if m and refs.delete(m.group(1)):
-                self.send_response(204)
-                self.end_headers()
+        # -- legacy simple requests --------------------------------------------
+        @route("GET", r"/api/jobs")
+        def list_jobs(self):
+            self._json(200, jobs.list())
+
+        @route("POST", r"/api/jobs")
+        def create_job(self):
+            self._json(201, jobs.create(self._json_body()))
+
+        # -- studio: system ----------------------------------------------------
+        @route("GET", r"/api/health")
+        def health(self):
+            self._json(200, self._need_studio().health())
+
+        @route("GET", r"/api/settings")
+        def get_settings(self):
+            self._json(200, self._need_studio().settings.public())
+
+        @route("PATCH", r"/api/settings")
+        def patch_settings(self):
+            s = self._need_studio()
+            out = s.settings.update(self._json_body())
+            s._installed_cache = (0.0, None)
+            self._json(200, out)
+
+        @route("GET", r"/api/presets")
+        def presets(self):
+            self._json(200, {"platforms": [{"id": k, **v} for k, v in PLATFORMS.items()], "tones": list(TONES),
+                             "reference_roles": list(ROLES) + ["logo"], "aspect_ratios": ["16:9", "9:16", "1:1", "4:5"],
+                             "director_efforts": ["low", "medium", "high", "xhigh", "max"]})
+
+        @route("GET", r"/api/models")
+        def models(self):
+            self._json(200, self._need_studio().models(refresh=self._query().get("refresh") == "1"))
+
+        @route("GET", r"/api/queue")
+        def queue(self):
+            self._json(200, self._need_studio().queue())
+
+        @route("POST", r"/api/queue/cancel")
+        def cancel_queue(self):
+            self._json(200, self._need_studio().cancel_all(self._json_body().get("project_id")))
+
+        @route("GET", r"/api/events")
+        def events(self):
+            """Server-Sent Events: ``change`` events list project ids whose data changed."""
+            s = self._need_studio()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.close_connection = True
+            last = int(self._query().get("after") or s.projects.seq)
+            try:
+                self.wfile.write(f"event: hello\ndata: {json.dumps({'seq': last})}\n\n".encode())
+                self.wfile.flush()
+                while True:
+                    seq, ids = s.projects.wait_for_events(last, timeout=15)
+                    if ids:
+                        payload = {"seq": seq, "project_ids": ids, "queue": s.queue()}
+                        self.wfile.write(f"event: change\ndata: {json.dumps(payload)}\n\n".encode())
+                    else:
+                        self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    last = seq
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 return
-            self._error(404, "Reference not found.")
+
+        # -- studio: projects ------------------------------------------------------
+        @route("GET", r"/api/projects")
+        def list_projects(self):
+            self._json(200, self._need_studio().projects.list())
+
+        @route("POST", r"/api/projects")
+        def create_project(self):
+            s = self._need_studio()
+            body = self._json_body()
+            p = s.projects.create(body)
+            if body.get("auto_concepts"):
+                p = s.generate_concepts(p["id"])
+            self._json(201, p)
+
+        @route("GET", rf"/api/projects/{ID}")
+        def get_project(self, pid):
+            p = self._need_studio().projects.get(pid)
+            if not p:
+                return self._error(404, "Project not found.")
+            self._json(200, p)
+
+        @route("PATCH", rf"/api/projects/{ID}")
+        def patch_project(self, pid):
+            from .projects import clean_brief
+            s = self._need_studio()
+            body = self._json_body()
+
+            def fn(p):
+                if "name" in body:
+                    p["name"] = str(body["name"] or p["name"]).strip()[:120]
+                if "brief" in body:
+                    p["brief"] = clean_brief(body["brief"] or {}, p["brief"])
+                for k in ("image_models", "video_models"):
+                    if k in body:
+                        p.setdefault("options", {})[k] = body[k]
+            s.projects.mutate(pid, fn)
+            self._json(200, s.projects.get(pid))
+
+        @route("DELETE", rf"/api/projects/{ID}")
+        def delete_project(self, pid):
+            s = self._need_studio()
+            s.cancel_all(pid)
+            if not s.projects.delete(pid):
+                return self._error(404, "Project not found.")
+            self._no_content()
+
+        @route("POST", rf"/api/projects/{ID}/duplicate")
+        def duplicate(self, pid):
+            self._json(201, self._need_studio().projects.duplicate(pid))
+
+        @route("GET", rf"/projects/{ID}/assets/([\w.\-]+)")
+        def asset(self, pid, name):
+            s = self._need_studio()
+            path = s.projects.asset_path(pid, name)
+            if not path or not path.exists():
+                return self._error(404, "File not found.")
+            download = None
+            if self._query().get("download") == "1":
+                p = s.projects.get(pid)
+                base = re.sub(r"[^\w\-]+", "_", (p or {}).get("name") or "video_studio").strip("_") or "video_studio"
+                download = f"{base}_{name}"
+            self._send_file(path, guess_type(path.name), download)
+
+        @route("POST", rf"/api/projects/{ID}/concepts")
+        def concepts(self, pid):
+            body = self._json_body()
+            self._json(202, self._need_studio().generate_concepts(pid, body.get("count")))
+
+        @route("POST", rf"/api/projects/{ID}/concepts/custom")
+        def custom_concept(self, pid):
+            self._json(201, self._need_studio().add_custom_concept(pid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/concepts/{ID}/select")
+        def select_concept(self, pid, cid):
+            self._json(200, self._need_studio().select_concept(pid, cid))
+
+        @route("POST", rf"/api/projects/{ID}/shots")
+        def add_shot(self, pid):
+            self._json(201, self._need_studio().add_shot(pid, self._json_body()))
+
+        @route("PATCH", rf"/api/projects/{ID}/shots/{ID}")
+        def patch_shot(self, pid, sid):
+            self._json(200, self._need_studio().update_shot(pid, sid, self._json_body()))
+
+        @route("DELETE", rf"/api/projects/{ID}/shots/{ID}")
+        def delete_shot(self, pid, sid):
+            self._json(200, self._need_studio().delete_shot(pid, sid))
+
+        @route("POST", rf"/api/projects/{ID}/shots/{ID}/images")
+        def start_images(self, pid, sid):
+            self._json(202, self._need_studio().start_images(pid, sid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/shots/{ID}/images/from-reference")
+        def own_image(self, pid, sid):
+            self._json(201, self._need_studio().add_own_image(pid, sid, self._json_body().get("reference_id", "")))
+
+        @route("POST", rf"/api/projects/{ID}/shots/{ID}/videos")
+        def start_videos(self, pid, sid):
+            self._json(202, self._need_studio().start_videos(pid, sid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/shots/{ID}/review")
+        def review(self, pid, sid):
+            self._json(202, self._need_studio().review(pid, sid, self._json_body().get("kind", "image")))
+
+        @route("POST", rf"/api/projects/{ID}/shots/{ID}/unselect")
+        def unselect(self, pid, sid):
+            self._json(200, self._need_studio().unselect(pid, sid, self._json_body().get("kind", "video")))
+
+        @route("POST", rf"/api/projects/{ID}/candidates/{ID}/select")
+        def select(self, pid, cid):
+            self._json(200, self._need_studio().select(pid, cid))
+
+        @route("POST", rf"/api/projects/{ID}/candidates/{ID}/favorite")
+        def favorite(self, pid, cid):
+            self._json(200, self._need_studio().favorite(pid, cid, self._json_body().get("favorite", True)))
+
+        @route("POST", rf"/api/projects/{ID}/candidates/{ID}/regenerate")
+        def regenerate(self, pid, cid):
+            self._json(202, self._need_studio().regenerate(pid, cid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/candidates/{ID}/upscale")
+        def upscale(self, pid, cid):
+            self._json(202, self._need_studio().upscale(pid, cid))
+
+        @route("POST", rf"/api/projects/{ID}/candidates/{ID}/cancel")
+        def cancel(self, pid, cid):
+            self._json(200, self._need_studio().cancel(pid, cid))
+
+        @route("DELETE", rf"/api/projects/{ID}/candidates/{ID}")
+        def delete_candidate(self, pid, cid):
+            self._json(200, self._need_studio().delete_candidate(pid, cid))
+
+        @route("POST", rf"/api/projects/{ID}/copy")
+        def ad_copy(self, pid):
+            self._json(202, self._need_studio().ad_copy(pid))
+
+        @route("PATCH", rf"/api/projects/{ID}/copy")
+        def patch_copy(self, pid):
+            self._json(200, self._need_studio().update_copy(pid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/export")
+        def export(self, pid):
+            self._json(202, self._need_studio().export(pid, self._json_body()))
 
     return Handler
 
 
-def create_server(host: str, port: int, data_dir) -> ThreadingHTTPServer:
-    refs = ReferenceStore(data_dir)
+# Route decorators above run once per make_handler call; keep only the first set.
+def _dedupe_routes():
+    seen, out = set(), []
+    for r in ROUTES:
+        key = (r[0], r[1].pattern)
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    ROUTES[:] = out
+
+
+def create_server(host: str, port: int, data_dir, studio: Studio | None = None,
+                  start_worker: bool = True) -> ThreadingHTTPServer:
+    if studio is None:
+        studio = Studio(data_dir, refs=ReferenceStore(data_dir), start_worker=start_worker)
+    refs = studio.refs
     jobs = JobStore(data_dir, refs)
-    return ThreadingHTTPServer((host, port), make_handler(refs, jobs))
+    handler = make_handler(refs, jobs, studio)
+    _dedupe_routes()
+    srv = ThreadingHTTPServer((host, port), handler)
+    srv.daemon_threads = True
+    srv.studio = studio
+    return srv
 
 
 def main() -> None:
@@ -168,9 +466,22 @@ def main() -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--data-dir", default="data")
+    ap.add_argument("--mock", action="store_true", help="demo mode: placeholder outputs, no ComfyUI needed")
+    ap.add_argument("--comfy-url", help="ComfyUI address (default http://127.0.0.1:8188)")
     args = ap.parse_args()
     srv = create_server(args.host, args.port, args.data_dir)
+    patch = {}
+    if args.mock:
+        patch["mock_mode"] = True
+    if args.comfy_url:
+        patch["comfy_url"] = args.comfy_url
+    if patch:
+        srv.studio.settings.update(patch)
+    h = srv.studio.health()
     print(f"Video Studio running at http://{args.host}:{srv.server_port}")
+    print(f"  ComfyUI:  {'demo mode' if h['mock_mode'] else ('connected' if h['comfyui']['ok'] else 'not reachable')}"
+          f" ({h['comfyui'].get('url')})")
+    print(f"  Director: {h['director'].get('provider')} {h['director'].get('model', '')}")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -1,0 +1,110 @@
+"""App settings persisted in ``<data_dir>/settings.json`` (env vars take precedence on first run)."""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+
+DEFAULTS = {
+    "comfy_url": "http://127.0.0.1:8188",
+    "mock_mode": False,                 # demo mode: placeholder outputs, no ComfyUI needed
+    "director_provider": "auto",        # auto | claude | offline
+    "director_model": "claude-opus-5",
+    "director_effort": "high",          # low | medium | high | xhigh | max
+    "anthropic_api_key": "",
+    "default_image_models": None,       # None = registry defaults
+    "default_video_models": None,
+    "clip_seconds": 3.0,
+    "variations_per_model": 1,
+    "concept_count": 3,
+    "shots_per_concept": 3,
+    "auto_review": True,                # director reviews each finished image round
+    "free_memory_between_stages": True,  # unload image models before video models (unified memory)
+    "monthly_budget_usd": 20.0,         # soft limit shown in the UI for director spend
+}
+EDITABLE = set(DEFAULTS)
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+PROVIDERS = ("auto", "claude", "offline")
+
+
+class SettingsError(ValueError):
+    pass
+
+
+class Settings:
+    def __init__(self, data_dir):
+        self.path = Path(data_dir) / "settings.json"
+        self._lock = threading.Lock()
+        self._data = dict(DEFAULTS)
+        if os.environ.get("COMFYUI_URL"):
+            self._data["comfy_url"] = os.environ["COMFYUI_URL"]
+        saved = json.loads(self.path.read_text() or "{}") if self.path.exists() else {}
+        self._data.update({k: v for k, v in saved.items() if k in DEFAULTS})
+        self.usage = saved.get("_usage") or {"cost_usd": 0.0, "calls": 0}
+        if os.environ.get("VIDEO_STUDIO_MOCK") in ("1", "true", "yes"):
+            self._data["mock_mode"] = True
+        stats_path = Path(data_dir) / "model_stats.json"
+        self.stats_path = stats_path
+        self.model_stats: dict = json.loads(stats_path.read_text()) if stats_path.exists() else {}
+
+    def get(self, key, default=None):
+        return self._data.get(key, default)
+
+    def all(self) -> dict:
+        return dict(self._data)
+
+    def public(self) -> dict:
+        d = dict(self._data)
+        key = d.pop("anthropic_api_key", "") or ""
+        d["anthropic_api_key_set"] = bool(key) or bool(os.environ.get("ANTHROPIC_API_KEY"))
+        d["anthropic_api_key_hint"] = f"…{key[-4:]}" if len(key) > 8 else ""
+        d["director_spend_usd"] = round(self.usage.get("cost_usd", 0.0), 4)
+        d["director_calls"] = self.usage.get("calls", 0)
+        return d
+
+    def update(self, patch: dict) -> dict:
+        clean = {}
+        for k, v in (patch or {}).items():
+            if k not in EDITABLE:
+                continue
+            if k == "director_effort" and v not in EFFORTS:
+                raise SettingsError(f"Effort must be one of: {', '.join(EFFORTS)}.")
+            if k == "director_provider" and v not in PROVIDERS:
+                raise SettingsError(f"Director must be one of: {', '.join(PROVIDERS)}.")
+            if k == "clip_seconds":
+                v = float(v)
+                if not 1 <= v <= 10:
+                    raise SettingsError("Clip length must be 1-10 seconds.")
+            if k in ("variations_per_model", "concept_count", "shots_per_concept"):
+                v = int(v)
+                if not 1 <= v <= 6:
+                    raise SettingsError(f"{k} must be between 1 and 6.")
+            if k == "comfy_url" and not str(v).startswith(("http://", "https://")):
+                raise SettingsError("ComfyUI URL must start with http:// or https://")
+            if k in ("mock_mode", "auto_review", "free_memory_between_stages"):
+                v = bool(v)
+            clean[k] = v
+        with self._lock:
+            self._data.update(clean)
+            self._save()
+        return self.public()
+
+    def add_usage(self, cost: float) -> None:
+        with self._lock:
+            self.usage["cost_usd"] = self.usage.get("cost_usd", 0.0) + cost
+            self.usage["calls"] = self.usage.get("calls", 0) + 1
+            self._save()
+
+    def record_time(self, model_id: str, seconds: float) -> None:
+        with self._lock:
+            s = self.model_stats.setdefault(model_id, {"runs": 0, "avg_seconds": seconds})
+            s["avg_seconds"] = round((s["avg_seconds"] * min(s["runs"], 9) + seconds) / (min(s["runs"], 9) + 1), 1)
+            s["runs"] += 1
+            self.stats_path.write_text(json.dumps(self.model_stats, indent=2))
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**self._data, "_usage": self.usage}, indent=2))
+        tmp.replace(self.path)

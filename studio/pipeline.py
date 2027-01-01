@@ -1,0 +1,950 @@
+"""The studio pipeline: director calls (API) + a serial GPU queue (local ComfyUI).
+
+Flow per shot:
+  1. ``start_images``  director writes a prompt per image model -> one candidate per model (x variations)
+  2. user picks a still (or uploads their own)    ``select``
+  3. ``start_videos``  director writes motion prompts from the chosen still -> one ~3 s clip per video model
+  4. user picks a clip                            ``select``
+Then ``ad_copy`` and ``export`` stitch the chosen clips (+ end card) with ffmpeg.
+
+GPU jobs run one at a time: on an M1 Max the models share unified memory, so
+running two diffusion models at once only makes both slower (or swap).
+Director calls run in their own threads and mark the project ``busy``.
+"""
+from __future__ import annotations
+
+import threading
+import time
+import traceback
+from pathlib import Path
+
+from . import media, workflows
+from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
+from .director import DirectorError, OfflineDirector, make_director, normalise_prompts
+from .models import ModelRegistry
+from .projects import (ACTIVE, ProjectError, ProjectStore, find_candidate, new_candidate, new_id, new_shot,
+                       now)
+from .references import ReferenceStore
+from .settings import Settings
+
+MOTION_BUCKETS = {"low": 60, "medium": 127, "high": 200}
+EXT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+             ".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime"}
+
+
+class Studio:
+    def __init__(self, data_dir, refs: ReferenceStore | None = None, backend=None, director=None,
+                 start_worker: bool = True):
+        self.data_dir = Path(data_dir)
+        self.refs = refs or ReferenceStore(data_dir)
+        self.settings = Settings(data_dir)
+        self.registry = ModelRegistry(data_dir)
+        self.projects = ProjectStore(data_dir)
+        self._backend_override = backend
+        self._director_override = director
+        self._queue: list[tuple[str, str]] = []      # (project_id, candidate_id)
+        self._cancel: set[str] = set()
+        self._running: tuple[str, str] | None = None
+        self._last_kind: str | None = None
+        self._qcond = threading.Condition()
+        self._installed_cache: tuple[float, dict | None] = (0.0, None)
+        self._stop = False
+        self._recover()
+        self._worker = None
+        if start_worker:
+            self._worker = threading.Thread(target=self._work_loop, daemon=True, name="gpu-worker")
+            self._worker.start()
+
+    # -- plumbing ------------------------------------------------------------
+    @property
+    def backend(self):
+        if self._backend_override is not None:
+            return self._backend_override
+        if self.settings.get("mock_mode"):
+            return MockComfy()
+        return ComfyClient(self.settings.get("comfy_url"))
+
+    def director(self):
+        if self._director_override is not None:
+            return self._director_override
+        return make_director(self.settings.all())
+
+    def stop(self):
+        self._stop = True
+        with self._qcond:
+            self._qcond.notify_all()
+
+    def _recover(self):
+        """After a restart, put interrupted work back in the queue."""
+        with self.projects.lock:
+            for pid in list(self.projects._projects):
+                p = self.projects.raw(pid)
+                changed = False
+                if p.get("busy"):
+                    p["busy"], changed = None, True
+                for s in p["shots"]:
+                    for c in s["images"] + s["videos"]:
+                        if c["status"] in ACTIVE:
+                            c.update(status="queued", progress=0.0, stage="queued")
+                            self._queue.append((pid, c["id"]))
+                            changed = True
+                if changed:
+                    self.projects._save(p)
+
+    def health(self) -> dict:
+        h = {"comfyui": self.backend.health(), "ffmpeg": bool(media.which("ffmpeg")),
+             "sips": bool(media.which("sips")), "mock_mode": bool(self.settings.get("mock_mode"))}
+        try:
+            d = self.director()
+            h["director"] = {**d.info(), "ok": True}
+        except DirectorError as e:
+            h["director"] = {"provider": "claude", "ok": False, "error": str(e)}
+        return h
+
+    # -- models --------------------------------------------------------------
+    def installed(self, refresh: bool = False) -> dict | None:
+        ts, cache = self._installed_cache
+        if refresh or time.time() - ts > 60:
+            folders = {f["folder"] for f in self.registry.all_files()}
+            cache = self.backend.installed_files(folders)
+            self._installed_cache = (time.time(), cache)
+        return cache
+
+    def missing_files(self, model: dict, installed: dict | None = None) -> list[dict]:
+        inst = installed if installed is not None else self.installed()
+        if inst is None:
+            return []
+        missing = []
+        for f in model.get("files", []):
+            names = inst.get(f["folder"], set())
+            if f["name"] not in names and not any(n.endswith("/" + f["name"]) for n in names):
+                missing.append(f)
+        return missing
+
+    def models(self, refresh: bool = False) -> dict:
+        inst = self.installed(refresh)
+        out = {}
+        for kind in ("image", "video", "upscale"):
+            items = []
+            for m in self.registry.list(kind):
+                missing = self.missing_files(m, inst)
+                nodes_ok = True
+                if inst is not None and m.get("custom_nodes"):
+                    nodes_ok = "UnetLoaderGGUF" in inst.get("_nodes", set())
+                stats = self.settings.model_stats.get(m["id"])
+                items.append({**m, "installed": None if inst is None else (not missing and nodes_ok),
+                              "missing_files": missing, "custom_nodes_ok": nodes_ok,
+                              "avg_seconds": stats["avg_seconds"] if stats else m.get("est_seconds"),
+                              "download_gb": round(sum(f.get("size_gb", 0) for f in missing), 1)})
+            out[kind] = items
+        out["selected"] = {"image": self._default_models("image"), "video": self._default_models("video")}
+        return out
+
+    def _default_models(self, kind: str) -> list[str]:
+        chosen = self.settings.get(f"default_{kind}_models")
+        return chosen if chosen else self.registry.defaults(kind)
+
+    def _resolve_models(self, kind: str, ids) -> list[dict]:
+        ids = ids or self._default_models(kind)
+        models = []
+        for mid in ids:
+            m = self.registry.get(mid)
+            if not m or m["kind"] != kind:
+                raise ProjectError(f"Unknown {kind} model: {mid}")
+            models.append(m)
+        if not models:
+            raise ProjectError(f"Choose at least one {kind} model.")
+        return models
+
+    def eta_seconds(self, model_id: str) -> float:
+        s = self.settings.model_stats.get(model_id)
+        if s:
+            return s["avg_seconds"]
+        m = self.registry.get(model_id)
+        return (m or {}).get("est_seconds", 60)
+
+    # -- director helpers ----------------------------------------------------
+    def _references(self, brief: dict) -> list[dict]:
+        out = []
+        for rid in brief.get("reference_ids", []):
+            r = self.refs.get(rid)
+            if r:
+                out.append(r.to_dict())
+        logo = (brief.get("brand") or {}).get("logo_reference_id")
+        if logo and logo not in brief.get("reference_ids", []):
+            r = self.refs.get(logo)
+            if r:
+                out.append({**r.to_dict(), "role": "logo"})
+        return out
+
+    def _reference_images(self, refs: list[dict], limit: int = 6) -> list[tuple[str, bytes, str]]:
+        images = []
+        for r in refs:
+            if len(images) >= limit or r.get("source") != "upload":
+                continue
+            ref = self.refs.get(r["id"])
+            path = self.refs.path_for(ref) if ref else None
+            if not path or not path.exists():
+                continue
+            label = f"Reference image ({r.get('role')}): {r.get('title')}" + (f" - {r['notes']}" if r.get("notes") else "")
+            if r["kind"] == "image":
+                conv = media.to_jpeg_for_vision(path)
+                if conv:
+                    images.append((label, conv[0], conv[1]))
+            elif r["kind"] == "video":
+                frame = media.video_frame_jpeg(path)
+                if frame:
+                    images.append((label.replace("Reference image", "Frame from reference video"), frame, "image/jpeg"))
+        return images
+
+    def _asset_for_vision(self, pid: str, c: dict) -> tuple[bytes, str] | None:
+        if not c.get("file"):
+            return None
+        path = self.projects.asset_path(pid, c["file"])
+        if c["kind"] == "video":
+            if (c.get("media_type") or "").startswith("image/"):  # demo-mode GIF
+                return media.to_jpeg_for_vision(path)
+            frame = media.video_frame_jpeg(path, at=(c.get("duration") or 3) / 2)
+            return (frame, "image/jpeg") if frame else None
+        return media.to_jpeg_for_vision(path)
+
+    def _record_usage(self, p: dict, director) -> None:
+        u = getattr(director, "last_usage", None) or {}
+        if not u.get("input_tokens") and not u.get("output_tokens"):
+            return
+        du = p["director_usage"]
+        du["input_tokens"] += u.get("input_tokens", 0)
+        du["output_tokens"] += u.get("output_tokens", 0)
+        du["cost_usd"] = round(du["cost_usd"] + u.get("cost_usd", 0.0), 5)
+        du["calls"] += 1
+        self.settings.add_usage(u.get("cost_usd", 0.0))
+
+    def _run_director(self, pid: str, action: str, message: str, work, done) -> None:
+        """Run ``work(director, project_snapshot)`` in a thread, then ``done(project, result)`` under lock."""
+        def start(p):
+            if p.get("busy"):
+                raise ProjectError(f"The director is busy ({p['busy']['message']}). Try again in a moment.")
+            p["busy"] = {"action": action, "message": message, "started_at": now()}
+            p["last_error"] = None
+        self.projects.mutate(pid, start, persist=False)
+
+        def run():
+            director = None
+            try:
+                director = self.director()
+                snapshot = self.projects.get(pid)
+                result = work(director, snapshot)
+
+                def finish(p):
+                    p["busy"] = None
+                    self._record_usage(p, director)
+                    done(p, result)
+                self.projects.mutate(pid, finish)
+            except KeyError:
+                return  # project deleted meanwhile
+            except Exception as e:  # noqa: BLE001 - report every failure to the UI
+                if not isinstance(e, (DirectorError, ProjectError, ComfyError)):
+                    traceback.print_exc()
+
+                def fail(p):
+                    p["busy"] = None
+                    if director is not None:
+                        self._record_usage(p, director)
+                    p["last_error"] = {"action": action, "message": str(e), "at": now()}
+                    self.projects.log(p, f"Director error ({action}): {e}")
+                try:
+                    self.projects.mutate(pid, fail)
+                except KeyError:
+                    pass
+        threading.Thread(target=run, daemon=True, name=f"director-{action}").start()
+
+    # -- concepts ------------------------------------------------------------
+    def generate_concepts(self, pid: str, count: int | None = None) -> dict:
+        count = int(count or self.settings.get("concept_count", 3))
+        shots = int(self.settings.get("shots_per_concept", 3))
+
+        def work(d, p):
+            refs = self._references(p["brief"])
+            return d.concepts(p["brief"], refs, self._reference_images(refs), count=count, shots=shots)
+
+        def done(p, result):
+            concepts = []
+            for c in (result or {}).get("concepts", [])[:count]:
+                concepts.append({**c, "id": new_id()})
+            if not concepts:
+                raise DirectorError("The director returned no concepts.")
+            p["concepts"] = concepts
+            p["concept_id"] = None
+            self.projects.log(p, f"Director proposed {len(concepts)} concepts.")
+        self._run_director(pid, "concepts", "Developing creative concepts", work, done)
+        return self.projects.get(pid)
+
+    def select_concept(self, pid: str, concept_id: str) -> dict:
+        def fn(p):
+            c = next((c for c in p["concepts"] if c["id"] == concept_id), None)
+            if not c:
+                raise ProjectError("Unknown concept.")
+            if p["concept_id"] == concept_id and p["shots"]:
+                return
+            if any(s["images"] for s in p["shots"]):
+                # Keep generated work; just re-point the concept and add any missing shots.
+                p["concept_id"] = concept_id
+                return
+            p["concept_id"] = concept_id
+            p["shots"] = [new_shot(i, s.get("description", ""), s.get("camera", ""))
+                          for i, s in enumerate(c.get("shots") or [{"description": c.get("logline", ""), "camera": ""}])]
+            self.projects.log(p, f"Concept chosen: {c.get('title')}.")
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def add_custom_concept(self, pid: str, data: dict) -> dict:
+        def fn(p):
+            c = {"id": new_id(), "title": str(data.get("title") or "My concept")[:120],
+                 "logline": str(data.get("logline") or ""), "visual_style": str(data.get("visual_style") or ""),
+                 "palette": list(data.get("palette") or []), "mood": str(data.get("mood") or ""),
+                 "setting": str(data.get("setting") or ""), "why_it_works": "Written by you.",
+                 "shots": [{"description": str(s.get("description", "")), "camera": str(s.get("camera", ""))}
+                           for s in (data.get("shots") or []) if isinstance(s, dict)]
+                 or [{"description": str(data.get("logline") or ""), "camera": ""}]}
+            p["concepts"].append(c)
+            return c
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def _concept(self, p: dict) -> dict | None:
+        return next((c for c in p["concepts"] if c["id"] == p.get("concept_id")), None)
+
+    def _shot(self, p: dict, sid: str) -> dict:
+        s = next((s for s in p["shots"] if s["id"] == sid), None)
+        if not s:
+            raise ProjectError("Unknown shot.")
+        return s
+
+    # -- shots ---------------------------------------------------------------
+    def add_shot(self, pid: str, data: dict) -> dict:
+        def fn(p):
+            if not p.get("concept_id"):
+                raise ProjectError("Choose a concept first.")
+            p["shots"].append(new_shot(len(p["shots"]), str(data.get("description") or ""), str(data.get("camera") or "")))
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def update_shot(self, pid: str, sid: str, data: dict) -> dict:
+        def fn(p):
+            s = self._shot(p, sid)
+            for k in ("description", "camera"):
+                if k in data:
+                    s[k] = str(data[k] or "")
+            if "index" in data:  # reorder
+                p["shots"].remove(s)
+                p["shots"].insert(max(0, min(len(p["shots"]), int(data["index"]))), s)
+                for i, sh in enumerate(p["shots"]):
+                    sh["index"] = i
+            for kind in ("image", "video"):
+                if f"{kind}_prompts" in data and isinstance(data[f"{kind}_prompts"], dict):
+                    for mid, pr in data[f"{kind}_prompts"].items():
+                        if isinstance(pr, dict):
+                            s[f"{kind}_prompts"].setdefault(mid, {}).update(
+                                {k: str(v) for k, v in pr.items() if k in ("prompt", "negative_prompt", "motion_intensity")})
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def delete_shot(self, pid: str, sid: str) -> dict:
+        def fn(p):
+            s = self._shot(p, sid)
+            if len(p["shots"]) == 1:
+                raise ProjectError("A project needs at least one shot.")
+            for c in s["images"] + s["videos"]:
+                if c["status"] in ACTIVE:
+                    self._cancel_candidate(p, c)
+            p["shots"].remove(s)
+            for i, sh in enumerate(p["shots"]):
+                sh["index"] = i
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    # -- image round -----------------------------------------------------------
+    def start_images(self, pid: str, sid: str, payload: dict | None = None) -> dict:
+        payload = payload or {}
+        models = self._resolve_models("image", payload.get("models"))
+        variations = max(1, min(6, int(payload.get("variations") or self.settings.get("variations_per_model", 1))))
+        given = payload.get("prompts") or {}
+        init_ref = payload.get("init_reference_id")
+        denoise = float(payload.get("denoise") or 0.65)
+        if init_ref and not self.refs.get(init_ref):
+            raise ProjectError("Unknown reference for the starting image.")
+        p0 = self.projects.get(pid)
+        if p0 is None:
+            raise KeyError(pid)
+        shot0 = self._shot(p0, sid)
+        reuse = bool(payload.get("reuse_prompts"))
+        have = {m["id"]: given.get(m["id"]) or (shot0["image_prompts"].get(m["id"]) if reuse else None) for m in models}
+
+        def enqueue(p, prompts):
+            s = self._shot(p, sid)
+            s["image_prompts"].update(prompts)
+            s["image_review"] = None
+            new = []
+            for m in models:
+                pr = prompts.get(m["id"]) or {}
+                for _ in range(variations):
+                    c = new_candidate("image", m["id"], pr.get("prompt", ""), pr.get("negative_prompt", ""),
+                                      init_reference_id=init_ref, denoise=denoise if init_ref else None)
+                    s["images"].append(c)
+                    new.append(c["id"])
+            self.projects.log(p, f"Queued {len(new)} images across {len(models)} models.")
+            self._enqueue(pid, new)
+
+        if all(v and v.get("prompt") for v in have.values()):
+            self.projects.mutate(pid, lambda p: enqueue(p, have))
+            return self.projects.get(pid)
+
+        def work(d, p):
+            refs = self._references(p["brief"])
+            s = self._shot(p, sid)
+            need = [m for m in models if not (have.get(m["id"]) or {}).get("prompt")]
+            res = d.image_prompts(p["brief"], refs, self._concept(p), s, need, self._reference_images(refs))
+            prompts = normalise_prompts(res, need)
+            prompts.update({k: v for k, v in have.items() if v and v.get("prompt")})
+            return prompts
+        self._run_director(pid, "image_prompts", "Writing image prompts for each model", work, enqueue)
+        return self.projects.get(pid)
+
+    def add_own_image(self, pid: str, sid: str, reference_id: str) -> dict:
+        """Use an uploaded photo as a candidate (e.g. a real product shot)."""
+        ref = self.refs.get(reference_id)
+        if not ref or ref.kind != "image" or ref.source != "upload":
+            raise ProjectError("Pick an uploaded image reference.")
+        src = self.refs.path_for(ref)
+
+        def fn(p):
+            s = self._shot(p, sid)
+            c = new_candidate("image", "upload", ref.notes or ref.title, source="upload")
+            name = f"{c['id']}{src.suffix.lower()}"
+            (self.projects.assets_dir(pid) / name).write_bytes(src.read_bytes())
+            size = media.image_size(src.read_bytes()[:65536]) or (None, None)
+            c.update(status="done", progress=1.0, stage="done", file=name, media_type=ref.media_type,
+                     width=size[0], height=size[1], finished_at=now(), title=ref.title)
+            s["images"].append(c)
+            self.projects.log(p, f"Added your image '{ref.title}' as a candidate.")
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def review(self, pid: str, sid: str, kind: str = "image") -> dict:
+        if kind not in ("image", "video"):
+            raise ProjectError("kind must be image or video.")
+
+        def work(d, p):
+            s = self._shot(p, sid)
+            items = []
+            for c in s[kind + "s"]:
+                if c["status"] != "done":
+                    continue
+                v = self._asset_for_vision(pid, c)
+                if v:
+                    m = self.registry.get(c["model_id"]) or {"name": c["model_id"]}
+                    items.append((c["id"], v[0], v[1], m["name"]))
+            if len(items) < 2:
+                raise ProjectError(f"Need at least two finished {kind}s to compare.")
+            return d.review(p["brief"], self._references(p["brief"]), self._concept(p), s, items[:12], kind)
+
+        def done(p, result):
+            s = self._shot(p, sid)
+            by_id = {r["candidate_id"]: r for r in (result or {}).get("reviews", [])}
+            for c in s[kind + "s"]:
+                if c["id"] in by_id:
+                    r = by_id[c["id"]]
+                    c["review"] = {"score": r.get("score"), "strengths": r.get("strengths"), "issues": r.get("issues"),
+                                   "pick": c["id"] == result.get("pick_id")}
+            s[f"{kind}_review"] = {"pick_id": result.get("pick_id"), "summary": result.get("summary"), "at": now()}
+            self.projects.log(p, f"Director reviewed the {kind}s.")
+        self._run_director(pid, f"review_{kind}s", f"Reviewing the {kind}s", work, done)
+        return self.projects.get(pid)
+
+    # -- candidate actions -------------------------------------------------------
+    def select(self, pid: str, cid: str) -> dict:
+        def fn(p):
+            s, c = find_candidate(p, cid)
+            if not c:
+                raise ProjectError("Unknown candidate.")
+            if c["status"] != "done":
+                raise ProjectError("That one hasn't finished yet.")
+            if c["kind"] == "image":
+                if s["chosen_image_id"] != cid:
+                    s["chosen_image_id"] = cid
+                    s["chosen_video_id"] = None
+            else:
+                s["chosen_video_id"] = cid
+            self.projects.log(p, f"Picked {c['kind']} from {c['model_id']} for shot {s['index'] + 1}.")
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def unselect(self, pid: str, sid: str, kind: str) -> dict:
+        def fn(p):
+            s = self._shot(p, sid)
+            if kind == "image":
+                s["chosen_image_id"] = None
+            s["chosen_video_id"] = None
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def favorite(self, pid: str, cid: str, value: bool = True) -> dict:
+        def fn(p):
+            _, c = find_candidate(p, cid)
+            if not c:
+                raise ProjectError("Unknown candidate.")
+            c["favorite"] = bool(value)
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def regenerate(self, pid: str, cid: str, payload: dict | None = None) -> dict:
+        """Re-run a candidate. Optional: new prompt/negative/seed, or ``feedback`` for the director."""
+        payload = payload or {}
+        p0 = self.projects.get(pid)
+        if p0 is None:
+            raise KeyError(pid)
+        s0, c0 = find_candidate(p0, cid)
+        if not c0 or c0.get("source") == "upload":
+            raise ProjectError("That candidate can't be regenerated.")
+        count = max(1, min(6, int(payload.get("count") or 1)))
+        keep_seed = payload.get("seed") == "same"
+
+        def enqueue(p, pr):
+            s, c = find_candidate(p, cid)
+            if not c:
+                raise ProjectError("Unknown candidate.")
+            new = []
+            for i in range(count):
+                seed = c["seed"] if keep_seed and i == 0 else (
+                    int(payload["seed"]) if isinstance(payload.get("seed"), int) and i == 0 else None)
+                extra = {k: c.get(k) for k in ("init_reference_id", "denoise", "motion_intensity", "source_image_id")
+                         if c.get(k) is not None}
+                n = new_candidate(c["kind"], c["model_id"], pr["prompt"], pr.get("negative_prompt", ""), seed,
+                                  parent_id=c["id"], **extra)
+                if pr.get("motion_intensity"):
+                    n["motion_intensity"] = pr["motion_intensity"]
+                s[c["kind"] + "s"].append(n)
+                new.append(n["id"])
+            if pr.get("note"):
+                self.projects.log(p, f"Director: {pr['note']}")
+            self._enqueue(pid, new)
+
+        if payload.get("feedback"):
+            model = self.registry.get(c0["model_id"]) or {"name": c0["model_id"], "prompt_style": "natural"}
+
+            def work(d, p):
+                _, c = find_candidate(p, cid)
+                img = self._asset_for_vision(pid, c) if c.get("status") == "done" else None
+                res = d.refine(p["brief"], model, c["kind"], c["prompt"], c.get("negative_prompt"),
+                               str(payload["feedback"]), img)
+                return {"prompt": res.get("prompt") or c["prompt"], "negative_prompt": res.get("negative_prompt", ""),
+                        "note": res.get("note")}
+            self._run_director(pid, "refine", "Reworking the prompt from your feedback", work, enqueue)
+            return self.projects.get(pid)
+
+        pr = {"prompt": payload.get("prompt", c0["prompt"]),
+              "negative_prompt": payload.get("negative_prompt", c0.get("negative_prompt", "")),
+              "motion_intensity": payload.get("motion_intensity")}
+        self.projects.mutate(pid, lambda p: enqueue(p, pr))
+        return self.projects.get(pid)
+
+    def upscale(self, pid: str, cid: str) -> dict:
+        m = (self.registry.list("upscale") or [None])[0]
+        if not m:
+            raise ProjectError("No upscale model configured.")
+
+        def fn(p):
+            s, c = find_candidate(p, cid)
+            if not c or c["kind"] != "image" or c["status"] != "done":
+                raise ProjectError("Pick a finished image to upscale.")
+            n = new_candidate("image", m["id"], c["prompt"], c.get("negative_prompt", ""), c["seed"],
+                              parent_id=c["id"], upscale_of=c["id"])
+            s["images"].append(n)
+            self._enqueue(pid, [n["id"]])
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def cancel(self, pid: str, cid: str) -> dict:
+        def fn(p):
+            _, c = find_candidate(p, cid)
+            if not c:
+                raise ProjectError("Unknown candidate.")
+            self._cancel_candidate(p, c)
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def _cancel_candidate(self, p: dict, c: dict) -> None:
+        with self._qcond:
+            key = (p["id"], c["id"])
+            if key in self._queue:
+                self._queue.remove(key)
+                c.update(status="cancelled", stage="cancelled", finished_at=now())
+            elif self._running == key:
+                self._cancel.add(c["id"])
+                c["stage"] = "cancelling"
+
+    def delete_candidate(self, pid: str, cid: str) -> dict:
+        def fn(p):
+            s, c = find_candidate(p, cid)
+            if not c:
+                raise ProjectError("Unknown candidate.")
+            if c["status"] in ACTIVE:
+                self._cancel_candidate(p, c)
+                if c["status"] in ACTIVE:
+                    raise ProjectError("It's generating right now; cancel it first.")
+            s[c["kind"] + "s"].remove(c)
+            if s["chosen_image_id"] == cid:
+                s["chosen_image_id"] = s["chosen_video_id"] = None
+            if s["chosen_video_id"] == cid:
+                s["chosen_video_id"] = None
+            if c.get("file"):
+                path = self.projects.asset_path(pid, c["file"])
+                if path and path.exists():
+                    path.unlink()
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    # -- video round -------------------------------------------------------------
+    def start_videos(self, pid: str, sid: str, payload: dict | None = None) -> dict:
+        payload = payload or {}
+        models = self._resolve_models("video", payload.get("models"))
+        given = payload.get("prompts") or {}
+        p0 = self.projects.get(pid)
+        if p0 is None:
+            raise KeyError(pid)
+        s0 = self._shot(p0, sid)
+        image_id = s0.get("chosen_image_id")
+        if not image_id:
+            raise ProjectError("Pick the image for this shot first.")
+        reuse = bool(payload.get("reuse_prompts"))
+        have = {m["id"]: given.get(m["id"]) or (s0["video_prompts"].get(m["id"]) if reuse else None) for m in models}
+        variations = max(1, min(4, int(payload.get("variations") or 1)))
+
+        def enqueue(p, prompts):
+            s = self._shot(p, sid)
+            s["video_prompts"].update(prompts)
+            s["video_review"] = None
+            new = []
+            for m in models:
+                pr = prompts.get(m["id"]) or {}
+                for _ in range(variations):
+                    c = new_candidate("video", m["id"], pr.get("prompt", ""), pr.get("negative_prompt", ""),
+                                      source_image_id=image_id, motion_intensity=pr.get("motion_intensity") or "medium")
+                    s["videos"].append(c)
+                    new.append(c["id"])
+            self.projects.log(p, f"Queued {len(new)} clips across {len(models)} video models.")
+            self._enqueue(pid, new)
+
+        def has_prompt(m, v):
+            return v is not None and (v.get("prompt") or m.get("prompt_style") == "none")
+
+        if all(has_prompt(m, have[m["id"]]) for m in models):
+            self.projects.mutate(pid, lambda p: enqueue(p, have))
+            return self.projects.get(pid)
+
+        def work(d, p):
+            s = self._shot(p, sid)
+            _, still_c = find_candidate(p, image_id)
+            still = self._asset_for_vision(pid, still_c) if still_c else None
+            need = [m for m in models if not has_prompt(m, have[m["id"]])]
+            res = d.video_prompts(p["brief"], self._references(p["brief"]), self._concept(p), s, need, still)
+            prompts = normalise_prompts(res, need)
+            prompts.update({k: v for k, v in have.items() if v is not None and (v.get("prompt") or k not in prompts)})
+            return prompts
+        self._run_director(pid, "video_prompts", "Directing the motion for each video model", work, enqueue)
+        return self.projects.get(pid)
+
+    # -- copy & export -------------------------------------------------------------
+    def ad_copy(self, pid: str) -> dict:
+        def work(d, p):
+            return d.ad_copy(p["brief"], self._references(p["brief"]), self._concept(p))
+
+        def done(p, result):
+            p["copy"] = {**(result or {}), "updated_at": now()}
+            self.projects.log(p, "Director wrote the ad copy.")
+        self._run_director(pid, "copy", "Writing ad copy", work, done)
+        return self.projects.get(pid)
+
+    def update_copy(self, pid: str, data: dict) -> dict:
+        def fn(p):
+            cur = p.get("copy") or {}
+            for k in ("headline", "tagline", "cta", "caption", "voiceover", "end_card_color"):
+                if k in data:
+                    cur[k] = str(data[k] or "")
+            if "hashtags" in data:
+                tags = data["hashtags"]
+                cur["hashtags"] = [t.strip().lstrip("#") for t in (tags.split(",") if isinstance(tags, str) else tags) if str(t).strip()]
+            cur["updated_at"] = now()
+            p["copy"] = cur
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def export(self, pid: str, payload: dict | None = None) -> dict:
+        payload = payload or {}
+        p0 = self.projects.get(pid)
+        if p0 is None:
+            raise KeyError(pid)
+        shot_ids = payload.get("shot_ids") or [s["id"] for s in p0["shots"] if s.get("chosen_video_id")]
+        clips = []
+        for sid in shot_ids:
+            s = self._shot(p0, sid)
+            _, c = find_candidate(p0, s.get("chosen_video_id") or "")
+            if c and c.get("file"):
+                clips.append(self.projects.asset_path(pid, c["file"]))
+        if not clips:
+            raise ProjectError("Pick at least one clip before exporting.")
+        end_card = None
+        if payload.get("end_card", True):
+            cp = p0.get("copy") or {}
+            brand = p0["brief"].get("brand") or {}
+            end_card = {"headline": payload.get("headline") or cp.get("headline") or brand.get("tagline") or p0["brief"].get("product"),
+                        "cta": payload.get("cta") or cp.get("cta") or brand.get("cta"),
+                        "color": payload.get("color") or cp.get("end_card_color") or "#111111"}
+        w, h = {"16:9": (1280, 720), "9:16": (720, 1280), "1:1": (1080, 1080), "4:5": (864, 1080)}[p0["brief"]["aspect_ratio"]]
+        music = None
+        if payload.get("music_reference_id"):
+            r = self.refs.get(payload["music_reference_id"])
+            music = self.refs.path_for(r) if r else None
+        export = {"id": new_id(), "status": "rendering", "created_at": now(), "file": None, "error": None,
+                  "shots": len(clips), "end_card": bool(end_card)}
+        self.projects.mutate(pid, lambda p: p.setdefault("exports", []).append(export))
+
+        def run():
+            name = f"export_{export['id']}.mp4"
+            out = self.projects.assets_dir(pid) / name
+            try:
+                if not media.which("ffmpeg") and len(clips) == 1 and clips[0].suffix == ".mp4":
+                    out.write_bytes(clips[0].read_bytes())
+                    note = "ffmpeg not installed: exported the chosen clip without an end card."
+                else:
+                    media.export_ad(clips, out, w, h, end_card, music)
+                    note = None
+                result = {"status": "done", "file": name, "note": note}
+            except Exception as e:  # noqa: BLE001
+                result = {"status": "failed", "error": str(e)}
+
+            def fin(p):
+                e = next((e for e in p.get("exports", []) if e["id"] == export["id"]), None)
+                if e:
+                    e.update(result, finished_at=now())
+                self.projects.log(p, "Export finished." if result["status"] == "done" else f"Export failed: {result.get('error')}")
+            try:
+                self.projects.mutate(pid, fin)
+            except KeyError:
+                pass
+        threading.Thread(target=run, daemon=True, name="export").start()
+        return self.projects.get(pid)
+
+    # -- GPU queue -------------------------------------------------------------------
+    def _enqueue(self, pid: str, cids: list[str]) -> None:
+        with self._qcond:
+            for cid in cids:
+                self._queue.append((pid, cid))
+            self._qcond.notify_all()
+
+    def queue(self) -> dict:
+        with self._qcond:
+            items = ([self._running] if self._running else []) + list(self._queue)
+        out, total = [], 0.0
+        with self.projects.lock:
+            for pid, cid in items:
+                try:
+                    p = self.projects.raw(pid)
+                except KeyError:
+                    continue
+                s, c = find_candidate(p, cid)
+                if not c:
+                    continue
+                eta = self.eta_seconds(c["model_id"])
+                remaining = eta * (1 - (c.get("progress") or 0))
+                total += remaining
+                m = self.registry.get(c["model_id"]) or {"name": c["model_id"]}
+                out.append({"project_id": pid, "project_name": p["name"], "shot_id": s["id"], "shot_index": s["index"],
+                            "candidate_id": cid, "kind": c["kind"], "model_id": c["model_id"], "model_name": m["name"],
+                            "status": c["status"], "progress": c.get("progress"), "stage": c.get("stage"),
+                            "eta_seconds": round(remaining), "finishes_in_seconds": round(total)})
+        return {"items": out, "total_eta_seconds": round(total), "running": bool(self._running)}
+
+    def cancel_all(self, pid: str | None = None) -> dict:
+        with self._qcond:
+            items = list(self._queue) + ([self._running] if self._running else [])
+        for p_id, cid in items:
+            if pid and p_id != pid:
+                continue
+            try:
+                self.cancel(p_id, cid)
+            except (KeyError, ProjectError):
+                pass
+        return self.queue()
+
+    def _work_loop(self):
+        while not self._stop:
+            with self._qcond:
+                while not self._queue and not self._stop:
+                    self._qcond.wait(5)
+                if self._stop:
+                    return
+                item = self._queue.pop(0)
+                self._running = item
+            try:
+                self._process(*item)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+            finally:
+                with self._qcond:
+                    self._running = None
+                    self._cancel.discard(item[1])
+
+    def process_next(self) -> bool:
+        """Run one queued job synchronously (used by tests / when the worker is off)."""
+        with self._qcond:
+            if not self._queue:
+                return False
+            item = self._queue.pop(0)
+            self._running = item
+        try:
+            self._process(*item)
+        finally:
+            with self._qcond:
+                self._running = None
+                self._cancel.discard(item[1])
+        return True
+
+    def _update(self, pid, cid, persist=True, **fields):
+        def fn(p):
+            _, c = find_candidate(p, cid)
+            if c:
+                c.update(fields)
+            return c
+        try:
+            return self.projects.mutate(pid, fn, persist)
+        except KeyError:
+            return None
+
+    def _process(self, pid: str, cid: str) -> None:
+        with self.projects.lock:
+            try:
+                p = self.projects.raw(pid)
+            except KeyError:
+                return
+            s, c = find_candidate(p, cid)
+            if not c or c["status"] != "queued":
+                return
+            c = dict(c)
+            brief = dict(p["brief"])
+            source_file = None
+            src_id = c.get("source_image_id") or c.get("upscale_of")
+            if src_id:
+                _, src = find_candidate(p, src_id)
+                source_file = self.projects.asset_path(pid, src["file"]) if src and src.get("file") else None
+        model = self.registry.get(c["model_id"])
+        started = time.time()
+        self._update(pid, cid, status="running", stage="starting", started_at=now(), progress=0.0, error=None)
+        backend = self.backend
+        try:
+            if not model:
+                raise ProjectError(f"Unknown model {c['model_id']}.")
+            missing = self.missing_files(model)
+            if missing:
+                raise ProjectError("Model files missing in ComfyUI: " + ", ".join(f"{f['folder']}/{f['name']}" for f in missing)
+                                   + f". Run: python3 scripts/download_models.py --models {model['id']}")
+            kind = model["kind"]
+            if self._last_kind and self._last_kind != kind and self.settings.get("free_memory_between_stages"):
+                backend.free()
+            self._last_kind = kind
+
+            def progress(frac, stage):
+                if cid in self._cancel:
+                    return
+                self._update(pid, cid, persist=False, progress=round(float(frac), 3), stage=stage)
+
+            def cancelled():
+                return cid in self._cancel
+
+            if kind == "image":
+                init = None
+                if c.get("init_reference_id"):
+                    ref = self.refs.get(c["init_reference_id"])
+                    if ref and self.refs.path_for(ref):
+                        init = backend.upload_image(self.refs.path_for(ref))
+                graph = workflows.build_image(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
+                                              brief["aspect_ratio"], init_image=init, denoise=c.get("denoise") or 0.65)
+                outputs = backend.run(graph, progress, cancelled)
+            elif kind == "upscale":
+                if not source_file or not source_file.exists():
+                    raise ProjectError("The source image is gone.")
+                graph = workflows.build_upscale(model, backend.upload_image(source_file))
+                outputs = backend.run(graph, progress, cancelled)
+            else:
+                if not source_file or not source_file.exists():
+                    raise ProjectError("The chosen start image is gone.")
+                start = backend.upload_image(source_file)
+                seconds = float(self.settings.get("clip_seconds", 3.0))
+                overrides = {}
+                if model["family"] == "svd":
+                    overrides["motion_bucket_id"] = MOTION_BUCKETS.get(c.get("motion_intensity") or "medium", 127)
+                graph = workflows.build_video(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
+                                              brief["aspect_ratio"], start, seconds, overrides)
+                try:
+                    outputs = backend.run(graph, progress, cancelled)
+                except ComfyValidationError as e:
+                    if "SaveVideo" not in str(e) and "codec" not in str(e):
+                        raise
+                    graph = workflows.build_video(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
+                                                  brief["aspect_ratio"], start, seconds, overrides, legacy_save=True)
+                    outputs = backend.run(graph, progress, cancelled)
+            data, fname = outputs[0]
+            ext = Path(fname).suffix.lower() or (".png" if kind != "video" else ".mp4")
+            name = f"{cid}{ext}"
+            (self.projects.assets_dir(pid) / name).write_bytes(data)
+            mtype = EXT_TYPES.get(ext, "application/octet-stream")
+            size = media.image_size(data[:65536]) if mtype.startswith("image/") else None
+            dims = {}
+            if kind == "video":
+                vd = workflows.describe_video(model, brief["aspect_ratio"], float(self.settings.get("clip_seconds", 3.0)))
+                dims = {"width": vd["width"], "height": vd["height"], "duration": vd["duration"], "fps": vd["fps"]}
+            if size:
+                dims.update(width=size[0], height=size[1])
+            elapsed = round(time.time() - started, 1)
+            self._update(pid, cid, status="done", stage="done", progress=1.0, file=name, media_type=mtype,
+                         finished_at=now(), elapsed_seconds=elapsed, **dims)
+            if not getattr(backend, "mock", False) and not isinstance(backend, MockComfy):
+                self.settings.record_time(model["id"], elapsed)
+            self._after_done(pid, cid)
+        except Exception as e:  # noqa: BLE001
+            was_cancelled = cid in self._cancel or str(e) == "Cancelled."
+            if not isinstance(e, (ComfyError, ProjectError)):
+                traceback.print_exc()
+            self._update(pid, cid, status="cancelled" if was_cancelled else "failed",
+                         stage="cancelled" if was_cancelled else "failed",
+                         error=None if was_cancelled else str(e), finished_at=now(),
+                         elapsed_seconds=round(time.time() - started, 1))
+
+    def _after_done(self, pid: str, cid: str) -> None:
+        """When a round finishes, let the director review it automatically."""
+        if not self.settings.get("auto_review"):
+            return
+        try:
+            p = self.projects.get(pid)
+        except KeyError:
+            return
+        if not p:
+            return
+        s, c = find_candidate(p, cid)
+        if not c or c["kind"] not in ("image", "video"):
+            return
+        items = s[c["kind"] + "s"]
+        if any(x["status"] in ACTIVE for x in items) or sum(x["status"] == "done" for x in items) < 2:
+            return
+        if s.get(f"{c['kind']}_review") or p.get("busy"):
+            return
+        try:
+            d = self.director()
+        except DirectorError:
+            return
+        if isinstance(d, OfflineDirector):
+            return
+        try:
+            self.review(pid, s["id"], c["kind"])
+        except ProjectError:
+            pass
