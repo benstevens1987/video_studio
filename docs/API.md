@@ -20,10 +20,12 @@ re-fetch the affected project(s). It sends a comment keepalive every 15 s. Recon
 `brief.video_type` is one of `advert`, `short_film`, `music_video`, `explainer`, `documentary`, `social`,
 `other` (labels in `GET /api/presets`). The director's concepts and prompts are worded for that kind:
 only adverts get product hero shots, brand colours, ad copy and an end card. When `video_type` is left
-out, empty or `null` on a new project, it is guessed from whole words in the description: advert words
-("ad", "advert", "commercial", "promo") win first; then words that name a kind outright ("short film",
-"music video", "documentary", "explainer", "how to", "tutorial"); then a filled-in product or brand
-means `advert`; then weaker hints ("story of", "song", "lyrics", "portrait of"); else `other`. So
+out, empty or `null` on a new project, it is guessed from whole words in the description, with hyphens
+treated as spaces ("short-film" matches "short film"): words that name a kind outright ("short film",
+"music video", "documentary", "explainer", "how to", "tutorial") win first; then advert words ("ad",
+"advert", "advertising", "commercial", "promo"); then a filled-in product or brand means `advert`; then
+weaker hints ("story of", "song", "lyrics", "portrait of"); else `other`. So "a documentary about a
+commercial fishing crew" is a documentary, "music video for my band, no ads" is a music video,
 "a lyrical ad for Aurora cold brew" is an advert, and "the story of our brand" with a product set stays
 an advert. On an update, an empty or `null` `video_type` keeps the current type. Projects saved before
 video types existed, or with an empty `video_type`, load and behave as adverts.
@@ -49,7 +51,7 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
     "video_type": "short_film",       // see /api/presets video_types; inferred if left out (below)
     "duration_seconds": 30,           // 3–60, default 15; sets how many shots are planned
     "end_card": false,                // export a closing card by default (default: true only for adverts)
-    "ad_copy": false,                 // UI hint: show the copy step by default (default: true only for adverts)
+    "ad_copy": false,                 // UI hint: show the copy step by default (default: true only for adverts; not read by the screens yet)
     "tone": "cinematic", "style_notes": "…", "avoid": "…",
     "platform": "youtube", "aspect_ratio": "16:9",
     // Advert fields: optional, only used when video_type is "advert".
@@ -111,7 +113,8 @@ shot has a chosen clip (`finish`).
 For adverts: headline, tagline, call to action, caption, hashtags, voiceover. For other kinds of video
 the same fields hold a title (`headline`), subtitle (`tagline`), an optional closing line (`cta`, often
 empty), a caption to post it with, hashtags and narration (`voiceover`, empty when narration doesn't suit,
-e.g. a music video). Only show it by default when `brief.ad_copy` is true.
+e.g. a music video). Only show it by default when `brief.ad_copy` is true. Note: the current screens
+(`studio/static/`) do not read `brief.ad_copy` yet; it is a hint for the next UI update.
 ```jsonc
 {"headline": "…", "tagline": "…", "cta": "Shop now", "caption": "…", "hashtags": ["coldbrew"],
  "voiceover": "…", "end_card_color": "#111111", "updated_at": "…"}

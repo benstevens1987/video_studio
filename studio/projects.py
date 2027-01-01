@@ -51,14 +51,16 @@ def new_id() -> str:
 
 
 # Words that name the kind of video, matched as whole words/phrases against the description
-# when no video_type is given. Advert words are checked first, so "a lyrical ad for X" stays an
-# advert. STRONG phrases name the kind outright and beat a filled-in product or brand; WEAK words
-# only hint at it, so a brief with a product set and "the story of our brand" stays an advert.
+# when no video_type is given (hyphens count as spaces, so "short-film" matches "short film").
+# STRONG phrases name the kind outright and are checked first, so "a documentary about a
+# commercial fishing crew" is a documentary. Advert words come next, so "a lyrical ad for X" stays
+# an advert. Then a filled-in product or brand means an advert; WEAK words only hint at the kind,
+# so a brief with a product set and "the story of our brand" stays an advert.
 ADVERT_WORDS = ("advert", "adverts", "advertisement", "advertising", "commercial", "ad", "ads", "promo",
                 "promotional")
 STRONG_TYPE_WORDS = (
     ("music_video", ("music video",)),
-    ("explainer", ("explainer", "how to", "how-to", "tutorial")),
+    ("explainer", ("explainer", "how to", "tutorial")),
     ("documentary", ("documentary",)),
     ("short_film", ("short film",)),
     ("social", ("tiktok", "social clip", "social post")),
@@ -72,8 +74,14 @@ WEAK_TYPE_WORDS = (
 )
 
 
+def _match_text(text: str) -> str:
+    """Lower-case, with hyphens treated as spaces."""
+    return (text or "").lower().replace("-", " ")
+
+
 def _has_word(text: str, words) -> bool:
-    return any(re.search(r"(?<![\w-])" + re.escape(w) + r"(?![\w-])", text) for w in words)
+    text = _match_text(text)
+    return any(re.search(r"(?<!\w)" + re.escape(_match_text(w)) + r"(?!\w)", text) for w in words)
 
 
 def _has_advert_fields(brief: dict) -> bool:
@@ -83,14 +91,14 @@ def _has_advert_fields(brief: dict) -> bool:
 
 def infer_video_type(brief: dict) -> str:
     """Guess the kind of video when none was given (see ADVERT_WORDS / STRONG_TYPE_WORDS /
-    WEAK_TYPE_WORDS): advert words, then strong words, then a filled-in product or brand means an
+    WEAK_TYPE_WORDS): strong words, then advert words, then a filled-in product or brand means an
     advert, then weak words, else 'other'."""
-    text = (brief.get("description") or "").lower()
-    if _has_word(text, ADVERT_WORDS):
-        return "advert"
+    text = _match_text(brief.get("description") or "")
     for kind, words in STRONG_TYPE_WORDS:
         if _has_word(text, words):
             return kind
+    if _has_word(text, ADVERT_WORDS):
+        return "advert"
     if _has_advert_fields(brief):
         return "advert"
     for kind, words in WEAK_TYPE_WORDS:

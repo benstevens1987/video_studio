@@ -240,13 +240,26 @@ class ClaudePromptWordingTests(unittest.TestCase):
 class ReviewFixTests(unittest.TestCase):
     """Findings from the review of the any-kind-of-video change."""
 
-    def test_inference_matches_whole_words_and_advert_words_first(self):
+    def test_inference_matches_whole_words_and_advert_words_before_weak_words(self):
         self.assertEqual(infer_video_type({"description": "A lyrical ad for Aurora cold brew"}), "advert")
         self.assertEqual(infer_video_type({"description": "A commercial with a catchy song"}), "advert")
         # "ad" inside another word is not an advert word; "explain" inside "unexplained" is not a hint.
         self.assertEqual(infer_video_type({"description": "A road trip across the badlands"}), "other")
         self.assertEqual(infer_video_type({"description": "An unexplained glow over the bay"}), "other")
         self.assertEqual(infer_video_type({"description": "Her song for the harbour"}), "music_video")
+
+    def test_words_that_name_a_kind_beat_advert_words(self):
+        self.assertEqual(infer_video_type({"description": "A documentary about a commercial fishing crew"}),
+                         "documentary")
+        self.assertEqual(infer_video_type({"description": "A short film about an advertising executive"}),
+                         "short_film")
+        self.assertEqual(infer_video_type({"description": "Music video for my band, no ads"}), "music_video")
+        self.assertEqual(infer_video_type({"description": "A lyrical ad for Aurora cold brew"}), "advert")
+
+    def test_hyphens_match_like_spaces(self):
+        self.assertEqual(infer_video_type({"description": "A short-film about a lighthouse keeper"}), "short_film")
+        self.assertEqual(infer_video_type({"description": "A music-video for my band"}), "music_video")
+        self.assertEqual(infer_video_type({"description": "A how-to for repotting cacti"}), "explainer")
 
     def test_product_or_brand_beats_weak_words(self):
         self.assertEqual(infer_video_type({"description": "The story of our brand", "product": "Cold brew"}),
