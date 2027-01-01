@@ -22,14 +22,25 @@ from . import media, workflows
 from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
 from .director import DirectorError, OfflineDirector, make_director, normalise_prompts
 from .models import ModelRegistry
-from .projects import (ACTIVE, ProjectError, ProjectStore, find_candidate, new_candidate, new_id, new_shot,
-                       now)
+from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, ProjectStore, find_candidate, new_candidate, new_id,
+                       new_shot, now, wants_end_card)
 from .references import ReferenceStore
 from .settings import Settings
 
 MOTION_BUCKETS = {"low": 60, "medium": 127, "high": 200}
 EXT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
              ".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime"}
+
+
+MAX_SHOTS = 30
+
+
+def plan_shot_count(brief: dict, clip_seconds: float) -> int:
+    """How many shots fill ``brief['duration_seconds']`` at ``clip_seconds`` each (the end card counts)."""
+    total = float((brief or {}).get("duration_seconds") or 15)
+    if wants_end_card(brief):
+        total -= END_CARD_SECONDS
+    return max(1, min(MAX_SHOTS, round(total / max(0.5, float(clip_seconds or 3.0)))))
 
 
 class Studio:
@@ -259,13 +270,18 @@ class Studio:
         threading.Thread(target=run, daemon=True, name=f"director-{action}").start()
 
     # -- concepts ------------------------------------------------------------
+    def clip_seconds(self) -> float:
+        return float(self.settings.get("clip_seconds", 3.0))
+
     def generate_concepts(self, pid: str, count: int | None = None) -> dict:
         count = int(count or self.settings.get("concept_count", 3))
-        shots = int(self.settings.get("shots_per_concept", 3))
+        clip = self.clip_seconds()
 
         def work(d, p):
             refs = self._references(p["brief"])
-            return d.concepts(p["brief"], refs, self._reference_images(refs), count=count, shots=shots)
+            shots = plan_shot_count(p["brief"], clip)
+            return d.concepts(p["brief"], refs, self._reference_images(refs), count=count, shots=shots,
+                              clip_seconds=clip)
 
         def done(p, result):
             concepts = []
@@ -647,7 +663,8 @@ class Studio:
             _, still_c = find_candidate(p, image_id)
             still = self._asset_for_vision(pid, still_c) if still_c else None
             need = [m for m in models if not has_prompt(m, have[m["id"]])]
-            res = d.video_prompts(p["brief"], self._references(p["brief"]), self._concept(p), s, need, still)
+            res = d.video_prompts(p["brief"], self._references(p["brief"]), self._concept(p), s, need, still,
+                                  clip_seconds=self.clip_seconds())
             prompts = normalise_prompts(res, need)
             prompts.update({k: v for k, v in have.items() if v is not None and (v.get("prompt") or k not in prompts)})
             return prompts
@@ -694,10 +711,11 @@ class Studio:
         if not clips:
             raise ProjectError("Pick at least one clip before exporting.")
         end_card = None
-        if payload.get("end_card", True):
+        if payload.get("end_card", wants_end_card(p0["brief"])):
             cp = p0.get("copy") or {}
             brand = p0["brief"].get("brand") or {}
-            end_card = {"headline": payload.get("headline") or cp.get("headline") or brand.get("tagline") or p0["brief"].get("product"),
+            end_card = {"headline": payload.get("headline") or cp.get("headline") or brand.get("tagline")
+                        or p0["brief"].get("product") or p0.get("name"),
                         "cta": payload.get("cta") or cp.get("cta") or brand.get("cta"),
                         "color": payload.get("color") or cp.get("end_card_color") or "#111111"}
         w, h = {"16:9": (1280, 720), "9:16": (720, 1280), "1:1": (1080, 1080), "4:5": (864, 1080)}[p0["brief"]["aspect_ratio"]]

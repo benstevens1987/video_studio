@@ -18,7 +18,6 @@ DEFAULTS = {
     "clip_seconds": 3.0,
     "variations_per_model": 1,
     "concept_count": 3,
-    "shots_per_concept": 3,
     "auto_review": True,                # director reviews each finished image round
     "free_memory_between_stages": True,  # unload image models before video models (unified memory)
     "monthly_budget_usd": 20.0,         # soft limit shown in the UI for director spend
@@ -76,7 +75,7 @@ class Settings:
                 v = float(v)
                 if not 1 <= v <= 10:
                     raise SettingsError("Clip length must be 1-10 seconds.")
-            if k in ("variations_per_model", "concept_count", "shots_per_concept"):
+            if k in ("variations_per_model", "concept_count"):
                 v = int(v)
                 if not 1 <= v <= 6:
                     raise SettingsError(f"{k} must be between 1 and 6.")
