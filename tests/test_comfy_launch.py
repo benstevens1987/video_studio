@@ -61,7 +61,8 @@ class LaunchOptionsTests(unittest.TestCase):
         self.assertEqual(got["main"], str(self.code / "main.py"))  # relative to the folder it runs from
         self.assertEqual(got["extra_model_paths_config"], [str(self.code / "a.yaml"), str(self.code / "b.yaml")])
         self.assertEqual(lc.launch_options(["main.py"]),
-                         {"main": "main.py", "base_directory": None, "extra_model_paths_config": []})
+                         {"main": "main.py", "base_directory": None, "models_directory": None,
+                          "extra_model_paths_config": []})
 
     def stats(self):
         return {"system": {"comfyui_version": "0.42.5",

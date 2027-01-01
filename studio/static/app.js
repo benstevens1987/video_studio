@@ -173,11 +173,130 @@
       return pid === openId || hasSteps || cancelWatch || notifyWatch;
     }
 
+    // After late clips were cancelled: what to store for the watch that was read before cancelling.
+    // The stored watch is read again first: if it is gone (the person asked for new clips) or a
+    // different one has replaced it, nothing is written, so an old watch never comes back.
+    //   { write: false }  or  { write: true, value: watch | null (clear it) }
+    function watchAfterCancel(stored, original, cancelledIds, finished) {
+      if (!stored || !original || (stored.id || null) !== (original.id || null)) return { write: false };
+      if (finished) return { write: true, value: null };
+      if (!cancelledIds || !cancelledIds.length) return { write: false };
+      const known = [...new Set([...(stored.known || []), ...cancelledIds])];
+      return { write: true, value: { ...stored, known } };
+    }
+
+    // The approved images "Make example clips" still has to ask clips for: not already waiting, and
+    // without a clip made from them (finished or on the way). An image whose clips all failed or were
+    // cancelled gets new ones — the same rule as clipsMadeFrom.
+    function imagesNeedingClips(shot, approved, steps) {
+      const queued = new Set((steps || []).filter((s) => s.t === "clips").map((s) => s.image));
+      return (approved || []).filter((c) => !queued.has(c.id) && !clipsMadeFrom(shot, c.id).length);
+    }
+
+    // The next request that gets a new project to its first image round:
+    //   {custom} make a concept from the description · {select: id} choose that concept (and create
+    //   its shots) · {images: shotId} start the image round · {done} nothing left to do ·
+    //   {wait} the director is busy · {none: message} nothing can be sent.
+    function bootstrapStep(p, requested = null) {
+      if (!p) return { none: "This video couldn't be loaded." };
+      if (!needsSetup(p)) return { done: true };
+      if (!p.concept_id) {
+        const plan = conceptPlan(p, requested);
+        if (plan.custom) return { custom: true };
+        if (plan.select) return { select: plan.select };
+        return { none: "Choose the idea to make images for first." };
+      }
+      const shot = firstShot(p);
+      if (!shot) {
+        // The concept is chosen but its shots are gone: choosing it again creates them.
+        return (p.concepts || []).some((c) => c.id === p.concept_id)
+          ? { select: p.concept_id } : { none: "This video has no shot to make images for." };
+      }
+      if (p.busy) return { wait: true };
+      return { images: shot.id };
+    }
+
+    // Start the image round: concept, then shot, then images. `send(method, path, body)` returns the
+    // fresh project. Each kind of request is sent at most once, so this always ends. `stuck` is set
+    // when the project would still start by itself afterwards (nothing was sent, or what was sent
+    // didn't start anything): the caller records it so the start isn't retried until asked.
+    async function runBootstrap(p, { conceptId = null, send }) {
+      let cur = p;
+      const sent = new Set();
+      let none = null;
+      for (;;) {
+        const step = bootstrapStep(cur, conceptId);
+        const kind = step.custom ? "custom" : step.select ? "select" : step.images ? "images" : null;
+        if (!kind) { none = step.none || null; break; }
+        if (sent.has(kind)) break; // the same request again would change nothing
+        sent.add(kind);
+        if (step.custom) {
+          const before = (cur.concepts || []).map((c) => c.id);
+          const desc = cur.brief.description || cur.brief.product || cur.name;
+          cur = await send("POST", `/api/projects/${cur.id}/concepts/custom`, {
+            title: cur.name, logline: desc, shots: [{ description: desc, camera: "" }],
+          });
+          conceptId = newConceptId(before, cur.concepts);
+          if (!conceptId) throw new Error("The idea for this video couldn't be saved. Try again.");
+        } else if (step.select) {
+          cur = await send("POST", `/api/projects/${cur.id}/concepts/${step.select}/select`);
+        } else {
+          cur = await send("POST", `/api/projects/${cur.id}/shots/${step.images}/images`, {});
+        }
+      }
+      const stuck = setupAction(cur) === "start"
+        ? (none && !sent.size ? none : "The images didn't start. Try again.") : null;
+      return { p: cur, sent: [...sent], stuck };
+    }
+
+    // The name and brief for a new video from the composer. The name may come from the description;
+    // the product never does (a short description is not a product, and a product makes it an advert).
+    function nameFrom(text) {
+      const first = (text.match(/^[^\n.!?]*/) || [""])[0].trim();
+      if (first.length && first.length <= 48) return first;
+      const words = text.split(/\s+/).slice(0, 6).join(" ");
+      return words.length > 48 ? words.slice(0, 47) + "…" : words + "…";
+    }
+    function newProjectBody(text, { aspect_ratio = "16:9", duration_seconds = 15, reference_ids = [], video_type = "" } = {}) {
+      const description = String(text || "").trim();
+      const brief = { description, aspect_ratio, duration_seconds, reference_ids: [...reference_ids] };
+      if (video_type) brief.video_type = video_type;
+      return { name: nameFrom(description), brief };
+    }
+
+    // An error in plain words (the full text stays available as a tooltip).
+    const PLAIN_ERRORS = [
+      [/out of memory|\bOOM\b|not enough memory|insufficient memory/i,
+        "Your Mac ran out of memory making this. Close other apps or pick a smaller model, then try again."],
+      [/can.?t reach comfyui|connection refused|urlopen error|failed to establish a new connection/i,
+        "Couldn't reach ComfyUI on your Mac. Check it's running, then try again."],
+      [/timed out waiting for comfyui/i, "ComfyUI took too long and was stopped. Try again."],
+      [/produced no output/i, "ComfyUI finished without making a file. Try again."],
+      [/value_not_in_list|not in list|no such file|file not found|missing (model|file)/i,
+        "ComfyUI is missing a file this model needs. Check the model is fully downloaded."],
+      [/rate.?limit|overloaded|\b529\b|\b429\b/i, "The director is busy right now. Try again in a minute."],
+      [/api.?key|authentication|unauthori[sz]ed|\b401\b/i, "The director's API key was refused. Check your Anthropic API key."],
+    ];
+    function plainError(message, fallback = "Something went wrong while making it.") {
+      const raw = String(message || "").trim();
+      if (!raw) return fallback;
+      for (const [rx, text] of PLAIN_ERRORS) if (rx.test(raw)) return text;
+      let lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      // A Python traceback: its last line says what went wrong.
+      if (/^Traceback \(most recent call last\)/.test(lines[0] || "")) lines = lines.slice(-1);
+      let text = (lines[0] || raw)
+        .replace(/^ComfyUI error:\s*/i, "ComfyUI stopped: ")
+        .replace(/^(?:[A-Za-z_][\w.]*(?:Error|Exception)):\s*/, "");
+      if (text.length > 200) text = text.slice(0, 199).trimEnd() + "…";
+      return text;
+    }
+
     return {
       clipsMadeFrom, rejectImageWarning, sourceImageToSelect, pickFailure, pickBlocked, clipToReconcile,
       needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
       planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
-      notifyStep, shouldFetch,
+      notifyStep, shouldFetch, watchAfterCancel, imagesNeedingClips, bootstrapStep, runBootstrap,
+      nameFrom, newProjectBody, plainError,
     };
   })();
   if (typeof document === "undefined") {
@@ -470,6 +589,10 @@
     }
     return null;
   }
+  // Kinds of video, from GET /api/presets (empty until it has loaded).
+  const videoTypes = () => (state.presets && state.presets.video_types) || [];
+  const typeLabel = (id) => (videoTypes().find((t) => t.id === id) || {}).label || "";
+
   const modelName = (id) => id === "upload" ? "Your photo" : ((modelInfo(id) || {}).name || id);
   const modelEta = (id) => { const m = modelInfo(id); return m ? (m.avg_seconds || m.est_seconds || 60) : 60; };
 
@@ -509,7 +632,8 @@
   const CancelWatch = {
     key: (pid) => `vs.cancelwatch.${pid}`,
     has(pid) { return store.get(this.key(pid)) != null; },
-    start(pid, watch) { store.set(this.key(pid), watch); },
+    // Each watch gets its own id, so a late write for an older watch can tell it was replaced.
+    start(pid, watch) { store.set(this.key(pid), { ...watch, id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }); },
     clear(pid) { store.set(this.key(pid), null); },
     // Call before sending or queueing a new clip request, so the old cancel never touches its clips.
     newRequest(p) {
@@ -530,8 +654,10 @@
           if (fresh && state.project && state.project.id === fresh.id) state.project = fresh;
           if (fresh) done.push(...Logic.reallyCancelled(fresh, [id]));
         }
-        if (done.length) store.set(this.key(p.id), { ...watch, known: watch.known.concat(done) });
-        if (finished) this.clear(p.id);
+        // Read the stored watch again: the person may have asked for new clips meanwhile, which
+        // drops (or seals) it. Writing the old copy back would then cancel their new clips.
+        const next = Logic.watchAfterCancel(store.get(this.key(p.id)), watch, done, finished);
+        if (next.write) store.set(this.key(p.id), next.value);
       } finally { this.busy.delete(p.id); }
       if (cancel.length && view && view.update) view.update();
     },
@@ -595,30 +721,20 @@
       if (force) BootFail.clear(p.id);
       if (view && view.update) view.update(); // e.g. disable the concept buttons
       try {
-        let cur = p;
-        if (!cur.concept_id) {
-          const plan = Logic.conceptPlan(cur, conceptId);
-          let id = plan.select || null;
-          if (plan.custom) {
-            // No concepts yet: the description becomes a one-shot concept of its own.
-            const before = cur.concepts.map((c) => c.id);
-            const desc = cur.brief.description || cur.brief.product || cur.name;
-            cur = await api("POST", `/api/projects/${cur.id}/concepts/custom`, {
-              title: cur.name, logline: desc, shots: [{ description: desc, camera: "" }],
-            });
-            id = Logic.newConceptId(before, cur.concepts);
-            if (!id) throw new Error("The idea for this video couldn't be saved. Try again.");
-          }
-          // No id (several concepts): nothing is sent; the person chooses.
-          if (id) cur = await api("POST", `/api/projects/${cur.id}/concepts/${id}/select`);
-        }
-        const shot = cur.shots[0];
-        if (cur.concept_id && shot && !shot.images.length && !Object.keys(shot.image_prompts || {}).length && !cur.busy) {
-          cur = await api("POST", `/api/projects/${cur.id}/shots/${shot.id}/images`, {});
-        }
-        if (state.project && state.project.id === cur.id) state.project = cur;
+        // No concepts yet: the description becomes a one-shot concept of its own. Then the image round.
+        const out = await Logic.runBootstrap(p, { conceptId, send: (method, path, body) => api(method, path, body) });
+        // Nothing sent, or nothing started: remember it, so the screen doesn't start it again by
+        // itself on its next update (that would call this again, forever). "Try again" still works.
+        if (out.stuck) BootFail.set(p.id, out.stuck);
+        if (state.project && state.project.id === out.p.id) state.project = out.p;
       } catch (e) {
         if (!isBusyError(e)) BootFail.set(p.id, e.message || String(e));
+        else {
+          // The director is busy: show that (the screen then waits) instead of asking again at once.
+          const fresh = await api("GET", `/api/projects/${p.id}`).catch(() => null);
+          if (fresh && state.project && state.project.id === fresh.id) state.project = fresh;
+          if (!fresh || !fresh.busy) BootFail.set(p.id, e.message || String(e));
+        }
       } finally {
         this.bootstrapping.delete(p.id);
       }
@@ -786,6 +902,17 @@
       placeholder: "Describe the subject, setting and movement…", required: true });
     desc.value = draft.description || "";
 
+    // Kind of video: left on "guess", the studio guesses it from the description (shown on the next screen).
+    // The list comes from GET /api/presets (filled in when it arrives; the choice is kept meanwhile).
+    const kind = h("select", { class: "select", id: "kind", name: "video_type" });
+    let wantedKind = draft.video_type || "";
+    const syncKinds = () => {
+      kind.replaceChildren(h("option", { value: "", text: "Guess from the description" }),
+        videoTypes().map((t) => h("option", { value: t.id, text: t.label })));
+      kind.value = videoTypes().some((t) => t.id === wantedKind) ? wantedKind : "";
+    };
+    syncKinds();
+
     const aspects = (state.presets && state.presets.aspect_ratios) || ["16:9", "9:16", "1:1", "4:5"];
     const shape = h("span", { class: "shape" });
     const aspect = h("select", { class: "select", id: "aspect", name: "aspect_ratio" },
@@ -826,6 +953,9 @@
     const form = h("form", { class: "composer", novalidate: true },
       h("h1", { text: "New video" }),
       h("div", { class: "field" }, h("label", { class: "label", for: "desc", text: "Description" }), desc),
+      h("div", { class: "field" },
+        h("label", { class: "label", for: "kind" }, "Kind of video", h("span", { class: "muted", text: "Optional" })),
+        h("div", { class: "select-wrap plain" }, kind, icon("down", "i chev"))),
       h("div", { class: "row-2" },
         h("div", { class: "field" }, h("label", { class: "label", for: "aspect", text: "Aspect ratio" }),
           h("div", { class: "select-wrap" }, shape, aspect, icon("down", "i chev"))),
@@ -841,10 +971,11 @@
 
     const showErr = (el, msg) => { el.textContent = msg || ""; };
     function saveDraft() {
-      store.set("vs.draft", { description: desc.value, aspect_ratio: aspect.value, duration_seconds: duration, reference_ids: [...refs.keys()] });
+      store.set("vs.draft", { description: desc.value, video_type: wantedKind, aspect_ratio: aspect.value, duration_seconds: duration, reference_ids: [...refs.keys()] });
     }
     desc.addEventListener("input", () => { saveDraft(); if (desc.value.trim()) showErr(formError, ""); });
     aspect.addEventListener("change", () => { syncShape(); saveDraft(); });
+    kind.addEventListener("change", () => { wantedKind = kind.value; saveDraft(); });
 
     // -- reference rows (kept from the first version: drag, paste, browse, links) --
     function thumbFor(url, kind) {
@@ -973,15 +1104,16 @@
       submit.disabled = true;
       submit.replaceChildren(h("span", { class: "spinner", "aria-hidden": "true" }), "Starting…");
       try {
-        const name = nameFrom(text);
-        const brief = { description: text, aspect_ratio: aspect.value, duration_seconds: duration, reference_ids: [...refs.keys()] };
-        if (name.short) brief.product = name.text;
-        let p = await api("POST", "/api/projects", { name: name.text, brief });
+        // Never a product from the description: it would turn any short idea into an advert.
+        const body = Logic.newProjectBody(text, { aspect_ratio: aspect.value, duration_seconds: duration,
+          reference_ids: [...refs.keys()], video_type: wantedKind });
+        let p = await api("POST", "/api/projects", body);
+        if (!wantedKind) store.set(`vs.typeguess.${p.id}`, true); // the kind shown is the app's guess
         state.project = p;
         go(`/v/${p.id}/images`);
         Runner.bootstrap(p);
         // Clear the composer for the next idea.
-        desc.value = ""; refs.clear(); refList.replaceChildren(); store.set("vs.draft", null);
+        desc.value = ""; wantedKind = ""; kind.value = ""; refs.clear(); refList.replaceChildren(); store.set("vs.draft", null);
         state.projects = null;
       } catch (err) {
         showErr(formError, err.message);
@@ -991,15 +1123,8 @@
       }
     });
 
-    composer = { el: form };
+    composer = { el: form, syncKinds };
     return composer;
-  }
-
-  function nameFrom(text) {
-    const first = (text.match(/^[^\n.!?]*/) || [""])[0].trim();
-    if (first.length && first.length <= 48) return { text: first, short: true };
-    const words = text.split(/\s+/).slice(0, 6).join(" ");
-    return { text: words.length > 48 ? words.slice(0, 47) + "…" : words + "…", short: false };
   }
 
   const STAGE_CHIP = {
@@ -1009,15 +1134,97 @@
     pick_video: ["Clips ready", "next"], done: ["Clip approved", "done"], finish: ["Clip approved", "done"],
   };
 
-  function videoCard(s) {
+  // What the chip on a saved video says: its stage, or that its images / clips all stopped.
+  function cardChip(s) {
+    if (s.busy) return { label: "Director working", tone: null, icon: "image" };
+    if (s.failed) {
+      return { label: s.failed.step === "clips" ? "Clips stopped" : "Images stopped", tone: "error", icon: "alert",
+        detail: Logic.plainError(s.failed.error, "Something went wrong while making it.") };
+    }
     const [label, tone] = STAGE_CHIP[s.stage] || [s.stage, null];
-    const chipIcon = /clip/i.test(label) ? "camera" : "image";
-    return h("a", { class: "video-card", href: `/v/${s.id}`, "data-link": true, "aria-label": `${s.name}, ${label}` },
-      h("div", { class: "thumb" },
-        s.thumbnail_url ? h("img", { src: s.thumbnail_url, alt: "", loading: "lazy" })
-          : h("div", { class: "placeholder skeleton" }, icon("image")),
-        h("span", { class: "chip", "data-tone": tone }, tone === "done" ? icon("check") : icon(chipIcon), s.busy ? "Director working" : label)),
-      h("div", { class: "meta" }, h("span", { class: "name", text: s.name }), h("time", { class: "when", datetime: s.updated_at, text: fmtAgo(s.updated_at) })));
+    return { label, tone, icon: tone === "done" ? "check" : /clip/i.test(label) ? "camera" : "image" };
+  }
+
+  // Saved-video card, updated in place (a rename being typed survives live updates).
+  function videoCard() {
+    let s = null, renaming = false;
+    const thumb = h("div", { class: "thumb" });
+    const name = h("span", { class: "name" });
+    const when = h("time", { class: "when" });
+    const meta = h("div", { class: "meta" }, name, when);
+    const link = h("a", { class: "video-link", "data-link": true }, thumb, meta);
+    const renameInput = h("input", { class: "input rename", type: "text", maxlength: 120, hidden: true });
+    const renameBtn = h("button", { type: "button", class: "card-btn" }, icon("edit"));
+    const deleteBtn = h("button", { type: "button", class: "card-btn" }, icon("trash"));
+    const el = h("div", { class: "video-card" }, link, renameInput, h("div", { class: "card-actions" }, renameBtn, deleteBtn));
+    let shownThumb;
+
+    const stopRename = () => { renaming = false; renameInput.hidden = true; meta.hidden = false; };
+    renameBtn.onclick = () => {
+      renaming = true;
+      renameInput.value = s.name;
+      meta.hidden = true; renameInput.hidden = false;
+      renameInput.focus(); renameInput.select();
+    };
+    const saveRename = async () => {
+      if (!renaming) return;
+      const text = renameInput.value.trim();
+      stopRename();
+      if (!text || text === s.name) return;
+      const old = s.name;
+      s.name = text; paint();
+      try {
+        await api("PATCH", `/api/projects/${s.id}`, { name: text });
+        toast(`Renamed to “${text}”.`);
+      } catch (e) { s.name = old; paint(); toastError(e); }
+      loadProjects();
+    };
+    renameInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); saveRename(); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); stopRename(); renameBtn.focus(); }
+    });
+    renameInput.addEventListener("blur", saveRename);
+    deleteBtn.onclick = async () => {
+      if (!window.confirm(`Delete “${s.name}”? Its images and clips are deleted too. This can't be undone.`)) return;
+      deleteBtn.disabled = true;
+      try {
+        await api("DELETE", `/api/projects/${s.id}`);
+        forgetProject(s.id);
+        if (state.projects) state.projects = state.projects.filter((x) => x.id !== s.id);
+        toast(`Deleted “${s.name}”.`);
+        if (view && view.update) view.update();
+      } catch (e) { toastError(e); }
+      finally { deleteBtn.disabled = false; }
+      loadProjects();
+    };
+
+    function paint() {
+      const chip = cardChip(s);
+      link.href = `/v/${s.id}`;
+      link.setAttribute("aria-label", `${s.name}, ${chip.label}${chip.detail ? `: ${chip.detail}` : ""}`);
+      link.title = chip.detail || "";
+      if (shownThumb !== s.thumbnail_url) {
+        shownThumb = s.thumbnail_url;
+        thumb.replaceChildren(s.thumbnail_url ? h("img", { src: s.thumbnail_url, alt: "", loading: "lazy" })
+          : h("div", { class: "placeholder skeleton" }, icon("image")));
+      } else if (thumb.lastChild && thumb.lastChild.classList && thumb.lastChild.classList.contains("chip")) thumb.lastChild.remove();
+      thumb.appendChild(h("span", { class: "chip", "data-tone": chip.tone }, icon(chip.icon), chip.label));
+      name.textContent = s.name;
+      when.dateTime = s.updated_at || "";
+      when.textContent = fmtAgo(s.updated_at);
+      renameBtn.setAttribute("aria-label", `Rename ${s.name}`); renameBtn.title = "Rename";
+      deleteBtn.setAttribute("aria-label", `Delete ${s.name}`); deleteBtn.title = "Delete";
+    }
+    return { el, update(it) { s = { ...it.s }; paint(); } };
+  }
+
+  // Drop what this browser keeps for a deleted video.
+  function forgetProject(pid) {
+    Steps.save(pid, []);
+    CancelWatch.clear(pid);
+    BootFail.clear(pid);
+    Notifier.unwatch(pid);
+    for (const k of [`vs.clipround.${pid}`, `vs.dismissed.${pid}`, `vs.typeguess.${pid}`]) store.set(k, null);
   }
 
   function emptyArt() {
@@ -1047,6 +1254,8 @@
 
   function savedList(limit) {
     const box = h("div");
+    const grid = h("div", { class: "video-grid" });
+    const cards = new Map();
     const update = () => {
       if (state.projectsError && !state.projects) {
         box.replaceChildren(h("div", { class: "notice", role: "alert" }, icon("alert"),
@@ -1061,7 +1270,8 @@
       }
       if (!state.projects.length) { box.replaceChildren(emptyState()); return; }
       const items = limit ? state.projects.slice(0, limit) : state.projects;
-      box.replaceChildren(h("div", { class: "video-grid" }, items.map(videoCard)));
+      if (box.firstChild !== grid) box.replaceChildren(grid);
+      syncCards(grid, items.map((p) => ({ key: p.id, s: p })), cards, videoCard);
     };
     return { el: box, update };
   }
@@ -1121,6 +1331,48 @@
       }));
     };
     return { el, update };
+  }
+
+  // The kind of video (brief.video_type): the studio's guess until the person picks one. It can be
+  // changed before and after the images are made; new prompts use it, finished work is kept.
+  function typePicker(pid, idSuffix) {
+    const id = `vt-${idSuffix}`;
+    const sel = h("select", { class: "select", id });
+    const hint = h("p", { class: "muted small type-hint", id: `${id}-hint` });
+    sel.setAttribute("aria-describedby", hint.id);
+    const el = h("div", { class: "field type-field" }, h("label", { class: "label", for: id, text: "Kind of video" }),
+      h("div", { class: "select-wrap plain" }, sel, icon("down", "i chev")), hint);
+    let shownList = null, saving = false;
+    sel.addEventListener("change", async () => {
+      const p = state.project;
+      if (!p || !sel.value || sel.value === p.brief.video_type) return;
+      saving = true; sel.disabled = true;
+      try {
+        state.project = await api("PATCH", `/api/projects/${pid}`, { brief: { video_type: sel.value } });
+        store.set(`vs.typeguess.${pid}`, null);
+        toast(`Kind of video: ${typeLabel(sel.value) || sel.value}.`);
+      } catch (e) { toastError(e); }
+      finally { saving = false; sel.disabled = false; if (view && view.update) view.update(); }
+    });
+    return {
+      el,
+      update() {
+        const p = state.project;
+        el.hidden = !p || !videoTypes().length;
+        if (el.hidden) return;
+        const key = videoTypes().map((t) => t.id).join(",");
+        if (key !== shownList) {
+          sel.replaceChildren(...videoTypes().map((t) => h("option", { value: t.id, text: t.label })));
+          shownList = key;
+        }
+        if (!saving && document.activeElement !== sel) sel.value = p.brief.video_type || "advert";
+        const shot = p.shots && p.shots[0];
+        const made = shot && (shot.images.length || shot.videos.length);
+        const guessed = store.get(`vs.typeguess.${pid}`, false);
+        hint.textContent = guessed ? "Guessed from your description. Change it if it's wrong."
+          : made ? "New images and clips follow it; finished ones are kept." : "Images are worded for this kind of video.";
+      },
+    };
   }
 
   function queueFor(pid) {
@@ -1230,7 +1482,7 @@
           h("div", { class: "small-t eta", text: starts == null ? "Waiting for the Mac" : starts < 45 ? "Starting soon" : `Starts in about ${fmtDuration(starts)}` }));
       } else if (cand.status === "failed") {
         overlay.replaceChildren(icon("alert"), h("div", { class: "big", text: "This one stopped" }),
-          h("div", { class: "small-t", text: cand.error || "Something went wrong while making it." }));
+          h("div", { class: "small-t err", text: Logic.plainError(cand.error), title: cand.error || null }));
       } else {
         overlay.replaceChildren(h("div", { class: "small-t", text: "Cancelled" }));
       }
@@ -1340,7 +1592,8 @@
   // Dismiss only hides the notice; it never starts work again. "Try again" is the only retry.
   function errorNotice(message, onRetry, onDismiss) {
     return h("div", { class: "notice", role: "alert" }, icon("alert"),
-      h("div", null, h("strong", { text: "The director couldn't finish that." }), h("p", { text: message }),
+      h("div", null, h("strong", { text: "The director couldn't finish that." }),
+        h("p", { text: Logic.plainError(message, "Something went wrong."), title: message || null }),
         h("div", { class: "actions" },
           onRetry ? h("button", { type: "button", class: "btn btn-selected", onclick: onRetry }, icon("retry"), "Try again") : null,
           h("button", { type: "button", class: "btn btn-quiet", text: "Dismiss", onclick: () => { onDismiss(); if (view && view.update) view.update(); } }))));
@@ -1365,8 +1618,9 @@
     const summary = h("div", { class: "summary" });
     const next = h("button", { type: "button", class: "btn btn-primary" }, "Make example clips", icon("arrow"));
     const bar = h("div", { class: "action-bar" }, summary, next);
+    const kindPick = typePicker(pid, "images");
     const el = h("div", null, head.el,
-      h("div", { class: "screen-head" }, h("div", null, h("h1", { text: "Choose your images" }), sub)),
+      h("div", { class: "screen-head" }, h("div", null, h("h1", { text: "Choose your images" }), sub), kindPick.el),
       status, emptyBox, grid, ask, bar);
 
     const handlers = {
@@ -1408,8 +1662,8 @@
       const shot = p.shots[0];
       const approved = shot.images.filter((c) => c.favorite && c.status === "done" && !hidden.has(c.id));
       if (!approved.length) return;
-      const queued = new Set(Steps.list(pid).filter((s) => s.t === "clips").map((s) => s.image));
-      const need = approved.filter((c) => !queued.has(c.id) && !shot.videos.some((v) => v.source_image_id === c.id && v.status !== "cancelled"));
+      // An approved image whose clips all failed (or were cancelled) gets new ones.
+      const need = Logic.imagesNeedingClips(shot, approved, Steps.list(pid));
       if (need.length) { CancelWatch.newRequest(p); Steps.add(pid, need.map((c) => ({ t: "clips", image: c.id }))); }
       go(`/v/${pid}/clips`);
       Runner.tick(p);
@@ -1417,6 +1671,7 @@
 
     function update() {
       head.update();
+      kindPick.update();
       const p = state.project;
       if (!p) {
         if (state.projectError) { sub.textContent = state.projectError; grid.replaceChildren(); }
@@ -1552,8 +1807,9 @@
     const nextBtn = h("a", { class: "btn btn-primary", href: "/", "data-link": true }, "Back to my videos", icon("arrow"));
     const bar = h("div", { class: "action-bar split" }, summary, cancelBtn, nextBtn);
     const emptyBox = h("div");
+    const kindPick = typePicker(pid, "clips");
     const el = h("div", null, head.el,
-      h("div", { class: "screen-head" }, h("div", null, h1, sub), pauseAll),
+      h("div", { class: "screen-head" }, h("div", null, h1, sub), h("div", { class: "head-side" }, kindPick.el, pauseAll)),
       status, emptyBox, grid, notifyRow, bar);
 
     notifyInput.checked = !!store.get("vs.notify", false) && "Notification" in window && Notification.permission === "granted";
@@ -1632,6 +1888,7 @@
 
     function update() {
       head.update();
+      kindPick.update();
       const p = state.project;
       if (!p) {
         sub.textContent = state.projectError || "Loading…";
@@ -1751,7 +2008,11 @@
     renderConn();
     connectEvents();
     loadHealth();
-    api("GET", "/api/presets").then((p) => { state.presets = p; }).catch(() => {});
+    api("GET", "/api/presets").then((p) => {
+      state.presets = p;
+      if (composer) composer.syncKinds();
+      if (view && view.update) view.update();
+    }).catch(() => {});
     loadModels();
     onRoute();
     // Resume pending steps for other projects (e.g. clips for a second image) after a reload.

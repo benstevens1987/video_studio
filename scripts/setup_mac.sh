@@ -44,6 +44,25 @@ if ! command -v brew >/dev/null; then
   exit 1
 fi
 
+# pip install into the environment of the given python. A venv made by uv has no pip in it: then uv
+# installs into it (or, without uv, pip is added with ensurepip first).
+pip_into() {
+  local py="$1"
+  shift
+  if "$py" -m pip --version >/dev/null 2>&1; then
+    "$py" -m pip install "$@"
+  elif command -v uv >/dev/null 2>&1; then
+    echo "   ($py has no pip, as in a venv made by uv: installing with uv)"
+    uv pip install --python "$py" "$@"
+  elif "$py" -m ensurepip --upgrade >/dev/null 2>&1; then
+    "$py" -m pip install "$@"
+  else
+    echo "   $py has no pip, and uv isn't installed to use instead." >&2
+    echo "   Install uv (brew install uv), or delete that environment and run this again." >&2
+    return 1
+  fi
+}
+
 echo "==> System tools (python 3.12, ffmpeg)"
 brew list python@3.12 >/dev/null 2>&1 || brew install python@3.12
 brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
@@ -65,7 +84,8 @@ if [[ -n "$FOUND_ENV" ]]; then
   eval "$FOUND_ENV"   # shell-quoted KEY=value lines from studio.local_comfy (spaces are safe)
   (cd "$REPO_DIR" && "$PY" -m studio.local_comfy --no-search --comfy-dir "${COMFY_DIR:-$COMFY_BASE_DIR}" | sed 's/^/   /')
   if [[ -n "$COMFY_RUNNING_URL" ]]; then
-    # Remember its model-folder options (--base-directory / --extra-model-paths-config) for start.sh.
+    # Remember its model-folder options (--base-directory / --models-directory /
+    # --extra-model-paths-config) for start.sh.
     mkdir -p "$REPO_DIR/data"
     (cd "$REPO_DIR" && "$PY" -m studio.local_comfy --remember-launch "$REPO_DIR/data/comfy_launch.json" \
       --comfy-url "$COMFY_RUNNING_URL" --comfy-dir "${COMFY_DIR:-$COMFY_BASE_DIR}" | sed 's/^/   /') || true
@@ -86,10 +106,10 @@ if [[ -z "$FOUND_ENV" && "$INSTALL" == 1 ]]; then
   fi
   [[ -d "$COMFY_DIR/.git" ]] || git clone https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
   [[ -d "$COMFY_DIR/venv" ]] || "$PY" -m venv "$COMFY_DIR/venv"
-  "$COMFY_DIR/venv/bin/python" -m pip install --upgrade pip wheel
+  pip_into "$COMFY_DIR/venv/bin/python" --upgrade pip wheel
   # Stable PyTorch wheels for macOS include the Metal (MPS) backend.
-  "$COMFY_DIR/venv/bin/python" -m pip install torch torchvision torchaudio
-  "$COMFY_DIR/venv/bin/python" -m pip install -r "$COMFY_DIR/requirements.txt"
+  pip_into "$COMFY_DIR/venv/bin/python" torch torchvision torchaudio
+  pip_into "$COMFY_DIR/venv/bin/python" -r "$COMFY_DIR/requirements.txt"
   GGUF=1
   eval "$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy --env --no-search --comfy-dir "$COMFY_DIR")"
   # A fresh install has no shared models folder on its command line: tell start.sh it may start it
@@ -118,7 +138,7 @@ if [[ -n "$COMFY_BASE_DIR" ]]; then
       brew list git >/dev/null 2>&1 || brew install git
       mkdir -p "$NODES"
       git clone https://github.com/city96/ComfyUI-GGUF.git "$NODES/ComfyUI-GGUF"
-      "$COMFY_PYTHON" -m pip install -r "$NODES/ComfyUI-GGUF/requirements.txt"
+      pip_into "$COMFY_PYTHON" -r "$NODES/ComfyUI-GGUF/requirements.txt"
     else
       echo "   Couldn't find ComfyUI's Python, so the GGUF node wasn't added. Install 'ComfyUI-GGUF' from ComfyUI's Manager."
     fi
@@ -126,9 +146,12 @@ if [[ -n "$COMFY_BASE_DIR" ]]; then
 fi
 
 echo "==> Studio environment ($REPO_DIR/.venv)"
-[[ -d "$REPO_DIR/.venv" ]] || "$PY" -m venv "$REPO_DIR/.venv"
-"$REPO_DIR/.venv/bin/python" -m pip install --upgrade pip >/dev/null
-"$REPO_DIR/.venv/bin/python" -m pip install -r "$REPO_DIR/requirements.txt"
+# A .venv made by uv (uv venv / uv sync) is used as it is: it has no pip, so uv installs into it.
+[[ -x "$REPO_DIR/.venv/bin/python" ]] || "$PY" -m venv "$REPO_DIR/.venv"
+if "$REPO_DIR/.venv/bin/python" -m pip --version >/dev/null 2>&1; then
+  "$REPO_DIR/.venv/bin/python" -m pip install --upgrade pip >/dev/null
+fi
+pip_into "$REPO_DIR/.venv/bin/python" -r "$REPO_DIR/requirements.txt"
 
 mkdir -p "$REPO_DIR/data"
 if [[ -n "$COMFY_BASE_DIR" ]]; then

@@ -6,8 +6,8 @@
 #
 # Uses the ComfyUI recorded by setup_mac.sh (data/settings.json), else finds it.
 # If ComfyUI is already running (however you started it), it's used as is, and the model-folder
-# options on its command line (--base-directory, --extra-model-paths-config) are remembered in
-# data/comfy_launch.json. If this script has to start ComfyUI itself, it uses those remembered
+# options on its command line (--base-directory, --models-directory, --extra-model-paths-config) are
+# remembered in data/comfy_launch.json. If this script has to start ComfyUI itself, it uses those remembered
 # options; if it has never seen your ComfyUI running, it asks you to start ComfyUI the usual way
 # once, rather than start it without your shared models folder. (COMFY_START=plain starts it with
 # no extra options anyway.)
@@ -68,10 +68,14 @@ else
     for _ in $(seq 1 120); do up "$COMFY_PORT" && break; sleep 1; done
   elif [[ -n "$COMFY_DIR" && -n "$COMFY_PYTHON" ]]; then
     # Start it the way it was last seen running, so it gets the same shared models folder.
-    LAUNCH_KNOWN=0; LAUNCH_ARGS=()
+    # LAUNCH_ARGS passes --base-directory / --models-directory / --extra-model-paths-config again.
+    LAUNCH_KNOWN=0; LAUNCH_ARGS=(); LAUNCH_MODELS_DIR=""
     eval "$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy --launch-flags "$LAUNCH_FILE" --comfy-dir "$COMFY_DIR" || true)"
+    # ComfyUI's models folder as it will be started: its --models-directory (e.g. a shared folder
+    # outside the install), else <base directory>/models.
+    OWN_MODELS="${LAUNCH_MODELS_DIR:-$COMFY_BASE_DIR/models}"
     EXTRA=()
-    if [[ -n "$MODELS_DIR" && "$(cd "$MODELS_DIR" 2>/dev/null && pwd -P)" != "$(cd "$COMFY_BASE_DIR/models" 2>/dev/null && pwd -P)" ]]; then
+    if [[ -n "$MODELS_DIR" && "$(cd "$MODELS_DIR" 2>/dev/null && pwd -P)" != "$(cd "$OWN_MODELS" 2>/dev/null && pwd -P)" ]]; then
       # The studio's models folder setting is outside ComfyUI's own folder: point ComfyUI at it too
       # (its own files are left alone).
       "$PY" -m studio.local_comfy --extra-paths-yaml "$MODELS_DIR" "$REPO_DIR/data/extra_model_paths.yaml"
@@ -79,8 +83,9 @@ else
     fi
     if [[ "$LAUNCH_KNOWN" != 1 && "${COMFY_START:-}" != "plain" ]]; then
       echo "ComfyUI isn't running, and I haven't seen how you usually start it ($COMFY_DIR)."
-      echo "It may read your shared models folder from its command line (--extra-model-paths-config or"
-      echo "--base-directory), so I won't start it without those and risk it missing your models."
+      echo "It may read your shared models folder from its command line (--models-directory,"
+      echo "--extra-model-paths-config or --base-directory), so I won't start it without those and risk"
+      echo "it missing your models."
       echo "  1. Start ComfyUI the way you usually do and wait until it's ready."
       echo "  2. Run ./scripts/start.sh again: it will use it, and remember how it was started for next time."
       echo "(If you start it with no extra options, COMFY_START=plain ./scripts/start.sh starts it for you.)"
