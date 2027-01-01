@@ -137,9 +137,10 @@ e.g. a music video). Only show it by default when `brief.ad_copy` is true. Note:
  "missing_files": [{"folder": "unet", "name": "flux1-schnell-Q8_0.gguf", "size_gb": 12.7, "url": "…",
                     "gated": true,                   // optional: licence must be accepted on Hugging Face
                     "on_disk": "…",                  // optional: in the models folder, but ComfyUI doesn't list it (restart it)
-                    "similar_installed": ["…"]}],    // optional: look-alikes not used (fp8, Lightning, …)
+                    "similar_installed": ["…"]}],    // optional: copies left out on purpose (fp8, Lightning, distilled…)
  "substitutes": [{"folder": "checkpoints", "wanted": "ltx-video-2b-v0.9.5.safetensors",
-                  "using": "LTX/ltx-video-2b-v0.9.1.safetensors"}],   // installed files used under another name
+                  "using": "LTX/ltx-video-2b-v0.9.1.safetensors",     // installed files used under another name
+                  "warning": "The LTX-Video 2B (full) workflow was made for version 0.9.5; …"}],  // optional: other version
  "files_in_use": ["checkpoints/LTX/ltx-video-2b-v0.9.1.safetensors", "…"],  // when installed
  "download_gb": 12.7,
  "custom_nodes_ok": true | false | null,         // null = couldn't check (ComfyUI off)

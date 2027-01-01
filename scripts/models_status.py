@@ -30,7 +30,7 @@ def open_studio(data_dir, comfy_url=None, comfy_dir=None, models_dir=None) -> St
         live["comfy_dir"] = str(Path(comfy_dir).expanduser())
     if models_dir:
         live["models_dir"] = str(Path(models_dir).expanduser())
-    s.settings._data.update(live)
+    s.settings.override(live)
     return s
 
 
@@ -60,6 +60,8 @@ def report(studio: Studio, refresh: bool = True) -> str:
                 lines.append(f"  [installed] {x['name']}  ({x['id']})")
                 for sub in x["substitutes"]:
                     lines.append(f"              using your {sub['using']} for {sub['wanted']}")
+                    if sub.get("warning"):
+                        lines.append(f"              note: {sub['warning']}")
                 if x.get("custom_nodes_ok") is None:
                     lines.append("              needs the ComfyUI-GGUF custom node (couldn't check while ComfyUI is off)")
             else:

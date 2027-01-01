@@ -1,4 +1,9 @@
-"""App settings persisted in ``<data_dir>/settings.json`` (env vars take precedence on first run)."""
+"""App settings persisted in ``<data_dir>/settings.json``.
+
+``COMFY_DIR`` / ``COMFY_MODELS_DIR`` from the environment (the launch scripts set them) apply to this
+run only: they win over settings.json while set, but are never written to it. Scripts can add their
+own run-only values with ``Settings.override()``.
+"""
 from __future__ import annotations
 
 import json
@@ -44,25 +49,34 @@ class Settings:
             self._data["comfy_url"] = os.environ["COMFYUI_URL"]
         saved = json.loads(self.path.read_text() or "{}") if self.path.exists() else {}
         self._data.update({k: v for k, v in saved.items() if k in DEFAULTS})
+        # Run-only values: they win over settings.json but are never saved to it.
+        self._overrides: dict = {}
         # The launch scripts pass the folders they found; an explicit env var wins over settings.json.
         for key, env in (("comfy_dir", "COMFY_DIR"), ("models_dir", "COMFY_MODELS_DIR")):
             if os.environ.get(env):
-                self._data[key] = os.environ[env]
+                self._overrides[key] = os.environ[env]
         self.usage = saved.get("_usage") or {"cost_usd": 0.0, "calls": 0}
         if os.environ.get("VIDEO_STUDIO_MOCK") in ("1", "true", "yes"):
-            self._data["mock_mode"] = True
+            self._overrides["mock_mode"] = True  # this run only
         stats_path = Path(data_dir) / "model_stats.json"
         self.stats_path = stats_path
         self.model_stats: dict = json.loads(stats_path.read_text()) if stats_path.exists() else {}
 
     def get(self, key, default=None):
+        if key in self._overrides:
+            return self._overrides[key]
         return self._data.get(key, default)
 
     def all(self) -> dict:
-        return dict(self._data)
+        return {**self._data, **self._overrides}
+
+    def override(self, values: dict) -> None:
+        """Use these values for this run only (nothing is written to settings.json)."""
+        with self._lock:
+            self._overrides.update(values)
 
     def public(self) -> dict:
-        d = dict(self._data)
+        d = self.all()
         key = d.pop("anthropic_api_key", "") or ""
         d["anthropic_api_key_set"] = bool(key) or bool(os.environ.get("ANTHROPIC_API_KEY"))
         d["anthropic_api_key_hint"] = f"…{key[-4:]}" if len(key) > 8 else ""
@@ -102,6 +116,8 @@ class Settings:
             clean[k] = v
         with self._lock:
             self._data.update(clean)
+            for k in clean:  # a value set here (e.g. in the Settings screen) replaces a run-only one
+                self._overrides.pop(k, None)
             self._save()
         return self.public()
 

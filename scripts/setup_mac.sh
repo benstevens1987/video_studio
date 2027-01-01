@@ -15,6 +15,7 @@
 #   ./scripts/setup_mac.sh --models starter                 # also download the starter models (~30 GB)
 #
 # Env: COMFY_DIR, COMFY_MODELS_DIR work the same as --comfy-dir / --models-dir.
+# Works with macOS's own bash 3.2.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -51,16 +52,24 @@ PY="$(brew --prefix python@3.12)/bin/python3.12"
 echo "==> Looking for your ComfyUI"
 # Several installs and none running: it lists them and asks (it never guesses). Exit 3 = not chosen.
 RC=0
-FOUND_ENV="$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy --env --ask ${COMFY_DIR:+--comfy-dir "$COMFY_DIR"})" || RC=$?
+FIND=(--env --ask)
+if [[ -n "$COMFY_DIR" ]]; then FIND+=(--comfy-dir "$COMFY_DIR"); fi
+FOUND_ENV="$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy ${FIND[@]+"${FIND[@]}"})" || RC=$?
 if [[ "$RC" == 3 ]]; then
   echo "Stopped without changing anything. Re-run with the one you use, e.g.:" >&2
   echo "  ./scripts/setup_mac.sh --comfy-dir \"/path/to/ComfyUI\"" >&2
   exit 1
 fi
-COMFY_KIND=""; COMFY_BASE_DIR=""; COMFY_PYTHON=""
+COMFY_KIND=""; COMFY_BASE_DIR=""; COMFY_PYTHON=""; COMFY_RUNNING_URL=""
 if [[ -n "$FOUND_ENV" ]]; then
   eval "$FOUND_ENV"   # shell-quoted KEY=value lines from studio.local_comfy (spaces are safe)
-  (cd "$REPO_DIR" && "$PY" -m studio.local_comfy --no-search --comfy-dir "$COMFY_BASE_DIR" | sed 's/^/   /')
+  (cd "$REPO_DIR" && "$PY" -m studio.local_comfy --no-search --comfy-dir "${COMFY_DIR:-$COMFY_BASE_DIR}" | sed 's/^/   /')
+  if [[ -n "$COMFY_RUNNING_URL" ]]; then
+    # Remember its model-folder options (--base-directory / --extra-model-paths-config) for start.sh.
+    mkdir -p "$REPO_DIR/data"
+    (cd "$REPO_DIR" && "$PY" -m studio.local_comfy --remember-launch "$REPO_DIR/data/comfy_launch.json" \
+      --comfy-url "$COMFY_RUNNING_URL" --comfy-dir "${COMFY_DIR:-$COMFY_BASE_DIR}" | sed 's/^/   /') || true
+  fi
 elif [[ -n "$COMFY_DIR" && "$INSTALL" != 1 ]]; then
   echo "   No ComfyUI at: $COMFY_DIR" >&2
   echo "   Check the path, or add --install-comfyui to install a new one there." >&2
@@ -121,18 +130,24 @@ if [[ -n "$COMFY_BASE_DIR" ]]; then
   # models_dir is saved only if you gave one; otherwise the studio reads ComfyUI's own models/ folder
   # plus every folder in its extra_model_paths.yaml (e.g. a shared models folder).
   PORT="${COMFY_DEFAULT_PORT:-8188}"
-  (cd "$REPO_DIR" && "$REPO_DIR/.venv/bin/python" - "$COMFY_BASE_DIR" "$MODELS_DIR" "$PORT" <<'PYEOF'
+  # A git checkout is recorded by its code folder; the desktop app by its data folder.
+  SAVE_DIR="$COMFY_BASE_DIR"
+  if [[ "$COMFY_KIND" != "desktop" && -n "$COMFY_DIR" ]]; then SAVE_DIR="$COMFY_DIR"; fi
+  (cd "$REPO_DIR" && "$REPO_DIR/.venv/bin/python" - \
+      "$SAVE_DIR" "$MODELS_DIR" "$PORT" "$COMFY_RUNNING_URL" <<'PYEOF'
 import sys
 from studio.settings import Settings
-base, models, port = sys.argv[1:4]
+base, models, port, running = sys.argv[1:5]
 s = Settings("data")
 patch = {"comfy_dir": base}
 if models:
     patch["models_dir"] = models
-if s.get("comfy_url") == "http://127.0.0.1:8188" and port != "8188":
-    patch["comfy_url"] = f"http://127.0.0.1:{port}"  # the ComfyUI desktop app listens on 8000
+if s.get("comfy_url") in ("http://127.0.0.1:8188", "http://127.0.0.1:8000"):
+    # Where it answers now (8188 for a git checkout, 8000 for the desktop app), else its usual port.
+    patch["comfy_url"] = running or f"http://127.0.0.1:{port}"
 s.update(patch)
-print(f"   Saved to data/settings.json: comfy_dir={base!r}" + (f", models_dir={models!r}" if models else ""))
+print(f"   Saved to data/settings.json: comfy_dir={base!r}" + (f", models_dir={models!r}" if models else "")
+      + f", comfy_url={patch.get('comfy_url', s.get('comfy_url'))!r}")
 PYEOF
   )
   echo "==> Your models"

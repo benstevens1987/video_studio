@@ -9,7 +9,11 @@ Nothing here installs, changes or downloads anything. It answers:
   running, else the only one. With several and none running it does NOT guess.
 * ``model_folders()``  every folder that install loads models from: its own
   ``models/`` plus the folders in its ``extra_model_paths.yaml`` (e.g. a shared
-  models folder used by several installs).
+  models folder used by several installs). When that ComfyUI is running, its own
+  command line counts too: ``--base-directory`` and ``--extra-model-paths-config``
+  are read from ``/system_stats`` (``argv``).
+* ``remember_launch()`` / ``launch_flags()``  keep those two options in
+  ``data/comfy_launch.json`` so ``scripts/start.sh`` can start ComfyUI the same way.
 * ``scan_folders()``   the model files in them (``{folder: {relative names}}``,
   the same shape ComfyUI's ``/models/<folder>`` API returns).
 * ``match_file()``     for a file the studio wants, which installed file can
@@ -49,6 +53,10 @@ KNOWN_FOLDERS = ("checkpoints", "text_encoders", "clip", "vae", "unet", "diffusi
 # fp8 weights: Apple's Metal (MPS) backend can't run float8 diffusion models. They're only used
 # as a last resort for files marked ``allow_fp8`` (text encoders, which ComfyUI can cast).
 FP8_WORDS = ("fp8", "e4m3", "e5m2")
+
+# Where a local ComfyUI listens: 8188 for a git checkout, 8000 for the ComfyUI desktop app.
+DEFAULT_PORTS = (8188, 8000)
+LAUNCH_FILE = "comfy_launch.json"
 
 
 class AmbiguousInstall(Exception):
@@ -114,6 +122,8 @@ def _install(kind: str, code_dir, base_dir, how: str, port: int = 8188) -> dict:
         "version": comfy_version(code_dir),
         "default_port": port,
         "found_by": how,
+        "extra_yamls": [],                                # --extra-model-paths-config files it was started with
+        "launch": None,                                   # {base_directory, extra_model_paths_config} if known
     }
 
 
@@ -209,6 +219,30 @@ def _port(url: str) -> int:
     return int(m.group(1)) if m else (443 if url.startswith("https") else 80)
 
 
+def _is_local_default(url: str) -> bool:
+    host = url.split("//", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0]
+    return host in ("127.0.0.1", "localhost", "0.0.0.0") and _port(url) in DEFAULT_PORTS
+
+
+def candidate_urls(comfy_url: str) -> list[str]:
+    """``comfy_url`` first; if it's a usual local address, the other usual port too (8188 <-> 8000)."""
+    url = (comfy_url or f"http://127.0.0.1:{DEFAULT_PORTS[0]}").rstrip("/")
+    out = [url]
+    if _is_local_default(url):
+        out += [f"http://127.0.0.1:{p}" for p in DEFAULT_PORTS if p != _port(url)]
+    return out
+
+
+def find_running(comfy_url: str, fetch=None) -> tuple[dict | None, str | None]:
+    """``(system_stats, url)`` of the ComfyUI answering at ``comfy_url``, or on the other usual port."""
+    fetch = fetch or (lambda u: _get_json(u + "/system_stats"))
+    for url in candidate_urls(comfy_url):
+        stats = fetch(url)
+        if isinstance(stats, dict) and isinstance(stats.get("system"), dict):  # ComfyUI, not some other app
+            return stats, url
+    return None, None
+
+
 def _listener_cwd(port: int) -> str | None:
     """Working folder of the process listening on ``port`` (macOS/Linux ``lsof``), or None."""
     try:
@@ -225,45 +259,201 @@ def _listener_cwd(port: int) -> str | None:
     return None
 
 
+def launch_options(argv, cwd=None) -> dict:
+    """What a running ComfyUI's command line says about where it reads models from.
+
+    ``{"main": path to main.py | None, "base_directory": str | None, "extra_model_paths_config": [files]}``.
+    Relative paths are resolved against the folder it runs from (``cwd``), else main.py's folder.
+    """
+    argv = [a for a in (argv or []) if isinstance(a, str)]
+    main = next((a for a in argv if a.endswith("main.py")), None)
+    root = cwd or (str(Path(main).parent) if main and os.path.isabs(main) else None)
+
+    def absolute(v):
+        p = Path(v).expanduser()
+        if not p.is_absolute() and root:
+            p = Path(root) / p
+        return os.path.normpath(str(p)) if p.is_absolute() else str(p)
+
+    base, yamls, i = None, [], 0
+    while i < len(argv):
+        a = argv[i]
+        key, _, inline = a.partition("=")
+        if key == "--base-directory":
+            v = inline or (argv[i + 1] if i + 1 < len(argv) else "")
+            if not inline:
+                i += 1
+            if v:
+                base = absolute(v)
+        elif key == "--extra-model-paths-config":  # nargs="+", and may be given more than once
+            if inline:
+                yamls.append(absolute(inline))
+            else:
+                while i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                    i += 1
+                    yamls.append(absolute(argv[i]))
+        i += 1
+    return {"main": absolute(main) if main else None, "base_directory": base, "extra_model_paths_config": yamls}
+
+
+def with_launch(install: dict, launch: dict | None) -> dict:
+    """A copy of ``install`` as it was started: its --base-directory and --extra-model-paths-config."""
+    out = dict(install)
+    if not launch:
+        return out
+    if launch.get("base_directory"):
+        out["base_dir"] = launch["base_directory"]
+        out["models_dir"] = str(Path(launch["base_directory"]) / "models")
+    out["extra_yamls"] = list(launch.get("extra_model_paths_config") or [])
+    out["launch"] = {"base_directory": launch.get("base_directory"),
+                     "extra_model_paths_config": out["extra_yamls"]}
+    return out
+
+
 def running_install(installs: list[dict], comfy_url: str, stats=None, cwd=None) -> tuple[dict | None, str]:
-    """``(install, how)`` for the ComfyUI answering at ``comfy_url``; ``(None, reason)`` if unknown."""
-    stats = stats if stats is not None else _get_json(comfy_url.rstrip("/") + "/system_stats")
+    """``(install, how)`` for the ComfyUI answering at ``comfy_url`` (or the other usual port).
+
+    The install comes back as it was started (see ``with_launch``); ``(None, reason)`` if unknown.
+    """
+    url = comfy_url
+    if stats is None:
+        stats, url = find_running(comfy_url)
     if not stats:
         return None, "not running"
     system = stats.get("system") or {}
-    for a in system.get("argv") or []:  # launched as /full/path/main.py
-        if isinstance(a, str) and a.endswith("main.py") and os.path.isabs(a):
-            for i in installs:
-                if _same(Path(a).parent, i["code_dir"]):
-                    return i, "its command line"
-    cwd = cwd if cwd is not None else _listener_cwd(_port(comfy_url))
+    argv = system.get("argv") or []
+    if cwd is None:
+        cwd = _listener_cwd(_port(url or comfy_url))
+    launch = launch_options(argv, cwd or None)
+
+    def done(i, how):
+        # Folder it runs from unknown: relative paths are most likely relative to its code folder.
+        return with_launch(i, launch if cwd or not i.get("code_dir") else launch_options(argv, i["code_dir"])), how
+
+    if launch["main"] and os.path.isabs(launch["main"]):  # launched as /full/path/main.py (or main.py + cwd)
+        code = Path(launch["main"]).parent
+        for i in installs:
+            if _same(code, i["code_dir"]):
+                return done(i, "its command line")
+        if is_comfy_dir(code):  # not in the list (e.g. somewhere the search didn't look)
+            return done(_install("pinokio" if "pinokio" in code.parts else "git", code, code, "its command line"),
+                        "its command line")
     if cwd:
         for i in installs:
             if _same(cwd, i["code_dir"]) or _same(cwd, i["base_dir"]):
-                return i, "the folder it runs from"
+                return done(i, "the folder it runs from")
     version = system.get("comfyui_version")
     if version:
         same = [i for i in installs if i.get("version") == version]
         if len(same) == 1:
-            return same[0], f"its version ({version})"
+            return done(same[0], f"its version ({version})")
     return None, "running, but couldn't tell which install it is"
+
+
+def running_launch(comfy_url: str, stats=None, cwd=None, installs=None) -> dict | None:
+    """The running ComfyUI's launch options plus its code folder, or None if it isn't running.
+
+    If its command line and working folder don't say which install it is, ``installs`` are
+    matched as in ``running_install`` (e.g. by version).
+    """
+    url = comfy_url
+    if stats is None:
+        stats, url = find_running(comfy_url)
+    if not stats:
+        return None
+    if cwd is None:
+        cwd = _listener_cwd(_port(url or comfy_url))
+    argv = [a for a in (stats.get("system") or {}).get("argv") or [] if isinstance(a, str)]
+    launch = launch_options(argv, cwd or None)
+    code = str(Path(launch["main"]).parent) if launch["main"] and os.path.isabs(launch["main"]) else (cwd or None)
+    if not code and installs:
+        inst, _ = running_install(installs, url or comfy_url, stats=stats, cwd="")
+        if inst:
+            return {**(inst.get("launch") or {}), "main": launch["main"], "code_dir": inst["code_dir"],
+                    "url": url, "argv": argv}
+    return {**launch, "code_dir": code, "url": url, "argv": argv}
 
 
 def pick_install(comfy_dir=None, comfy_url="http://127.0.0.1:8188", installs=None, search_depth=3,
                  stats=None, cwd=None) -> tuple[dict | None, list[dict], str]:
-    """``(chosen, all_found, why)``. Raises ``AmbiguousInstall`` rather than guess between several."""
+    """``(chosen, all_found, why)``. Raises ``AmbiguousInstall`` rather than guess between several.
+
+    If the chosen install is the one running, it comes back with the options it was started with.
+    """
     if comfy_dir:
         inst = install_at(comfy_dir)
-        return inst, [inst] if inst else [], "you chose it" if inst else f"no ComfyUI at {comfy_dir}"
+        if not inst:
+            return None, [], f"no ComfyUI at {comfy_dir}"
+        running, _ = running_install([inst], comfy_url, stats=stats, cwd=cwd)
+        if not (running and _same(running["code_dir"], inst["code_dir"])):
+            running = None  # some other ComfyUI is running: keep the one you chose, as it is
+        best = running or inst
+        return best, [best], "you chose it"
     installs = installs if installs is not None else find_installs(search_depth=search_depth)
+    running, how = running_install(installs, comfy_url, stats=stats, cwd=cwd)
+    if running:  # listed as it was started (the list holds the same object, so it's shown once)
+        same = [_same(running["code_dir"], i["code_dir"]) for i in installs]
+        installs = [running if m else i for m, i in zip(same, installs)] + ([] if any(same) else [running])
+        return running, installs, f"it's the one running (matched by {how})"
     if not installs:
         return None, [], "none found"
-    running, how = running_install(installs, comfy_url, stats=stats, cwd=cwd)
-    if running:
-        return running, installs, f"it's the one running (matched by {how})"
     if len(installs) == 1:
         return installs[0], installs, "it's the only one found"
     raise AmbiguousInstall(installs)
+
+
+# -- remembering how ComfyUI was started (for scripts/start.sh) ---------------------
+
+def remember_launch(path, launch: dict | None) -> bool:
+    """Save a running ComfyUI's launch options (``running_launch``) to ``path``, per install folder."""
+    if not launch or not launch.get("code_dir"):
+        return False
+    p = Path(path)
+    try:
+        data = json.loads(p.read_text())
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    key = os.path.realpath(launch["code_dir"])
+    entry = {"base_directory": launch.get("base_directory"),
+             "extra_model_paths_config": launch.get("extra_model_paths_config") or []}
+    for k in ("url", "argv"):  # details, kept when known
+        if launch.get(k):
+            entry[k] = launch[k]
+        elif (data.get(key) or {}).get(k):
+            entry[k] = data[key][k]
+    if data.get(key) == entry:
+        return True
+    data[key] = entry
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(p)
+    return True
+
+
+def remembered_launch(path, code_dir) -> dict | None:
+    """What ``remember_launch`` saved for ``code_dir``, or None if that ComfyUI was never seen running."""
+    if not code_dir:
+        return None
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    got = data.get(os.path.realpath(str(code_dir))) if isinstance(data, dict) else None
+    return got if isinstance(got, dict) else None
+
+
+def launch_flags(launch: dict) -> list[str]:
+    """ComfyUI command-line flags that reproduce a remembered launch's model folders."""
+    flags = []
+    if launch.get("base_directory"):
+        flags += ["--base-directory", launch["base_directory"]]
+    yamls = [y for y in launch.get("extra_model_paths_config") or [] if y]
+    if yamls:
+        flags += ["--extra-model-paths-config", *yamls]
+    return flags
 
 
 # -- where an install loads models from ------------------------------------------
@@ -349,6 +539,8 @@ def model_folders(install: dict | None = None, models_dir=None) -> dict:
         if install.get("kind") == "desktop":
             yamls.append((Path.home() / "Library" / "Application Support" / "ComfyUI" / "extra_models_config.yaml",
                           install["base_dir"]))
+        for y in install.get("extra_yamls") or []:  # from its command line (--extra-model-paths-config)
+            yamls.append((Path(y), Path(y).parent))
         for y, rel in yamls:
             for folder, dirs in yaml_model_paths(y, rel).items():
                 for d in dirs:
@@ -428,12 +620,21 @@ def _is_fp8(name: str) -> bool:
     return any(w in b for w in FP8_WORDS)
 
 
+def version_of(name: str) -> tuple:
+    """The version in a file name, e.g. ``ltxv-2b-0.9.6-dev`` -> (0, 9, 6); () if there is none."""
+    m = re.search(r"(?<![a-z0-9])v?(\d+(?:\.\d+)+)", _base(name).lower())
+    if not m:
+        m = re.search(r"(?:^|[-_ ])v(\d+)(?![\d])", _base(name).lower())  # e.g. "..._v9_..."
+    return tuple(int(x) for x in m.group(1).split(".")) if m else ()
+
+
 def match_file(want: dict, installed: dict, overrides: dict | None = None) -> str | None:
     """The installed name (as ComfyUI wants it, with any subfolder) to use for ``want``, or None.
 
     Order: an explicit override from settings, the exact name, then the file's ``match`` patterns
-    (shell-style, case-insensitive, file name only). fp8 copies are skipped, except for files marked
-    ``allow_fp8`` where one is used only if nothing else matches.
+    (shell-style, case-insensitive, file name only). When several files match one pattern, the
+    newest version wins (older ones are still used if they're all there is). fp8 copies are
+    skipped, except for files marked ``allow_fp8`` where one is used only if nothing else matches.
     """
     folders = folder_variants(want["folder"])
     pool = [n for f in folders for n in sorted(installed.get(f, ()))]
@@ -451,27 +652,26 @@ def match_file(want: dict, installed: dict, overrides: dict | None = None) -> st
     for fp8_ok in passes:
         for pat in want.get("match", ()):
             pat = pat.lower()
-            for n in pool:
-                b = _base(n).lower()
-                if _is_fp8(n) and not fp8_ok:
-                    continue
-                if any(a in b for a in avoid):
-                    continue
-                if fnmatch.fnmatchcase(b, pat):
-                    return n
+            hits = [n for n in pool if fnmatch.fnmatchcase(_base(n).lower(), pat)
+                    and (fp8_ok or not _is_fp8(n)) and not any(a in _base(n).lower() for a in avoid)]
+            if hits:  # newest version first; the pool is sorted, so ties stay in name order
+                return max(hits, key=lambda n: (version_of(n), -hits.index(n)))
     return None
 
 
 def near_misses(want: dict, installed: dict) -> list[str]:
-    """Installed files that look related but weren't used (an fp8 copy, a Lightning variant...)."""
-    folders = folder_variants(want["folder"])
-    stem = re.split(r"[-_.]", want["name"].lower())[0]
-    pats = [p.lower() for p in want.get("match", ())] + [f"{stem}*"]
+    """Installed copies of the same weights that were left out on purpose: an fp8 copy, or a
+    variant ruled out by an ``avoid`` word (Lightning, distilled...). Only files matching the
+    wanted file's own ``match`` patterns count, so unrelated files that merely share a first
+    word (e.g. any ``ltx*`` or ``wan*`` file) are never suggested."""
+    pats = [p.lower() for p in want.get("match", ())]
+    if not pats:
+        return []
     out = []
-    for f in folders:
+    for f in folder_variants(want["folder"]):
         for n in sorted(installed.get(f, ())):
             b = _base(n).lower()
-            if any(fnmatch.fnmatchcase(b, p) for p in pats) and b != want["name"].lower() and n not in out:
+            if n not in out and b != want["name"].lower() and any(fnmatch.fnmatchcase(b, p) for p in pats):
                 out.append(n)
     return out
 
@@ -506,9 +706,31 @@ def main(argv=None) -> int:
     ap.add_argument("--no-search", action="store_true", help="don't search the home folder")
     ap.add_argument("--extra-paths-yaml", nargs=2, metavar=("MODELS_DIR", "OUT_FILE"),
                     help="write an extra_model_paths.yaml pointing ComfyUI at MODELS_DIR")
+    ap.add_argument("--remember-launch", metavar="FILE",
+                    help="if ComfyUI is running, save how it was started (its model-folder options) to FILE")
+    ap.add_argument("--launch-flags", metavar="FILE",
+                    help="print LAUNCH_KNOWN / LAUNCH_ARGS (shell) for --comfy-dir from FILE; exit 4 if never seen")
     args = ap.parse_args(argv)
     if args.extra_paths_yaml:
         Path(args.extra_paths_yaml[1]).write_text(extra_paths_yaml(args.extra_paths_yaml[0]))
+        return 0
+    if args.remember_launch:
+        chosen = install_at(args.comfy_dir) if args.comfy_dir else None
+        launch = running_launch(args.comfy_url, installs=[chosen] if chosen else None)
+        if not remember_launch(args.remember_launch, launch):
+            return 1
+        flags = launch_flags(launch)
+        print("ComfyUI was started with: " + (" ".join(shlex.quote(f) for f in flags) if flags
+                                             else "no model-folder options") + " (remembered for next time)")
+        return 0
+    if args.launch_flags:
+        got = remembered_launch(args.launch_flags, args.comfy_dir)
+        if got is None:
+            print("LAUNCH_KNOWN=0")
+            print("LAUNCH_ARGS=()")
+            return 4
+        print("LAUNCH_KNOWN=1")
+        print("LAUNCH_ARGS=(" + " ".join(shlex.quote(f) for f in launch_flags(got)) + ")")
         return 0
     try:
         best, installs, why = pick_install(args.comfy_dir, args.comfy_url, search_depth=0 if args.no_search else 3)
@@ -539,9 +761,11 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 1
     if args.env:
+        _, running_url = find_running(args.comfy_url)
         env = {"COMFY_DIR": best["code_dir"] or "", "COMFY_BASE_DIR": best["base_dir"],
                "COMFY_PYTHON": best["python"] or "", "COMFY_KIND": best["kind"],
-               "COMFY_DEFAULT_PORT": str(best["default_port"])}
+               "COMFY_DEFAULT_PORT": str(best["default_port"]),
+               "COMFY_RUNNING_URL": running_url or ""}  # a ComfyUI answering on 8188 or 8000, if any
         for k, v in env.items():
             print(f"{k}={shlex.quote(v)}")
         return 0

@@ -5,10 +5,16 @@
 #   ./scripts/start.sh --mock     # demo mode: no ComfyUI, placeholder outputs
 #
 # Uses the ComfyUI recorded by setup_mac.sh (data/settings.json), else finds it.
-# If ComfyUI is already running (however you started it), it's used as is.
-# Env: COMFY_DIR, COMFY_MODELS_DIR (override the saved folders), COMFY_PORT (8188; the
+# If ComfyUI is already running (however you started it), it's used as is, and the model-folder
+# options on its command line (--base-directory, --extra-model-paths-config) are remembered in
+# data/comfy_launch.json. If this script has to start ComfyUI itself, it uses those remembered
+# options; if it has never seen your ComfyUI running, it asks you to start ComfyUI the usual way
+# once, rather than start it without your shared models folder. (COMFY_START=plain starts it with
+# no extra options anyway.)
+# Env: COMFY_DIR, COMFY_MODELS_DIR (override the saved folders for this run), COMFY_PORT (8188; the
 #      desktop app uses 8000), STUDIO_PORT (8000, or 8010 if ComfyUI has 8000),
 #      COMFY_ARGS (extra ComfyUI flags, e.g. "--force-fp16")
+# Works with macOS's own bash 3.2.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -38,10 +44,12 @@ if [[ "${1:-}" == "--mock" ]]; then
 else
   COMFY_DIR="${COMFY_DIR:-$(saved comfy_dir)}"
   MODELS_DIR="${COMFY_MODELS_DIR:-$(saved models_dir)}"
-  FOUND_ENV="$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy --env ${COMFY_DIR:+--no-search --comfy-dir "$COMFY_DIR"} || true)"
-  COMFY_KIND=""; COMFY_BASE_DIR=""; COMFY_MODELS_DIR=""; COMFY_PYTHON=""; COMFY_DEFAULT_PORT=8188
+  FIND=(--env --comfy-url "http://127.0.0.1:${COMFY_PORT:-8188}")
+  if [[ -n "$COMFY_DIR" ]]; then FIND+=(--no-search --comfy-dir "$COMFY_DIR"); fi
+  FOUND_ENV="$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy ${FIND[@]+"${FIND[@]}"} || true)"
+  COMFY_KIND=""; COMFY_BASE_DIR=""; COMFY_PYTHON=""; COMFY_DEFAULT_PORT=8188; COMFY_RUNNING_URL=""
   [[ -n "$FOUND_ENV" ]] && eval "$FOUND_ENV"
-  MODELS_DIR="${MODELS_DIR:-$COMFY_MODELS_DIR}"
+  LAUNCH_FILE="$REPO_DIR/data/comfy_launch.json"
 
   # Which port? An explicit COMFY_PORT, else whichever of 8188 / 8000 already answers, else the install's default.
   if [[ -z "${COMFY_PORT:-}" ]]; then
@@ -51,24 +59,44 @@ else
 
   if up "$COMFY_PORT"; then
     echo "ComfyUI already running on :$COMFY_PORT - using it as is."
+    REMEMBER=(--remember-launch "$LAUNCH_FILE" --comfy-url "http://127.0.0.1:$COMFY_PORT")
+    if [[ -n "$COMFY_DIR" ]]; then REMEMBER+=(--comfy-dir "$COMFY_DIR"); fi
+    (cd "$REPO_DIR" && "$PY" -m studio.local_comfy ${REMEMBER[@]+"${REMEMBER[@]}"} | sed 's/^/   /') || true
   elif [[ "$COMFY_KIND" == "desktop" ]] && command -v open >/dev/null; then
     echo "Opening the ComfyUI desktop app..."
     open -a ComfyUI || true
     for _ in $(seq 1 120); do up "$COMFY_PORT" && break; sleep 1; done
   elif [[ -n "$COMFY_DIR" && -n "$COMFY_PYTHON" ]]; then
-    echo "Starting ComfyUI ($COMFY_DIR) on :$COMFY_PORT - log: data/comfyui.log"
+    # Start it the way it was last seen running, so it gets the same shared models folder.
+    LAUNCH_KNOWN=0; LAUNCH_ARGS=()
+    eval "$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy --launch-flags "$LAUNCH_FILE" --comfy-dir "$COMFY_DIR" || true)"
     EXTRA=()
     if [[ -n "$MODELS_DIR" && "$(cd "$MODELS_DIR" 2>/dev/null && pwd -P)" != "$(cd "$COMFY_BASE_DIR/models" 2>/dev/null && pwd -P)" ]]; then
-      # Models live outside ComfyUI's own folder: point ComfyUI at them too (its own files are left alone).
+      # The studio's models folder setting is outside ComfyUI's own folder: point ComfyUI at it too
+      # (its own files are left alone).
       "$PY" -m studio.local_comfy --extra-paths-yaml "$MODELS_DIR" "$REPO_DIR/data/extra_model_paths.yaml"
       EXTRA=(--extra-model-paths-config "$REPO_DIR/data/extra_model_paths.yaml")
     fi
+    if [[ "$LAUNCH_KNOWN" != 1 && "${COMFY_START:-}" != "plain" ]]; then
+      echo "ComfyUI isn't running, and I haven't seen how you usually start it ($COMFY_DIR)."
+      echo "It may read your shared models folder from its command line (--extra-model-paths-config or"
+      echo "--base-directory), so I won't start it without those and risk it missing your models."
+      echo "  1. Start ComfyUI the way you usually do and wait until it's ready."
+      echo "  2. Run ./scripts/start.sh again: it will use it, and remember how it was started for next time."
+      echo "(If you start it with no extra options, COMFY_START=plain ./scripts/start.sh starts it for you.)"
+      exit 1
+    fi
+    if [[ "$LAUNCH_KNOWN" == 1 && -n "${LAUNCH_ARGS[*]+set}" ]]; then
+      echo "Starting ComfyUI with the options it had last time: ${LAUNCH_ARGS[*]}"
+    fi
+    echo "Starting ComfyUI ($COMFY_DIR) on :$COMFY_PORT - log: data/comfyui.log"
     (
       cd "$COMFY_DIR"
       # MPS fallback lets the few ops Metal lacks run on the CPU instead of erroring.
+      # ${A[@]+"${A[@]}"}: an empty array is an "unbound variable" under set -u in macOS's bash 3.2.
       # shellcheck disable=SC2086
       PYTORCH_ENABLE_MPS_FALLBACK=1 exec "$COMFY_PYTHON" main.py --listen 127.0.0.1 --port "$COMFY_PORT" \
-        "${EXTRA[@]}" ${COMFY_ARGS:-}
+        ${LAUNCH_ARGS[@]+"${LAUNCH_ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} ${COMFY_ARGS:-}
     ) >"$REPO_DIR/data/comfyui.log" 2>&1 &
     COMFY_PID=$!
     for _ in $(seq 1 120); do up "$COMFY_PORT" && break; sleep 1; done
@@ -78,7 +106,10 @@ else
     echo "(Or run ./scripts/setup_mac.sh --comfy-dir \"/path/to/ComfyUI\" so I can find it. Use --mock for demo mode.)"
   fi
   ARGS=(--comfy-url "http://127.0.0.1:$COMFY_PORT")
-  export COMFY_DIR="${COMFY_BASE_DIR:-$COMFY_DIR}" COMFY_MODELS_DIR="$MODELS_DIR"
+  # Tell the studio which install this is (this run only; not saved). The desktop app's code lives
+  # inside the .app, so for it the data folder is what identifies the install.
+  if [[ "$COMFY_KIND" == "desktop" ]]; then export COMFY_DIR="$COMFY_BASE_DIR"
+  elif [[ -n "$COMFY_DIR" ]]; then export COMFY_DIR; fi
   # The desktop app's ComfyUI takes port 8000, so the studio moves to 8010.
   if [[ -z "${STUDIO_PORT:-}" ]]; then
     STUDIO_PORT=8000
@@ -88,4 +119,4 @@ fi
 
 ( sleep 1.5; command -v open >/dev/null && open "http://127.0.0.1:$STUDIO_PORT" ) &
 cd "$REPO_DIR"
-"$PY" -m studio.server --port "$STUDIO_PORT" --data-dir data "${ARGS[@]}"
+"$PY" -m studio.server --port "$STUDIO_PORT" --data-dir data ${ARGS[@]+"${ARGS[@]}"}

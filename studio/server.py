@@ -472,8 +472,8 @@ def main() -> None:
     args = ap.parse_args()
     srv = create_server(args.host, args.port, args.data_dir)
     patch = {}
-    if args.mock:
-        patch["mock_mode"] = True
+    if args.mock:  # this run only: a later start without --mock is real again
+        srv.studio.settings.override({"mock_mode": True})
     if args.comfy_url:
         patch["comfy_url"] = args.comfy_url
     if patch:

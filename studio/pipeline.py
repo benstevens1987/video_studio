@@ -76,6 +76,11 @@ class Studio:
         self._qcond = threading.Condition()
         self._installed_cache: tuple[float, dict | None] = (0.0, None)
         self._install_info: dict = {}
+        self._local_cache: tuple[float, dict | None] = (0.0, None)
+        # ComfyUI installs found by searching the home folder: searched only when needed (no
+        # comfy_dir setting), once, and again only when comfy_dir or models_dir changes.
+        self._installs_key: tuple | None = None
+        self._installs: list[dict] | None = None
         self._stop = False
         self._recover()
         self._worker = None
@@ -137,7 +142,7 @@ class Studio:
         The models folder setting wins; then the ComfyUI folder setting; then the install that's
         running; then the only one found. With several installs and none running it picks none.
         """
-        ts, cached = getattr(self, "_local_cache", (0.0, None))
+        ts, cached = self._local_cache
         key = (self.settings.get("comfy_dir"), self.settings.get("models_dir"), self.settings.get("comfy_url"))
         if cached is not None and cached["key"] == key and time.time() - ts < 60:
             return cached
@@ -146,14 +151,35 @@ class Studio:
         out = {"key": key, "install": None, "folders": {}, "why": "", "ambiguous": []}
         if comfy_dir or not (self._backend_override is not None or self.settings.get("mock_mode")):
             try:
-                out["install"], _, out["why"] = local_comfy.pick_install(comfy_dir, key[2] or "")
+                out["install"], _, out["why"] = local_comfy.pick_install(
+                    comfy_dir, key[2] or "", installs=None if comfy_dir else self.found_installs())
             except local_comfy.AmbiguousInstall as e:
                 out["ambiguous"] = [i["base_dir"] for i in e.installs]
                 out["why"] = "several installs found and none is running; set comfy_dir to choose"
-        if out["install"] or models_dir:
-            out["folders"] = local_comfy.model_folders(out["install"], models_dir)
+        inst = out["install"]
+        launch_file = self.data_dir / local_comfy.LAUNCH_FILE
+        if inst and inst.get("launch") is not None:
+            # Seen running: remember how it was started, so scripts/start.sh can start it the same way.
+            try:
+                local_comfy.remember_launch(launch_file, {**inst["launch"], "code_dir": inst["code_dir"]})
+            except OSError:
+                pass
+        elif inst:
+            # Not running now: use what its command line said last time (e.g. a shared models folder).
+            out["install"] = inst = local_comfy.with_launch(inst, local_comfy.remembered_launch(launch_file, inst["code_dir"]))
+        if inst or models_dir:
+            out["folders"] = local_comfy.model_folders(inst, models_dir)
         self._local_cache = (time.time(), out)
         return out
+
+    def found_installs(self) -> list[dict]:
+        """ComfyUI installs on this Mac (home-folder search), cached until comfy_dir or models_dir changes."""
+        key = (self.settings.get("comfy_dir"), self.settings.get("models_dir"))
+        if key != self._installs_key:
+            self._installs_key, self._installs = key, None
+        if self._installs is None:
+            self._installs = local_comfy.find_installs()
+        return self._installs
 
     def models_dirs(self) -> list[str]:
         """The models folders in use on disk (for showing where the studio looked)."""
@@ -170,7 +196,7 @@ class Studio:
         """
         ts, cache = self._installed_cache
         if refresh or time.time() - ts > 60:
-            if refresh:
+            if refresh:  # re-check which ComfyUI is running; the install search itself stays cached
                 self._local_cache = (0.0, None)
             backend = self.backend
             api = backend.installed_files(self._folders())
@@ -223,7 +249,15 @@ class Studio:
                 missing.append(item)
                 continue
             if got.rsplit("/", 1)[-1] != f["name"]:
-                subs.append({"folder": f["folder"], "wanted": f["name"], "using": got})
+                sub = {"folder": f["folder"], "wanted": f["name"], "using": got}
+                made_for = f.get("made_for")
+                have = local_comfy.version_of(got)
+                if made_for and have != tuple(int(x) for x in made_for.split(".")):
+                    ver = ".".join(map(str, have)) or "unknown"
+                    sub["warning"] = (f"The {model.get('name', model.get('id'))} workflow was made for version "
+                                      f"{made_for}; your file is version {ver}. It usually works, but if clips "
+                                      f"look wrong, that's the likely reason ({f['name']} is the file it was made for).")
+                subs.append(sub)
             f["name"] = got
             f["gguf"] = got.lower().endswith(".gguf")
         return out, missing, subs

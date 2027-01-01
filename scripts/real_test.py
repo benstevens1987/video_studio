@@ -30,13 +30,16 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from studio import media  # noqa: E402
-from studio.director import OfflineDirector  # noqa: E402
+from studio import local_comfy, media  # noqa: E402
+from studio.director import DirectorError, OfflineDirector, make_director  # noqa: E402
 from studio.pipeline import Studio  # noqa: E402
 from studio.projects import ACTIVE, find_candidate  # noqa: E402
+from studio.settings import Settings  # noqa: E402
 
+# Settings used from data/settings.json for this run (never saved into data/real_test/). The API key
+# is deliberately not in this list: with --director the director is made from your main settings.
 CARRY_OVER = ("comfy_url", "comfy_dir", "models_dir", "file_overrides", "director_provider", "director_model",
-              "director_effort", "anthropic_api_key")
+              "director_effort")
 PROMPT = ("A ceramic coffee cup on a wooden table by a sunny window, steam rising, soft morning light, "
           "shallow depth of field")
 MOTION = "Slow push-in towards the cup, steam drifting upwards, gentle light flicker"
@@ -115,6 +118,12 @@ def run_queue(studio: Studio, pid: str, kind: str, timeout: float, label: str) -
             if timed_out.is_set() and c["status"] != "done":
                 c = {**c, "status": "failed", "error": f"{label} timed out after {fmt(timeout)}."}
             return c
+        if time.time() - t0 > timeout:  # nothing picked the job up (or it never finished)
+            c = items[-1] if items else {}
+            if c.get("id") and c.get("status") in ACTIVE:
+                studio.cancel(pid, c["id"])
+            return {**c, "status": "failed",
+                    "error": f"{label} timed out after {fmt(timeout)}: the job was never picked up from the queue."}
         done = threading.Event()
         shown = {"line": ""}
 
@@ -172,15 +181,30 @@ def main(argv=None) -> int:
     if args.models_dir:
         live["models_dir"] = str(Path(args.models_dir).expanduser())
 
-    studio = Studio(test_dir, director=None if args.director else OfflineDirector(), start_worker=False)
+    if args.director:
+        try:  # from your main settings, so the API key is never copied into data/real_test/
+            director = make_director(Settings(main_data).all())
+        except DirectorError as e:
+            print(f"Couldn't use the Claude director: {e}")
+            return 2
+    else:
+        director = OfflineDirector()
+    studio = Studio(test_dir, director=director, start_worker=False)
     studio._queue.clear()  # never resume leftovers from an earlier, interrupted test run
-    studio.settings._data.update(live)  # this run only; nothing is saved
+    studio.settings.override(live)  # this run only; nothing is saved
     report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": [], "ok": False}
     print("Video Studio real test (1 image + 1 clip). Nothing will be downloaded.\n")
 
     # 1. ComfyUI + models --------------------------------------------------------------
     t = time.time()
     h = studio.backend.health()
+    if not h.get("ok") and not args.comfy_url:
+        # The ComfyUI desktop app listens on 8000, a git checkout on 8188: try the other one too.
+        _, url = local_comfy.find_running(live.get("comfy_url") or "http://127.0.0.1:8188")
+        if url:
+            live["comfy_url"] = url
+            studio.settings.override({"comfy_url": url})
+            h = studio.backend.health()
     if not h.get("ok"):
         print(f"ComfyUI isn't answering at {live.get('comfy_url') or 'http://127.0.0.1:8188'}.")
         print("  Start it the way you usually do (or ./scripts/start.sh), wait until it says it's ready, then run this again.")
@@ -247,6 +271,9 @@ def main(argv=None) -> int:
         subs = ", ".join(f"your {s['using']} for {s['wanted']}" for s in m.get("substitutes", []))
         return f"{m['name']} ({m['id']})" + (f", using {subs}" if subs else "")
 
+    def notes(m):
+        return "".join(f"\n  note: {s['warning']}" for s in m.get("substitutes", []) if s.get("warning"))
+
     # 2. project + image -----------------------------------------------------------------
     p = studio.projects.create({"name": f"Real test {time.strftime('%Y-%m-%d %H:%M')}",
                                 "brief": {"description": args.prompt, "aspect_ratio": args.aspect,
@@ -268,7 +295,8 @@ def main(argv=None) -> int:
         image = p["shots"][0]["images"][-1]
         report["steps"].append({"step": "image", "source": "photo", "photo": str(photo), "seconds": 0})
     else:
-        print(f"\n[1/2] Image: {uses(image_model)}  (usually ~{fmt(image_model.get('avg_seconds'))})")
+        print(f"\n[1/2] Image: {uses(image_model)}  (usually ~{fmt(image_model.get('avg_seconds'))})"
+              + notes(image_model))
         try:
             studio.start_images(pid, sid, {"models": [image_model["id"]], "variations": 1})
             wait_idle(studio, pid)
@@ -292,7 +320,8 @@ def main(argv=None) -> int:
 
         # 3. clip ------------------------------------------------------------------------
         t = time.time()
-        print(f"\n[2/2] {args.seconds:g}-second clip: {uses(video_model)}  (usually ~{fmt(video_model.get('avg_seconds'))})")
+        print(f"\n[2/2] {args.seconds:g}-second clip: {uses(video_model)}  (usually ~{fmt(video_model.get('avg_seconds'))})"
+              + notes(video_model))
         try:
             studio.start_videos(pid, sid, {"models": [video_model["id"]],
                                            "prompts": {video_model["id"]: {"prompt": MOTION, "negative_prompt": ""}}})

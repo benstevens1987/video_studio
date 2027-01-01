@@ -95,7 +95,9 @@ Start your ComfyUI the way you usually do, then from this folder run:
   took, where the files are, and any error in plain words. If no image model is installed, it uses your
   `--photo` as the image instead (so on a Mac with only LTX-Video 2B it still tests the whole clip step).
   It runs in `data/real_test/`, so it never touches your projects, and it uses the free offline director
-  (add `--director` to use Claude). A report is saved to `data/real_test/last_report.json`.
+  (add `--director` to use Claude; your API key stays in `data/settings.json` and is never copied into
+  `data/real_test/`). A report is saved to `data/real_test/last_report.json`. Each step has a time limit
+  (`--timeout`, default 45 min), including waiting for the job to be picked up.
 
 > **Status:** this has only been tested against a fake ComfyUI (see `tests/test_local_comfy.py`).
 > The first real run on the M1 Max still has to be done.
@@ -119,12 +121,18 @@ into your home folder (so `~/Some-Folder/<name>/` installs are found). **If it f
 it lists them and asks; it never guesses.** Paths with spaces work everywhere.
 
 Models are read from that install's `models/` folder **plus every folder in its `extra_model_paths.yaml`** (for
-example a models folder shared by several installs). When ComfyUI is running, the studio asks ComfyUI itself which
-files it can load; when it's off, it scans those folders, so the status is still shown.
+example a models folder shared by several installs). If you point ComfyUI at a shared folder on its command line
+instead (`--extra-model-paths-config …` or `--base-directory …`), the studio reads that from the running ComfyUI
+(`/system_stats`) and remembers it in `data/comfy_launch.json`, so it still knows when ComfyUI is off. When ComfyUI
+is running, the studio asks ComfyUI itself which files it can load; when it's off, it scans those folders, so the
+status is still shown. A ComfyUI answering on port 8188 (a git checkout) or 8000 (the desktop app) is found either way.
 
-`./scripts/start.sh` then starts the studio against that ComfyUI: it uses a running ComfyUI as is, otherwise
-starts the recorded install with its own venv (or opens the desktop app, which uses port 8000, so the studio
-moves to 8010).
+`./scripts/start.sh` then starts the studio against that ComfyUI: it uses a running ComfyUI as is (and remembers
+how it was started), otherwise starts the recorded install with its own venv and the options it was last seen
+with (or opens the desktop app, which uses port 8000, so the studio moves to 8010). **If it has never seen your
+ComfyUI running, it won't start it without your shared models folder:** it asks you to start ComfyUI the way you
+usually do once, then run `./scripts/start.sh` again. (`COMFY_START=plain ./scripts/start.sh` starts it with no
+extra options.) Both scripts run with the bash 3.2 that comes with macOS.
 
 ### Which models are installed (nothing is downloaded for you)
 
@@ -136,7 +144,9 @@ moves to 8010).
   one missing model doesn't fail the round. (Setting `only_installed_models: false` turns this off.)
 - **Files under other names are used.** If your file name differs from the one in `studio/models.py` (e.g. an
   LTX-Video 2B checkpoint saved as `ltx-video-2b-v0.9.1.safetensors`, in a subfolder), the studio matches it by
-  pattern and says so ("using your … for …"). Look-alikes with different settings are not used: LTX 2.x 22B/19B,
+  pattern and says so ("using your … for …"). With several versions, the newest is used; an older one is still
+  used if it's all you have, with a note that the studio's LTX-Video 2B workflow was made for 0.9.5 (0.9.8 for
+  the distilled one). Look-alikes with different settings are not used: LTX 2.x 22B/19B,
   LTXV 13B, Lightning/Hyper SDXL variants, and fp8 diffusion weights (Metal can't run float8). An fp8 text encoder
   is used only if there's no fp16 one.
 - **Pin a file by hand** in `data/settings.json`:
@@ -145,7 +155,8 @@ moves to 8010).
   image models to choose from with size and licence (FLUX also needs the ComfyUI-GGUF add-on), and you can add your
   own photo as each shot's image and go straight to the clips.
 - When you decide to fetch something: `.venv/bin/python scripts/download_models.py --models <id>` (into your
-  existing models folder; files you already have, even under another name, are skipped).
+  existing models folder; files you already have, even under another name, are skipped. So are files that are
+  already in the folder but that ComfyUI hasn't loaded yet; it tells you to restart ComfyUI instead).
   Stable Video Diffusion is a gated download: accept its licence on Hugging Face and `export HF_TOKEN=hf_...` first.
 
 ### Other commands
@@ -235,6 +246,8 @@ ComfyUI. No GPU or API key is needed.
 
 Everything lives under `--data-dir` (default `./data`): `references/` and `references.json`
 (uploads), `projects/<id>/project.json` and `projects/<id>/assets/` (generated images, clips,
-exports), `settings.json` (incl. `comfy_dir`, `models_dir`, `file_overrides`), `model_stats.json`
+exports), `settings.json` (incl. `comfy_dir`, `models_dir`, `file_overrides`; `COMFY_DIR` /
+`COMFY_MODELS_DIR` from the environment apply to one run and are never saved there), `comfy_launch.json`
+(the model-folder options your ComfyUI was last seen running with), `model_stats.json`
 (learnt timings), `jobs.json` (the legacy simple request queue) and `real_test/` (the test run's own
 project and `last_report.json`).

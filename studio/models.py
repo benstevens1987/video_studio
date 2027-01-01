@@ -234,7 +234,9 @@ UPSCALE_MODELS = [
 # ``avoid`` words rule out look-alikes with different settings (Lightning, distilled...); "[-_]2b[-_.]"
 # keeps LTX-Video 2B from matching LTX 2.x 22B/19B files. fp8 files never stand in for diffusion
 # weights (Apple's Metal backend can't run float8); ``allow_fp8`` text encoders may use an fp8 copy
-# as a last resort, since ComfyUI casts those. A file can also be pinned by hand
+# as a last resort, since ComfyUI casts those. When several files match, the newest version is
+# used; ``made_for`` is the version a workflow was tuned for, and any other version is used with a
+# warning rather than ruled out. A file can also be pinned by hand
 # with the ``file_overrides`` setting ({"wanted name": "installed name"}).
 ALT_NAMES = {
     "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors": {
@@ -255,10 +257,10 @@ ALT_NAMES = {
     "umt5_xxl_fp16.safetensors": {"match": ["umt5*xxl*.safetensors"], "allow_fp8": True},
     "ltxv-2b-0.9.8-distilled.safetensors": {
         "match": ["ltx*[-_]2b[-_.]*distilled*.safetensors"],
-        "avoid": ["upscaler", "lora"]},
+        "avoid": ["upscaler", "lora"], "made_for": "0.9.8"},
     "ltx-video-2b-v0.9.5.safetensors": {
         "match": ["ltx*[-_]2b[-_.]*.safetensors"],
-        "avoid": ["distilled", "upscaler", "lora"]},
+        "avoid": ["distilled", "upscaler", "lora"], "made_for": "0.9.5"},
     "wan2.2_ti2v_5B_fp16.safetensors": {"match": ["wan2.2_ti2v_5b*.safetensors", "wan2.2*ti2v*5b*.safetensors"]},
     "wan2.2_vae.safetensors": {"match": ["wan2.2_vae*.safetensors", "wan2_2_vae*.safetensors"]},
     "svd_xt.safetensors": {"match": ["svd_xt*.safetensors"]},
