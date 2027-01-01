@@ -104,7 +104,8 @@ class ComfyClient:
         try:
             for folder in folders:
                 names = set()
-                for f in ([folder] + (["unet_gguf", "diffusion_models"] if folder == "unet" else [])):
+                extra = {"unet": ["unet_gguf", "diffusion_models"], "text_encoders": ["clip"]}.get(folder, [])
+                for f in [folder] + extra:
                     try:
                         names |= set(self._req("GET", f"/models/{f}", timeout=5) or [])
                     except ComfyValidationError:

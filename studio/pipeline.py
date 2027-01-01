@@ -13,12 +13,13 @@ Director calls run in their own threads and mark the project ``busy``.
 """
 from __future__ import annotations
 
+import copy
 import threading
 import time
 import traceback
 from pathlib import Path
 
-from . import media, workflows
+from . import local_comfy, media, workflows
 from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
 from .director import DirectorError, OfflineDirector, make_director, normalise_prompts
 from .models import ModelRegistry
@@ -43,6 +44,21 @@ def plan_shot_count(brief: dict, clip_seconds: float) -> int:
     return max(1, min(MAX_SHOTS, round(total / max(0.5, float(clip_seconds or 3.0)))))
 
 
+def missing_message(model: dict, missing: list[dict]) -> str:
+    """Plain-words reason a model can't run, and what to do about it (nothing is downloaded)."""
+    parts = []
+    for f in missing:
+        text = f"{f['folder']}/{f['name']} (~{f.get('size_gb', '?')} GB)"
+        if f.get("on_disk"):
+            text += f": it is in the models folder as {f['on_disk']}, but ComfyUI doesn't list it, so restart ComfyUI"
+        elif f.get("similar_installed"):
+            text += f": found {', '.join(f['similar_installed'])}, but that's a different variant (fp8, or e.g. distilled/Lightning with other settings), so it isn't used automatically"
+        parts.append(text)
+    return (f"{model.get('name', model.get('id'))} isn't installed. Missing in ComfyUI: " + "; ".join(parts)
+            + f". Nothing was downloaded. To get it: python3 scripts/download_models.py --models {model['id']}"
+            + " (or map a file you already have with the file_overrides setting).")
+
+
 class Studio:
     def __init__(self, data_dir, refs: ReferenceStore | None = None, backend=None, director=None,
                  start_worker: bool = True):
@@ -59,6 +75,12 @@ class Studio:
         self._last_kind: str | None = None
         self._qcond = threading.Condition()
         self._installed_cache: tuple[float, dict | None] = (0.0, None)
+        self._install_info: dict = {}
+        self._local_cache: tuple[float, dict | None] = (0.0, None)
+        # ComfyUI installs found by searching the home folder: searched only when needed (no
+        # comfy_dir setting), once, and again only when comfy_dir or models_dir changes.
+        self._installs_key: tuple | None = None
+        self._installs: list[dict] | None = None
         self._stop = False
         self._recover()
         self._worker = None
@@ -113,49 +135,221 @@ class Studio:
         return h
 
     # -- models --------------------------------------------------------------
+    def local_install(self) -> dict:
+        """Which ComfyUI install on this Mac the studio reads model files from (cached for a minute).
+
+        ``{"install": {...} | None, "folders": {folder: [dirs]}, "why": str, "ambiguous": [...]}``.
+        The models folder setting wins; then the ComfyUI folder setting; then the install that's
+        running; then the only one found. With several installs and none running it picks none.
+        """
+        ts, cached = self._local_cache
+        key = (self.settings.get("comfy_dir"), self.settings.get("models_dir"), self.settings.get("comfy_url"))
+        if cached is not None and cached["key"] == key and time.time() - ts < 60:
+            return cached
+        comfy_dir = (key[0] or "").strip() or None
+        models_dir = (key[1] or "").strip() or None
+        out = {"key": key, "install": None, "folders": {}, "why": "", "ambiguous": []}
+        if comfy_dir or not (self._backend_override is not None or self.settings.get("mock_mode")):
+            try:
+                out["install"], _, out["why"] = local_comfy.pick_install(
+                    comfy_dir, key[2] or "", installs=None if comfy_dir else self.found_installs())
+            except local_comfy.AmbiguousInstall as e:
+                out["ambiguous"] = [i["base_dir"] for i in e.installs]
+                out["why"] = "several installs found and none is running; set comfy_dir to choose"
+        inst = out["install"]
+        launch_file = self.data_dir / local_comfy.LAUNCH_FILE
+        if inst and inst.get("launch") is not None:
+            # Seen running: remember how it was started, so scripts/start.sh can start it the same way.
+            try:
+                local_comfy.remember_launch(launch_file, {**inst["launch"], "code_dir": inst["code_dir"]})
+            except OSError:
+                pass
+        elif inst:
+            # Not running now: use what its command line said last time (e.g. a shared models folder).
+            out["install"] = inst = local_comfy.with_launch(inst, local_comfy.remembered_launch(launch_file, inst["code_dir"]))
+        if inst or models_dir:
+            out["folders"] = local_comfy.model_folders(inst, models_dir)
+        self._local_cache = (time.time(), out)
+        return out
+
+    def found_installs(self) -> list[dict]:
+        """ComfyUI installs on this Mac (home-folder search), cached until comfy_dir or models_dir changes."""
+        key = (self.settings.get("comfy_dir"), self.settings.get("models_dir"))
+        if key != self._installs_key:
+            self._installs_key, self._installs = key, None
+        if self._installs is None:
+            self._installs = local_comfy.find_installs()
+        return self._installs
+
+    def models_dirs(self) -> list[str]:
+        """The models folders in use on disk (for showing where the studio looked)."""
+        return local_comfy.folder_roots(self.local_install()["folders"])
+
+    def _folders(self) -> set[str]:
+        return {f["folder"] for f in self.registry.all_files()}
+
     def installed(self, refresh: bool = False) -> dict | None:
+        """``{folder: {names}}`` of installed model files (``None`` = unknown, e.g. demo mode).
+
+        ComfyUI's own list wins when it's reachable (that's what it can actually load). When it isn't,
+        the install's model folders on disk are scanned instead, so the Models page still shows what's there.
+        """
         ts, cache = self._installed_cache
         if refresh or time.time() - ts > 60:
-            folders = {f["folder"] for f in self.registry.all_files()}
-            cache = self.backend.installed_files(folders)
+            if refresh:  # re-check which ComfyUI is running; the install search itself stays cached
+                self._local_cache = (0.0, None)
+            backend = self.backend
+            api = backend.installed_files(self._folders())
+            demo = isinstance(backend, MockComfy)
+            local = {"folders": {}, "install": None, "ambiguous": [], "why": ""} if demo else self.local_install()
+            disk = None
+            if local["folders"]:
+                disk = local_comfy.scan_folders(local["folders"])
+                inst = local["install"]
+                if inst:  # custom node present on disk = ComfyUI will have its loader after a restart
+                    gguf = (Path(inst["base_dir"]) / "custom_nodes" / "ComfyUI-GGUF").is_dir()
+                    disk["_nodes"] = {"UnetLoaderGGUF"} if gguf else set()
+            if api is not None:
+                cache, source = api, "comfyui"
+            elif disk is not None:
+                cache, source = disk, "disk"
+            else:
+                cache, source = None, "demo" if demo else "unknown"
+            self._install_info = {"source": source, "models_dirs": local_comfy.folder_roots(local["folders"]),
+                                  "disk": disk, "comfy_install": (local["install"] or {}).get("base_dir"),
+                                  "why": local["why"], "ambiguous": local["ambiguous"]}
             self._installed_cache = (time.time(), cache)
         return cache
 
-    def missing_files(self, model: dict, installed: dict | None = None) -> list[dict]:
+    def resolve_model(self, model: dict, installed: dict | None = None) -> tuple[dict, list[dict], list[dict]]:
+        """``(model with installed file names, missing files, substitutes)``.
+
+        A substitute is an installed file used in place of the one named in models.py, e.g. an
+        LTX-Video 2B checkpoint saved under another version's name (see ``ALT_NAMES``).
+        """
         inst = installed if installed is not None else self.installed()
+        out = copy.deepcopy(model)
         if inst is None:
-            return []
-        missing = []
-        for f in model.get("files", []):
-            names = inst.get(f["folder"], set())
-            if f["name"] not in names and not any(n.endswith("/" + f["name"]) for n in names):
-                missing.append(f)
-        return missing
+            return out, [], []
+        overrides = self.settings.get("file_overrides") or {}
+        info = self._install_info
+        disk = info.get("disk") if info.get("source") == "comfyui" else None
+        missing, subs = [], []
+        for f in out.get("files", []):
+            got = local_comfy.match_file(f, inst, overrides)
+            if got is None:
+                item = {k: f[k] for k in ("folder", "name", "size_gb", "url", "gated") if k in f}
+                if disk:
+                    on_disk = local_comfy.match_file(f, disk, overrides)
+                    if on_disk:
+                        item["on_disk"] = on_disk  # in the folder, but ComfyUI doesn't list it
+                similar = local_comfy.near_misses(f, inst)
+                if similar:
+                    item["similar_installed"] = similar[:3]
+                missing.append(item)
+                continue
+            if got.rsplit("/", 1)[-1] != f["name"]:
+                sub = {"folder": f["folder"], "wanted": f["name"], "using": got}
+                made_for = f.get("made_for")
+                have = local_comfy.version_of(got)
+                if made_for and have != tuple(int(x) for x in made_for.split(".")):
+                    ver = ".".join(map(str, have)) or "unknown"
+                    sub["warning"] = (f"The {model.get('name', model.get('id'))} workflow was made for version "
+                                      f"{made_for}; your file is version {ver}. It usually works, but if clips "
+                                      f"look wrong, that's the likely reason ({f['name']} is the file it was made for).")
+                subs.append(sub)
+            f["name"] = got
+            f["gguf"] = got.lower().endswith(".gguf")
+        return out, missing, subs
+
+    def missing_files(self, model: dict, installed: dict | None = None) -> list[dict]:
+        return self.resolve_model(model, installed)[1]
+
+    def _model_status(self, m: dict, inst: dict | None) -> dict:
+        resolved, missing, subs = self.resolve_model(m, inst)
+        nodes_ok = True
+        if inst is not None and any(f["name"].lower().endswith(".gguf") for f in resolved.get("files", [])):
+            nodes_ok = "UnetLoaderGGUF" in inst["_nodes"] if "_nodes" in inst else None
+        return {"installed": None if inst is None else (not missing and nodes_ok is not False),
+                "missing_files": missing, "substitutes": subs, "custom_nodes_ok": nodes_ok,
+                "files_in_use": [f"{f['folder']}/{f['name']}" for f in resolved.get("files", [])] if not missing else [],
+                "download_gb": round(sum(f.get("size_gb", 0) for f in missing), 1)}
 
     def models(self, refresh: bool = False) -> dict:
         inst = self.installed(refresh)
         out = {}
+        installed_ids, missing_ids, need = [], [], {}
         for kind in ("image", "video", "upscale"):
             items = []
             for m in self.registry.list(kind):
-                missing = self.missing_files(m, inst)
-                nodes_ok = True
-                if inst is not None and m.get("custom_nodes"):
-                    nodes_ok = "UnetLoaderGGUF" in inst.get("_nodes", set())
+                st = self._model_status(m, inst)
                 stats = self.settings.model_stats.get(m["id"])
-                items.append({**m, "installed": None if inst is None else (not missing and nodes_ok),
-                              "missing_files": missing, "custom_nodes_ok": nodes_ok,
-                              "avg_seconds": stats["avg_seconds"] if stats else m.get("est_seconds"),
-                              "download_gb": round(sum(f.get("size_gb", 0) for f in missing), 1)})
+                items.append({**m, **st, "avg_seconds": stats["avg_seconds"] if stats else m.get("est_seconds")})
+                if st["installed"]:
+                    installed_ids.append(m["id"])
+                elif st["installed"] is False:
+                    missing_ids.append(m["id"])
+                    for f in st["missing_files"]:
+                        need[(f["folder"], f["name"])] = f.get("size_gb", 0)
             out[kind] = items
         out["selected"] = {"image": self._default_models("image"), "video": self._default_models("video")}
+        info = self._install_info
+        out["install"] = {
+            "source": info.get("source"),        # comfyui | disk | demo | unknown
+            "models_dirs": info.get("models_dirs", []),
+            "comfy_install": info.get("comfy_install"),  # which ComfyUI folder on this Mac, if known
+            "comfy_install_why": info.get("why"),
+            "ambiguous_installs": info.get("ambiguous", []),
+            "installed": installed_ids, "missing": missing_ids,
+            "missing_download_gb": round(sum(need.values()), 1),  # shared files counted once
+            "only_installed_models": bool(self.settings.get("only_installed_models", True)),
+            # Plain-words notes for the UI, e.g. "there's no image step on this Mac yet".
+            "notes": [self.no_models_message(k) for k in ("image", "video")
+                      if inst is not None and not any(x["installed"] for x in out[k])],
+        }
         return out
+
+    def no_models_message(self, kind: str) -> str:
+        """Plain words for "none of this kind is installed", naming the models to choose from."""
+        inst = self.installed()
+        choices = []
+        for m in self.registry.list(kind):
+            st = self._model_status(m, inst)
+            if st["installed"]:
+                continue
+            bits = [f"~{st['download_gb']:.1f} GB" if st["missing_files"] else "files already there",
+                    m.get("license", "licence unknown")]
+            if m.get("custom_nodes") and st["custom_nodes_ok"] is not True:
+                bits.append("also needs the ComfyUI-GGUF add-on")
+            if not m.get("default"):
+                bits.append("off by default")
+            choices.append(f"{m['name']} ({m['id']}: {', '.join(bits)})")
+        pick = ("Models to choose from: " + "; ".join(choices) + ". ") if choices else ""
+        tail = ("Nothing is downloaded automatically; see the full list with python3 scripts/models_status.py, "
+                "then python3 scripts/download_models.py --models <id>.")
+        if kind == "image":
+            return ("No image model is installed in your ComfyUI, so there's no image step on this Mac yet. "
+                    "For now, add your own photo as the image for each shot and go straight to the clips. "
+                    + pick + tail)
+        return f"No {kind} model from the studio's list is installed in your ComfyUI. " + pick + tail
 
     def _default_models(self, kind: str) -> list[str]:
         chosen = self.settings.get(f"default_{kind}_models")
-        return chosen if chosen else self.registry.defaults(kind)
+        ids = list(chosen) if chosen else self.registry.defaults(kind)
+        if not self.settings.get("only_installed_models", True):
+            return ids
+        inst = self.installed()
+        if inst is None:
+            return ids
+        keep = []
+        for mid in ids:
+            m = self.registry.get(mid)
+            if m and self._model_status(m, inst)["installed"]:
+                keep.append(mid)
+        return keep
 
     def _resolve_models(self, kind: str, ids) -> list[dict]:
+        explicit = bool(ids)
         ids = ids or self._default_models(kind)
         models = []
         for mid in ids:
@@ -163,6 +357,8 @@ class Studio:
             if not m or m["kind"] != kind:
                 raise ProjectError(f"Unknown {kind} model: {mid}")
             models.append(m)
+        if not models and not explicit and self.installed() is not None:
+            raise ProjectError(self.no_models_message(kind))
         if not models:
             raise ProjectError(f"Choose at least one {kind} model.")
         return models
@@ -862,10 +1058,11 @@ class Studio:
         try:
             if not model:
                 raise ProjectError(f"Unknown model {c['model_id']}.")
-            missing = self.missing_files(model)
+            model, missing, _ = self.resolve_model(model)
+            if missing:  # files may have been added in the last minute: look again before giving up
+                model, missing, _ = self.resolve_model(self.registry.get(c["model_id"]), self.installed(refresh=True))
             if missing:
-                raise ProjectError("Model files missing in ComfyUI: " + ", ".join(f"{f['folder']}/{f['name']}" for f in missing)
-                                   + f". Run: python3 scripts/download_models.py --models {model['id']}")
+                raise ProjectError(missing_message(model, missing))
             kind = model["kind"]
             if self._last_kind and self._last_kind != kind and self.settings.get("free_memory_between_stages"):
                 backend.free()

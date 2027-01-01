@@ -7,7 +7,10 @@
     python3 scripts/download_models.py --models flux_schnell wan22_ti2v_5b
     python3 scripts/download_models.py --preset all --dry-run
 
-Files go to ``<comfy-dir>/models/<folder>/`` (default ~/ComfyUI). Downloads
+Nothing is downloaded unless you name models or a preset. Files go to your
+existing ComfyUI's models folder (found automatically, or ``--models-dir``);
+files you already have, even under another name, are skipped, and so are
+files already in the folder that ComfyUI hasn't loaded yet (restart ComfyUI). Downloads
 resume if interrupted. Gated repos (Stable Video Diffusion) need a Hugging Face
 token: accept the licence on the model page, then ``export HF_TOKEN=hf_...``.
 """
@@ -23,7 +26,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from studio.models import ModelRegistry  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 PRESETS = {
     "starter": ["dreamshaper_xl_lightning", "juggernaut_xl", "ltxv_2b_distilled", "ultrasharp_4x"],
@@ -81,25 +84,27 @@ def download(url: str, dest: Path, token: str | None) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--comfy-dir", default=os.environ.get("COMFY_DIR", str(Path.home() / "ComfyUI")))
+    ap.add_argument("--comfy-dir", default=os.environ.get("COMFY_DIR"),
+                    help="your ComfyUI folder (default: the studio setting, else found automatically)")
+    ap.add_argument("--models-dir", default=os.environ.get("COMFY_MODELS_DIR"),
+                    help="the models folder to download into (default: <ComfyUI>/models)")
+    ap.add_argument("--data-dir", default=str(Path(__file__).resolve().parents[1] / "data"))
     ap.add_argument("--models", nargs="*", default=[], help="model ids (see --list)")
     ap.add_argument("--preset", choices=sorted(PRESETS))
-    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--list", action="store_true", help="show installed/missing models (same as models_status.py)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    reg = ModelRegistry()
-    models_dir = Path(args.comfy_dir).expanduser() / "models"
+    from models_status import open_studio, report  # same folder
+    studio = open_studio(args.data_dir, comfy_dir=args.comfy_dir, models_dir=args.models_dir)
     if args.list:
-        for kind in ("image", "video", "upscale"):
-            print(f"\n{kind.upper()} MODELS")
-            for m in reg.list(kind):
-                size = sum(f.get("size_gb", 0) for f in m["files"])
-                have = all((models_dir / f["folder"] / f["name"]).exists() for f in m["files"])
-                print(f"  {'✓' if have else ' '} {m['id']:<26} {m['name']:<32} ~{size:5.1f} GB  "
-                      f"{'(default)' if m.get('default') else ''}")
-        print("\nShared files (text encoders, VAEs) are only downloaded once.")
+        print(report(studio))
         return
+    reg = studio.registry
+    dirs = studio.models_dirs()
+    if not dirs:
+        raise SystemExit("Couldn't find your ComfyUI models folder. Pass --models-dir \"/path/to/ComfyUI/models\".")
+    models_dir = Path(dirs[0])
 
     ids = list(args.models)
     if args.preset:
@@ -117,13 +122,16 @@ def main() -> None:
         ap.error(f"unknown model ids: {', '.join(unknown)}")
 
     files = reg.all_files(set(ids))
-    todo = [f for f in files if not (models_dir / f["folder"] / f["name"]).exists()]
+    todo, waiting = plan_downloads(studio, ids, models_dir)
     need_gb = sum(f.get("size_gb", 0) for f in todo)
     print(f"ComfyUI models folder: {models_dir}")
     print(f"{len(files)} files needed, {len(todo)} to download (~{need_gb:.1f} GB).")
-    if not models_dir.parent.exists():
-        raise SystemExit(f"ComfyUI not found at {models_dir.parent}. Run scripts/setup_mac.sh first or pass --comfy-dir.")
-    free_gb = shutil.disk_usage(models_dir.parent).free / 1e9
+    if waiting:
+        print("Already on disk, but ComfyUI hasn't loaded them yet (not downloaded again):")
+        for f, where in waiting:
+            print(f"- {f['folder']}/{f['name']}  (you have {where})")
+        print("  Restart ComfyUI so it sees them.")
+    free_gb = shutil.disk_usage(models_dir).free / 1e9
     if need_gb > free_gb - 10:
         raise SystemExit(f"Not enough disk space: need ~{need_gb:.0f} GB, {free_gb:.0f} GB free.")
     for f in todo:
@@ -133,7 +141,34 @@ def main() -> None:
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     for f in todo:
         download(f["url"], models_dir / f["folder"] / f["name"], token)
-    print("Done. Restart ComfyUI (or press 'Refresh' in the studio's Models page) to pick up new files.")
+    if todo or waiting:
+        print("Done. Restart ComfyUI so it picks up the new files (then press 'Refresh' in the studio's Models page).")
+    else:
+        print("Nothing to download.")
+
+
+def plan_downloads(studio, ids, models_dir: Path) -> tuple[list[dict], list[tuple[dict, str]]]:
+    """``(files to download, [(file, where it already is)] waiting for a ComfyUI restart)``.
+
+    A file is skipped if it's installed (even under another name), if it's on disk but the running
+    ComfyUI hasn't loaded it yet (it needs a restart, not a second download), or if the file is
+    already at its download path. The installed list is read once for all models.
+    """
+    reg = studio.registry
+    installed = studio.installed(True) or {}
+    missing, waiting = set(), {}
+    for i in ids:
+        for f in studio.missing_files(reg.get(i), installed):
+            key = (f["folder"], f["name"])
+            if f.get("on_disk"):
+                waiting[key] = f["on_disk"]
+            elif (models_dir / f["folder"] / f["name"]).exists():
+                waiting[key] = f"{f['folder']}/{f['name']}"
+            else:
+                missing.add(key)
+    files = reg.all_files(set(ids))
+    todo = [f for f in files if (f["folder"], f["name"]) in missing]
+    return todo, [(f, waiting[(f["folder"], f["name"])]) for f in files if (f["folder"], f["name"]) in waiting]
 
 
 if __name__ == "__main__":

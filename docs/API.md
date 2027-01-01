@@ -133,12 +133,39 @@ e.g. a music video). Only show it by default when `brief.ad_copy` is true. Note:
  "strengths": ["prompt adherence", "typography"], "default": true,
  "est_seconds": 110, "avg_seconds": 104.2,       // avg of real runs on this Mac once known
  "memory_gb": 24, "license": "Apache 2.0",
- "installed": true | false | null,                // null = unknown (ComfyUI offline or demo mode)
- "missing_files": [{"folder": "unet", "name": "flux1-schnell-Q8_0.gguf", "size_gb": 12.7, "url": "…"}],
- "download_gb": 12.7, "custom_nodes_ok": true, "custom_nodes": [{"name": "ComfyUI-GGUF", "repo": "…"}]}
+ "installed": true | false | null,                // null = unknown (demo mode, or ComfyUI off and no models folder found)
+ "missing_files": [{"folder": "unet", "name": "flux1-schnell-Q8_0.gguf", "size_gb": 12.7, "url": "…",
+                    "gated": true,                   // optional: licence must be accepted on Hugging Face
+                    "on_disk": "…",                  // optional: in the models folder, but ComfyUI doesn't list it (restart it)
+                    "similar_installed": ["…"]}],    // optional: copies left out on purpose (fp8, Lightning, distilled…)
+ "substitutes": [{"folder": "checkpoints", "wanted": "ltx-video-2b-v0.9.5.safetensors",
+                  "using": "LTX/ltx-video-2b-v0.9.1.safetensors",     // installed files used under another name
+                  "warning": "The LTX-Video 2B (full) workflow was made for version 0.9.5; …"}],  // optional: other version
+ "files_in_use": ["checkpoints/LTX/ltx-video-2b-v0.9.1.safetensors", "…"],  // when installed
+ "download_gb": 12.7,
+ "custom_nodes_ok": true | false | null,         // null = couldn't check (ComfyUI off)
+ "custom_nodes": [{"name": "ComfyUI-GGUF", "repo": "…"}]}
 ```
-`GET /api/models` returns `{"image": [Model], "video": [Model], "upscale": [Model], "selected": {"image": [ids], "video": [ids]}}`.
-Installing a model: `python3 scripts/download_models.py --models <id>` (show this command).
+`GET /api/models` returns `{"image": [Model], "video": [Model], "upscale": [Model], "selected": {"image": [ids], "video": [ids]}, "install": Install}`.
+
+`selected` holds the models a round uses when the request names none. It contains **installed models only**
+(unless the `only_installed_models` setting is off), so it can be empty: on a Mac with no image model,
+`selected.image` is `[]` and starting an image round without `models` fails with a plain message naming the image
+models to choose from (size, licence, add-ons) and pointing to "add your own photo" (`POST /api/projects/<id>/shots/<sid>/images/from-reference`).
+Naming a missing model explicitly still queues it; that candidate fails with a plain "isn't installed" error.
+
+```jsonc
+// Install
+{"source": "comfyui | disk | demo | unknown",   // where the file list came from (disk = ComfyUI off, models folder scanned)
+ "models_dirs": ["/Users/…/ComfyUI/models", "/Users/…/Shared Models"],
+ "comfy_install": "/Users/…/ComfyUI | null", "comfy_install_why": "it's the one running (…)",
+ "ambiguous_installs": [],                        // several ComfyUI folders, none running: set comfy_dir to choose
+ "installed": ["ltxv_2b"], "missing": ["juggernaut_xl", "…"],
+ "missing_download_gb": 98.5,                     // everything missing, shared files counted once
+ "only_installed_models": true,
+ "notes": ["No image model is installed in your ComfyUI, so there's no image step on this Mac yet. …"]}
+```
+Nothing is ever downloaded by the app. Show the command for one model: `python3 scripts/download_models.py --models <id>`.
 
 ### Reference (uploaded file or link)
 ```jsonc
@@ -157,7 +184,7 @@ Installing a model: `python3 scripts/download_models.py --models <id>` (show thi
 | --- | --- | --- |
 | GET | `/api/health` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: {provider: "claude"\|"offline", model?, effort?, ok, error?}, ffmpeg: bool, sips: bool, mock_mode: bool}` |
 | GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls`. |
-| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-sonnet-5`), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd`. |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-sonnet-5`), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd`, `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
 | GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
 | GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
