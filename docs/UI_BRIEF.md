@@ -1,0 +1,224 @@
+# UI brief: Video Studio (for ChatGPT to design and build)
+
+You are designing and building the complete browser UI for **Video Studio**, a local app on
+a MacBook Pro (M1 Max) that makes professional-looking **ads**: still images and short videos.
+A frontier AI (Claude) acts as the **creative director**: it writes concepts, prompts, reviews
+and ad copy. Open-source models in **ComfyUI** on the Mac do the actual rendering to keep costs down.
+The backend is finished. Your job is the whole front end. It must feel like a modern,
+premium creative tool (think Linear × Runway × Figma), not a form on a page.
+
+The complete API contract is in `docs/API.md` (included below this brief). Use only the
+endpoints and fields documented there.
+
+## Hard constraints
+- Output exactly three files: `index.html`, `styles.css`, `app.js`. They are served from `/`
+  by the Python backend. **No build step, no frameworks, no npm, no external CDNs or fonts**:
+  the app must work fully offline. Use modern vanilla JS (ES2022 modules are fine via
+  `<script type="module" src="app.js">`), CSS custom properties, CSS grid/flex, `<dialog>`,
+  `<template>`, the `EventSource` API, and inline SVG icons you write yourself.
+- The page is a single-page app with hash routing (`#/projects`, `#/p/<id>`, `#/p/<id>/images`,
+  `#/queue`, `#/models`, `#/settings`). Back/forward must work; refreshing restores the view.
+- All state comes from the API. Keep a small store and re-render on changes. Subscribe to
+  `GET /api/events` (SSE); on `change`, re-fetch affected projects (debounced ~250 ms) and update
+  the queue indicator from the event's `queue`. Reconnect automatically with `?after=<seq>`.
+  Fall back to polling every 3 s if SSE drops.
+- Never lose user input on re-render (prompt edits, copy edits, brief drafts). Keep focus and
+  scroll positions. Keep unsaved wizard drafts in `localStorage`.
+- Show every API `error` message in a toast or inline. They're written for end users.
+- Accessibility: keyboard-navigable, visible focus rings, labels on all controls, `aria-live`
+  for progress/toasts, respects `prefers-reduced-motion`. Contrast ≥ 4.5:1.
+- Responsive from 1024 px laptop to a 32" display. It's a desktop tool; mobile only needs to be usable.
+- Performance: hundreds of candidates per project must stay smooth. Use `loading="lazy"`
+  images, pause off-screen videos (IntersectionObserver), and no layout thrash.
+
+## Visual direction
+- **Dark theme by default** (near-black canvas `#0B0B0F`-ish, elevated surfaces, hairline
+  borders), plus a light theme toggle (remember it). One vivid accent (e.g. electric violet
+  or a warm coral) for primary actions and the "director" presence; semantic colours for
+  success/warn/error. Generous spacing, 12-16 px radii, soft shadows, subtle glass on overlays.
+- Typography: system UI stack (`-apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, …`),
+  tight headings, tabular numbers for times and costs.
+- The **work is the hero**: big, aspect-correct media; chrome recedes. Smooth 150-250 ms
+  transitions, skeleton shimmer while generating, delightful but restrained micro-interactions
+  (select = accent ring + check badge, director pick = small crown/star badge).
+- A consistent "Director" voice: director messages appear as cards with a small avatar glyph,
+  so it feels like collaborating with a creative director.
+
+## Information architecture
+App shell: collapsible **left sidebar** (Projects, Queue with live count badge, Models,
+Settings, theme toggle) and a **top status bar** showing: ComfyUI status (green "Connected ·
+Apple M1 Max" / amber "Demo mode" / red "ComfyUI offline"), director status ("Claude · claude-opus-5"
+or "Offline director"), queue chip ("3 jobs · ~14 min"; click opens the queue), and director spend
+this month vs `monthly_budget_usd`.
+
+### 1. First-run / setup checklist
+If `/api/health` shows ComfyUI offline or no models installed or no director key, show a friendly
+checklist card on the Projects page: ① Start ComfyUI (`./scripts/start.sh`), ② Download models
+(`python3 scripts/download_models.py --preset starter`, copy button), ③ Add an Anthropic API key
+(link to Settings) or carry on with the free offline director, ④ or "Try demo mode" (toggles
+`mock_mode`). Dismissible, and it returns if things break.
+
+### 2. Projects home (`#/projects`)
+Grid of project cards: thumbnail (chosen hero image or latest image, aspect-correct), name,
+product, stage pill (human labels: "Brief", "Choosing concept", "Generating images",
+"Pick a hero image", "Animating", "Pick a clip", "Ready to export"), updated time ("2 h ago"),
+director cost. Card menu: Open, Rename, Duplicate, Delete (confirm). Search/filter by stage.
+Big "New ad" primary button. An empty state with a short explainer of the workflow
+(Brief → Concept → Hero image → Motion → Export) as a visual 5-step strip.
+
+### 3. New ad wizard (modal or full page, 5 steps with progress, back/next, draft autosave)
+1. **Product & message**: product/subject name, description, key message.
+2. **Audience & tone**: audience, tone as selectable chips (from `/api/presets`), style notes,
+   "things to avoid". **Platform** as visual cards showing the aspect-ratio frame
+   (Reels/TikTok 9:16, Feed 4:5, Square 1:1, YouTube 16:9…). Picking one sets `aspect_ratio`;
+   allow an override. Target total length (seconds).
+3. **Brand kit**: brand name, tagline, CTA, colour swatches (add with a colour picker or hex,
+   remove, reorder), logo upload (stored as a reference; set `brand.logo_reference_id`).
+4. **References** (reuse and polish the existing upload experience): a large drop zone (drag &
+   drop, click to browse, **paste images from the clipboard**), multiple files, per-file upload
+   progress bars (use `XMLHttpRequest` to `POST /api/references/upload`), a paste-a-link field
+   (YouTube, Vimeo, TikTok, Loom, image/video URLs, web pages). Each reference shows as a card
+   with a thumbnail (image preview, inline muted video preview with scrubbing, or a link
+   card with host favicon-style glyph), a **role** selector ("Product / subject", "Style / look",
+   "Composition / framing", "Motion / camera move", "General") and a notes field ("match this
+   lighting"), saved via `PATCH`. Remove with undo. Also let users pick from previously uploaded
+   references (`GET /api/references`) in a "Library" tab. Show limits: images ≤ 25 MB
+   (JPG/PNG/GIF/WebP/HEIC/AVIF), videos ≤ 500 MB (MP4/MOV/WebM/MKV/AVI).
+5. **Models & review**: image models and video models as toggle cards from `/api/models`
+   (name, tagline, strength tags, "~75 s each on this Mac" from `avg_seconds`, memory,
+   licence note, **Installed / Missing (12.7 GB)** badge; missing models are disabled with a
+   "How to install" popover showing the `download_models.py --models <id>` command with a copy
+   button; `installed: null` = unknown, allow). Variations per model (1-3). A live estimate:
+   "5 images ≈ 9 min, then 4 clips ≈ 26 min on your M1 Max". A summary of the brief. Primary button:
+   **"Brief the director"** → `POST /api/projects` with `auto_concepts: true`, then navigate to
+   the project.
+
+### 4. Project workspace (`#/p/<id>/<step>`)
+Header: editable project name, the **stepper** (Brief · Concept · Hero image · Motion · Finish)
+showing completed/current/locked steps (derived from `project.stage` and shot stages; every
+unlocked step stays clickable), actions (Duplicate, Activity, Delete), and director spend
+for this project. A right-hand **Director panel** (collapsible) shows the latest director
+message: the busy state (`project.busy.message` with an animated "thinking" indicator and
+elapsed time), review summaries, refine notes from `activity`, and `last_error` with a Retry
+button for that action. An **Activity** drawer lists `project.activity`.
+
+**Brief step**: the brief as an editable form (same fields as the wizard, `PATCH` on blur),
+references manager, and "Ask the director for new concepts".
+
+**Concept step**: concept cards side by side: title, logline, visual style, palette as
+swatches (render names as neutral chips and hex values as colour dots), mood, setting,
+"why it works", and the numbered shot list. Actions: **Choose this concept**, "New concepts"
+(regenerate, with a confirm if one is already chosen), and "Write my own" (dialog posting to
+`/concepts/custom`). The chosen concept is highlighted.
+
+**Hero image step** (per shot, with **shot tabs** across the top: "Shot 1 · Hero", "Shot 2"…,
+each tab showing a tiny thumbnail of its chosen image/clip and a status dot; "+ Add shot"):
+- Shot description and camera (editable).
+- **Prompt board**: one collapsible row per selected image model showing the director's
+  prompt and negative prompt (editable textareas; edits are saved via `PATCH shots/<sid>`
+  `image_prompts`). When empty, explain that the director will write them.
+- Controls: model chips (toggle which models run), variations stepper, "Start from my photo"
+  (pick a reference image → `init_reference_id`, with a "closeness" slider mapped to `denoise`
+  0.35-0.85), and the primary **"Generate 5 images · ~9 min"** (`POST …/images`; send
+  `reuse_prompts: true` when prompts exist so edits are used). Also "Use my own photo as the
+  hero" (`…/images/from-reference`).
+- **Candidate grid**: aspect-correct cards, grouped or sortable by model / score / newest, with
+  a filter for favourites. Each card: the image; model name; seed; time taken; director score
+  badge and crown on the director's pick; favourite star. States:
+  - queued: skeleton with "Queued · #3 · starts in ~6 min" (from the queue), Cancel.
+  - running: shimmer + progress bar + `stage` text + ETA, Cancel.
+  - failed: error text (it may say a model is missing and show the install command; make that
+    copyable) + Retry (regenerate).
+  - done: hover toolbar with **Select as hero**, **Regenerate** (new seed), **Variations ×3**
+    (`count: 3`), **Feedback** (popover: "Tell the director what to change…" → `feedback`),
+    **Edit prompt & rerun**, **Upscale 2×**, Download, Delete.
+- The chosen image gets an accent ring + "Hero" badge and a sticky CTA bar appears:
+  **"Animate this image →"** (goes to Motion).
+- **Review**: the director's summary as a card above the grid, plus "Ask the director to
+  review" (`…/review {kind:"image"}`) when there are 2+ finished images.
+- **Lightbox**: click opens a full-screen viewer with ←/→ navigation, zoom, details panel
+  (model, prompt, negative, seed, size, time, review strengths/issues), and the same actions.
+  **Compare mode**: select 2-4 candidates to view side by side; with 2, an A/B swipe slider.
+- Upscaled images show "2× upscale" and link to their source.
+
+**Motion step** (per shot): the chosen still large on the left (with "Change image" back to
+the previous step). Right: video model chips with time estimates, the director's motion
+prompts per model (editable; `video_prompts`), a **motion intensity** segmented control
+(low/medium/high) for models like SVD, and **"Generate 4 clips · ~26 min"**. Clip cards
+are muted, looping, autoplaying video players (`<video muted loop playsinline>`; if
+`media_type` starts with `image/` it's a demo-mode GIF, so use `<img>`). Add a "Play all in
+sync" toggle, a hover scrubber, and the same states and actions as images (select,
+regenerate, variations, feedback, download, delete, director review). The chosen clip leads to
+"Next shot" or "Finish". Give an honest heads-up: "Clips take a few minutes each. You can
+keep working; we'll notify you." Use the Notification API (ask permission once) plus a
+toast when a round finishes.
+
+**Finish step**:
+- **Storyboard timeline**: a horizontal strip of shots in order with their chosen clip
+  (or still/placeholder if not done), duration labels, drag to reorder (`PATCH index`), click
+  to jump to that shot, "+ Add shot". A total-length readout vs the brief's target length.
+- **Preview player**: plays the chosen clips back to back in an aspect-correct frame, ending
+  with an **end-card preview** rendered in HTML/CSS (background = `end_card_color`, headline,
+  CTA button, brand name). Safe-area guides toggle for 9:16 (UI overlays of TikTok/Reels).
+- **Ad copy**: "Write copy with the director" (`POST …/copy`), then editable fields for headline,
+  tagline, CTA, caption (with character counts per platform), hashtags (chip input), voiceover
+  script (with a words-per-second fit indicator against total length) and the end-card colour.
+  Copy buttons on each field.
+- **Export**: options (include end card, headline/CTA overrides, optional music from an
+  uploaded reference) → `POST …/export`; exports list with status (rendering spinner / done
+  with inline player + Download / failed with error). Also "Download all assets" (chosen
+  stills and clips as individual downloads).
+
+### 5. Queue (`#/queue`)
+The running job on top with large progress, then pending jobs in order, each with project,
+shot, model, kind, ETA and "finishes in". Cancel per job, "Cancel all" (confirm), link to the
+candidate. An overall ETA. An empty state ("The GPU is idle").
+
+### 6. Models (`#/models`)
+Tabs: Image, Video, Upscale. Cards with name, tagline, strengths, licence (flag "check licence
+before commercial use" when it says non-commercial), memory, average time on this Mac,
+install status, missing files with sizes, and a copyable install command. "Refresh" calls
+`/api/models?refresh=1`. A toggle per model for "use by default" (`PATCH /api/settings`
+`default_image_models` / `default_video_models`). A note on Mac memory: with 32 GB, avoid
+running the Wan 14B model.
+
+### 7. Settings (`#/settings`)
+Sections: **ComfyUI** (URL with "Test connection" using `/api/health`, device and memory info,
+**Demo mode** toggle explaining placeholder outputs), **Director** (provider auto/Claude/offline,
+model select with `claude-opus-5` (best), `claude-sonnet-5` (cheaper), `claude-haiku-4-5`
+(cheapest), effort select, API key password field with "Saved (…abcd)" state and a Replace
+button, spend this month vs budget meter, budget input), **Generation defaults** (clip length,
+variations, concepts count, shots per concept, auto-review toggle, free memory between stages
+toggle), **Appearance** (theme). Save each setting optimistically with a subtle "Saved" tick.
+
+## Interaction details that matter
+- Optimistic UI where safe (favourite, select), but re-sync from the server response.
+- Each async action disables its button and shows inline progress until the project updates.
+- Keyboard: `N` new ad, `G` generate (in a step), `←/→` in lightbox, `Enter` select, `F`
+  favourite, `C` compare, `Esc` close, `?` shortcut help.
+- Friendly time formatting ("~4 min", "1 h 10 min"), relative timestamps, costs as "$0.04".
+- Empty/loading/error states for every view. No blank screens.
+- Don't block the UI during long jobs. Users should be able to edit copy or start another
+  project while the queue runs.
+- Confirm destructive actions (delete project/candidate/shot, cancel all).
+- Use the project's `aspect_ratio` for every frame, skeleton and placeholder so the layout
+  never jumps.
+- The backend runs jobs one at a time. Show queue position on waiting cards.
+
+## Deliverable format
+Return the three files in full, each wrapped exactly like this (no other text between files):
+
+```
+=== FILE: index.html ===
+...contents...
+=== END FILE ===
+=== FILE: styles.css ===
+...contents...
+=== END FILE ===
+=== FILE: app.js ===
+...contents...
+=== END FILE ===
+```
+Write complete, working, production-quality code. No placeholders and no "TODO: implement".
+If you must cut something, keep the core flow (wizard → concepts → images → pick → motion →
+pick → finish/export, with live updates) rock solid and polished.

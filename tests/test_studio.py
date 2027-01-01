@@ -139,7 +139,7 @@ class ServerTests(unittest.TestCase):
     def test_index_served(self):
         status, body, _ = self.req("GET", "/")
         self.assertEqual(status, 200)
-        self.assertIn(b"Drop images or videos here", body)
+        self.assertIn(b"<html", body.lower())
 
     def test_static_path_traversal_blocked(self):
         status, _, _ = self.req("GET", "/../references.py")

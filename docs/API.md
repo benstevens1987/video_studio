@@ -1,0 +1,189 @@
+# Video Studio API
+
+Base URL: `http://127.0.0.1:8000`. All bodies are JSON unless noted. Errors return
+`{"error": "human readable message"}` with status 400 (bad input), 404 (unknown id) or
+502 (director / ComfyUI failure). Show `error` to the user as-is; it's written for them.
+
+Slow work is **asynchronous**. Endpoints marked *async* return `202` with the current
+project immediately. Then either:
+- `project.busy` is set (`{action, message, started_at}`) while the **director** (Claude) thinks,
+  and clears when done. If it failed, `project.last_error` is `{action, message, at}`.
+- new **candidates** appear with `status: "queued"` and move through `running` to `done`,
+  `failed` or `cancelled`, with `progress` (0–1) and `stage` text along the way.
+
+Live updates: open `GET /api/events` (Server-Sent Events). It sends `event: change` with
+`data: {"seq", "project_ids": [...], "queue": <queue object>}` whenever something changes;
+re-fetch the affected project(s). It sends a comment keepalive every 15 s. Reconnect with
+`?after=<seq>` to avoid missing events.
+
+---
+
+## Objects
+
+### Project
+```jsonc
+{
+  "id": "a1b2c3d4e5f6", "name": "Aurora cold brew launch",
+  "created_at": "2027-01-01T16:00:00+00:00", "updated_at": "…", "version": 42,
+  "stage": "brief | concepts | images_needed | generating_images | pick_image | videos_needed | generating_videos | pick_video | done | finish",
+  "brief": {
+    "product": "Aurora cold brew", "description": "…", "audience": "…", "message": "key message",
+    "tone": "premium", "style_notes": "…", "avoid": "…",
+    "platform": "instagram_reel", "aspect_ratio": "9:16", "duration_seconds": 15,
+    "brand": {"name": "", "tagline": "", "cta": "", "colors": ["#0B3D2E"], "logo_reference_id": null},
+    "reference_ids": ["…"]            // ids from /api/references
+  },
+  "concepts": [Concept], "concept_id": "… | null",
+  "shots": [Shot],
+  "copy": AdCopy | null,
+  "exports": [Export],
+  "busy": {"action": "concepts", "message": "Developing creative concepts", "started_at": "…"} | null,
+  "last_error": {"action": "image_prompts", "message": "…", "at": "…"} | null,
+  "activity": [{"at": "…", "text": "Queued 5 images across 5 models."}],   // newest last, max 200
+  "director_usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "calls": 0},
+  "options": {"image_models": null, "video_models": null}
+}
+```
+`stage` is the project's overall stage, derived from the **first (hero) shot** until every
+shot has a chosen clip (`finish`).
+
+### Concept
+```jsonc
+{"id": "…", "title": "Hero on a pedestal", "logline": "…", "visual_style": "…",
+ "palette": ["warm white", "#0B3D2E"], "mood": "…", "setting": "…", "why_it_works": "…",
+ "shots": [{"description": "…", "camera": "slow push-in"}]}
+```
+
+### Shot
+```jsonc
+{"id": "…", "index": 0, "description": "…", "camera": "…",
+ "stage": "images_needed | generating_images | pick_image | videos_needed | generating_videos | pick_video | done",
+ "image_prompts": {"<model_id>": {"prompt": "…", "negative_prompt": "…"}},
+ "video_prompts": {"<model_id>": {"prompt": "…", "negative_prompt": "…", "motion_intensity": "low|medium|high"}},
+ "images": [Candidate], "videos": [Candidate],
+ "chosen_image_id": "… | null", "chosen_video_id": "… | null",
+ "image_review": {"pick_id": "…", "summary": "…", "at": "…"} | null,
+ "video_review": {…} | null}
+```
+
+### Candidate (one generated image or clip)
+```jsonc
+{"id": "…", "kind": "image | video", "model_id": "flux_schnell",   // "upload" = the user's own photo
+ "prompt": "…", "negative_prompt": "…", "seed": 123456,
+ "status": "queued | running | done | failed | cancelled", "progress": 0.42,
+ "stage": "queued | starting | loading models | sampling | decoding | done | failed | cancelled | cancelling",
+ "error": "… | null",
+ "file_url": "/projects/<pid>/assets/<cid>.png | null",   // add ?download=1 to download
+ "media_type": "image/png | video/mp4 | image/gif",        // demo-mode clips are GIFs: render with <img>
+ "width": 1344, "height": 768, "duration": 3.04, "fps": 24,
+ "created_at": "…", "started_at": "…", "finished_at": "…", "elapsed_seconds": 71.3,
+ "review": {"score": 8, "strengths": "…", "issues": "…", "pick": true} | null,   // from the director
+ "favorite": false, "source": "generated | upload", "parent_id": "… | null",
+ "upscale_of": "… (only on upscaled images)", "source_image_id": "… (videos: the still they animate)",
+ "motion_intensity": "medium (videos)", "init_reference_id": "… | null", "denoise": 0.65}
+```
+
+### AdCopy
+```jsonc
+{"headline": "…", "tagline": "…", "cta": "Shop now", "caption": "…", "hashtags": ["coldbrew"],
+ "voiceover": "…", "end_card_color": "#111111", "updated_at": "…"}
+```
+
+### Export
+```jsonc
+{"id": "…", "status": "rendering | done | failed", "file_url": "… | null", "error": "… | null",
+ "note": "… | null", "shots": 3, "end_card": true, "created_at": "…", "finished_at": "…"}
+```
+
+### Model (from `/api/models`)
+```jsonc
+{"id": "flux_schnell", "kind": "image | video | upscale", "name": "FLUX.1 schnell (Q8)",
+ "family": "flux", "tagline": "Strong prompt-following, can render text",
+ "strengths": ["prompt adherence", "typography"], "default": true,
+ "est_seconds": 110, "avg_seconds": 104.2,       // avg of real runs on this Mac once known
+ "memory_gb": 24, "license": "Apache 2.0",
+ "installed": true | false | null,                // null = unknown (ComfyUI offline or demo mode)
+ "missing_files": [{"folder": "unet", "name": "flux1-schnell-Q8_0.gguf", "size_gb": 12.7, "url": "…"}],
+ "download_gb": 12.7, "custom_nodes_ok": true, "custom_nodes": [{"name": "ComfyUI-GGUF", "repo": "…"}]}
+```
+`GET /api/models` returns `{"image": [Model], "video": [Model], "upscale": [Model], "selected": {"image": [ids], "video": [ids]}}`.
+Installing a model: `python3 scripts/download_models.py --models <id>` (show this command).
+
+### Reference (uploaded file or link)
+```jsonc
+{"id": "…", "source": "upload | link", "kind": "image | video | link", "title": "shot.png",
+ "media_type": "image/png", "size_bytes": 12345, "file_url": "/references/<id>/file",
+ "url": "https://… (links)", "role": "subject | style | composition | motion | general", "notes": "…",
+ "created_at": "…"}
+```
+
+---
+
+## Endpoints
+
+### System
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/health` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: {provider: "claude"\|"offline", model?, effort?, ok, error?}, ffmpeg: bool, sips: bool, mock_mode: bool}` |
+| GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls`. |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-sonnet-5`), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `concept_count` (1–6), `shots_per_concept` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd`. |
+| GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], reference_roles: [...], aspect_ratios: [...], director_efforts: [...]}` |
+| GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
+| GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
+| POST | `/api/queue/cancel` | `{project_id?}` cancels everything (or one project's work). |
+| GET | `/api/events` | Server-Sent Events (see top). |
+
+### References (uploads & links) — reused in briefs
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/references` | Newest first. |
+| POST | `/api/references/upload?filename=…&role=…&notes=…` | Body = raw file bytes; `Content-Type` = file type. Images ≤ 25 MB (JPG, PNG, GIF, WebP, HEIC, AVIF), videos ≤ 500 MB (MP4, MOV, WebM, MKV, AVI). Use `XMLHttpRequest` for upload progress. |
+| POST | `/api/references/link` | `{url, role?, notes?, title?}` — image/video URLs, YouTube, Vimeo, TikTok, Loom, web pages. |
+| PATCH | `/api/references/<id>` | `{role?, notes?}` |
+| DELETE | `/api/references/<id>` | 204 |
+| GET | `/references/<id>/file` | Supports `Range` (video scrubbing). |
+
+### Projects
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/projects` | Summaries: `[{id, name, created_at, updated_at, stage, aspect_ratio, product, thumbnail_url, shots, busy, director_cost_usd}]` |
+| POST | `/api/projects` | `{name?, brief: {...Brief fields}, image_models?, video_models?, auto_concepts?: bool}` → 201 Project. With `auto_concepts: true` the director starts on concepts right away. |
+| GET | `/api/projects/<id>` | Full Project. |
+| PATCH | `/api/projects/<id>` | `{name?, brief?: {partial brief}, image_models?, video_models?}` |
+| DELETE | `/api/projects/<id>` | 204. Cancels its queued work. |
+| POST | `/api/projects/<id>/duplicate` | New project with the same brief. |
+| GET | `/projects/<id>/assets/<file>` | Generated files. `?download=1` for a download. |
+
+### Creative flow
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/api/projects/<id>/concepts` | *async (director)*. `{count?}` Proposes concepts (replaces previous ones). |
+| POST | `/api/projects/<id>/concepts/custom` | `{title, logline?, visual_style?, palette?: [], mood?, setting?, shots?: [{description, camera}]}` — the user's own idea. |
+| POST | `/api/projects/<id>/concepts/<cid>/select` | Chooses the concept and creates its shots. |
+| POST | `/api/projects/<id>/shots` | `{description?, camera?}` add a shot. |
+| PATCH | `/api/projects/<id>/shots/<sid>` | `{description?, camera?, index? (reorder), image_prompts?: {model_id: {prompt, negative_prompt}}, video_prompts?: {…}}` |
+| DELETE | `/api/projects/<id>/shots/<sid>` | Returns Project. |
+| POST | `/api/projects/<id>/shots/<sid>/images` | *async*. `{models?: [ids], variations?: 1-6, prompts?: {model_id: {prompt, negative_prompt}}, reuse_prompts?: bool, init_reference_id?: ref id, denoise?: 0-1}`. Without `prompts` the director writes one per model first (`busy`), then candidates queue. `init_reference_id` starts from the user's photo (img2img; `denoise` 0.65 keeps the product recognisable, lower = closer to the photo). |
+| POST | `/api/projects/<id>/shots/<sid>/images/from-reference` | `{reference_id}` adds the user's own uploaded photo as a finished candidate (skip generation / use a real product shot). |
+| POST | `/api/projects/<id>/shots/<sid>/review` | *async (director, vision)*. `{kind: "image"\|"video"}` scores every finished candidate and picks one. Runs automatically after each round when `auto_review` is on and Claude is the director. |
+| POST | `/api/projects/<id>/candidates/<cid>/select` | Pick this image (for its shot) or this clip. Picking a different image clears the chosen clip. |
+| POST | `/api/projects/<id>/shots/<sid>/unselect` | `{kind: "image"\|"video"}` undo a pick. |
+| POST | `/api/projects/<id>/candidates/<cid>/favorite` | `{favorite: bool}` |
+| POST | `/api/projects/<id>/candidates/<cid>/regenerate` | *async*. `{}` = same prompt, new seed · `{prompt?, negative_prompt?, seed?: int\|"same", count?: 1-6, motion_intensity?}` · `{feedback: "warmer light, less clutter"}` = the director rewrites the prompt (with vision) first. New candidates have `parent_id`. |
+| POST | `/api/projects/<id>/candidates/<cid>/upscale` | *async*. 2x upscale of a finished image → new image candidate with `upscale_of`. |
+| POST | `/api/projects/<id>/candidates/<cid>/cancel` | Cancel queued/running work. |
+| DELETE | `/api/projects/<id>/candidates/<cid>` | Remove a candidate and its file. |
+| POST | `/api/projects/<id>/shots/<sid>/videos` | *async*. Requires a chosen image. `{models?: [ids], variations?: 1-4, prompts?: {model_id: {prompt, negative_prompt, motion_intensity}}, reuse_prompts?: bool}`. The director looks at the chosen still and writes a motion prompt per video model, then ~3 s clips queue (one per model). |
+| POST | `/api/projects/<id>/copy` | *async (director)*. Writes headline, tagline, CTA, caption, hashtags, voiceover, end-card colour. |
+| PATCH | `/api/projects/<id>/copy` | Edit any AdCopy field (`hashtags` as array or comma string). |
+| POST | `/api/projects/<id>/export` | *async*. `{shot_ids?: [order], end_card?: true, headline?, cta?, color?, music_reference_id?}` → concatenates the chosen clips (+ a 2.5 s end card with headline + CTA) into one MP4 (needs ffmpeg). Watch `project.exports`. |
+
+### Legacy
+`GET/POST /api/jobs`: the original simple request queue (`{output_type, prompt, aspect_ratio, duration_seconds, reference_ids}`), kept for compatibility.
+
+## Timing guide (MacBook Pro M1 Max)
+Each model's `avg_seconds` is the best ETA. Rough defaults: SDXL models 25–75 s per image,
+FLUX schnell ~2 min, FLUX dev ~7 min; LTX-Video distilled ~1.5 min per 3 s clip, LTX full ~5 min,
+SVD ~4 min, Wan 2.2 5B ~12 min, Wan 2.1 14B 30+ min. Jobs run **one at a time** (they share
+the Mac's unified memory), so a full round of 5 images is ~12 min and 4 clips ~25 min. Show
+ETAs and let people keep working (edit copy, add shots) while the queue runs.

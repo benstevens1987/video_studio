@@ -478,10 +478,10 @@ def main() -> None:
     if patch:
         srv.studio.settings.update(patch)
     h = srv.studio.health()
-    print(f"Video Studio running at http://{args.host}:{srv.server_port}")
+    print(f"Video Studio running at http://{args.host}:{srv.server_port}", flush=True)
     print(f"  ComfyUI:  {'demo mode' if h['mock_mode'] else ('connected' if h['comfyui']['ok'] else 'not reachable')}"
           f" ({h['comfyui'].get('url')})")
-    print(f"  Director: {h['director'].get('provider')} {h['director'].get('model', '')}")
+    print(f"  Director: {h['director'].get('provider')} {h['director'].get('model', '')}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

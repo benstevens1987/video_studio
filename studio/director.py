@@ -162,18 +162,24 @@ class ClaudeDirector(BaseDirector):
 
     def _call(self, content: list, schema: dict, effort: str | None = None, max_tokens: int = 16000) -> dict:
         a = self._anthropic
+        kwargs = dict(
+            model=self.model,
+            max_tokens=max_tokens,
+            betas=["server-side-fallback-2026-07-01"],
+            thinking={"type": "adaptive"},
+            system=SYSTEM,
+            messages=[{"role": "user", "content": content}],
+        )
+        # Refusal fallbacks route a declined request to another model server-side.
+        newer = {"fallbacks": "default",
+                 "output_config": {"effort": effort or self.effort,
+                                   "format": {"type": "json_schema", "schema": schema}}}
         try:
-            resp = self.client.beta.messages.create(
-                model=self.model,
-                max_tokens=max_tokens,
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-                thinking={"type": "adaptive"},
-                output_config={"effort": effort or self.effort,
-                               "format": {"type": "json_schema", "schema": schema}},
-                system=SYSTEM,
-                messages=[{"role": "user", "content": content}],
-            )
+            try:
+                resp = self.client.beta.messages.create(**kwargs, **newer)
+            except TypeError:
+                # Older SDK builds don't know these parameters yet; send them as raw body fields.
+                resp = self.client.beta.messages.create(**kwargs, extra_body=newer)
         except a.AuthenticationError as e:
             raise DirectorError("Anthropic API key was rejected. Check it in Settings.") from e
         except a.RateLimitError as e:

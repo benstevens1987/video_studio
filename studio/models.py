@@ -245,10 +245,13 @@ class ModelRegistry:
             extra = Path(data_dir) / "models.json"
             if extra.exists():
                 for m in json.loads(extra.read_text() or "[]"):
-                    if not isinstance(m, dict) or not m.get("id") or m.get("family") not in FAMILIES:
+                    if not isinstance(m, dict) or not m.get("id"):
                         continue
-                    base = self._models.get(m["id"], {})
-                    self._models[m["id"]] = {**base, **m, "kind": FAMILIES[m["family"]]}
+                    merged = {**self._models.get(m["id"], {}), **m}  # partial override of a built-in is fine
+                    if merged.get("family") not in FAMILIES or not merged.get("files"):
+                        continue
+                    merged["kind"] = FAMILIES[merged["family"]]
+                    self._models[m["id"]] = merged
 
     def get(self, model_id: str) -> dict | None:
         m = self._models.get(model_id)
