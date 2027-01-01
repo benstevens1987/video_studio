@@ -228,6 +228,46 @@ UPSCALE_MODELS = [
     },
 ]
 
+# Other names the same weights are often saved under. When the exact file above isn't installed,
+# the first installed file matching one of these (shell-style, case-insensitive, file name only)
+# is used instead, e.g. an LTX-Video 2B checkpoint downloaded under a newer version's name.
+# ``avoid`` words rule out look-alikes with different settings (Lightning, distilled...); "[-_]2b[-_.]"
+# keeps LTX-Video 2B from matching LTX 2.x 22B/19B files. fp8 files never stand in for diffusion
+# weights (Apple's Metal backend can't run float8); ``allow_fp8`` text encoders may use an fp8 copy
+# as a last resort, since ComfyUI casts those. A file can also be pinned by hand
+# with the ``file_overrides`` setting ({"wanted name": "installed name"}).
+ALT_NAMES = {
+    "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors": {
+        "match": ["juggernaut*xl*.safetensors", "juggernautxl*.safetensors"],
+        "avoid": ["lightning", "hyper", "turbo", "lcm", "inpaint"]},
+    "RealVisXL_V5.0_fp16.safetensors": {
+        "match": ["realvisxl*v5*.safetensors", "realvisxl*.safetensors"],
+        "avoid": ["lightning", "hyper", "turbo", "lcm", "inpaint"]},
+    "DreamShaperXL_Lightning.safetensors": {
+        "match": ["dreamshaper*xl*lightning*.safetensors"], "avoid": ["inpaint"]},
+    "flux1-schnell-Q8_0.gguf": {"match": ["flux1-schnell*.gguf", "flux1-schnell*.safetensors"]},
+    "flux1-dev-Q8_0.gguf": {
+        "match": ["flux1-dev*.gguf", "flux1-dev*.safetensors"],
+        "avoid": ["kontext", "fill", "canny", "depth", "redux", "lora"]},
+    "t5xxl_fp16.safetensors": {"match": ["t5xxl*.safetensors", "t5*xxl*.safetensors"], "allow_fp8": True},
+    "clip_l.safetensors": {"match": ["clip_l*.safetensors"], "allow_fp8": True},
+    "ae.safetensors": {"match": ["ae.sft", "flux*ae*.safetensors", "flux*vae*.safetensors"]},
+    "umt5_xxl_fp16.safetensors": {"match": ["umt5*xxl*.safetensors"], "allow_fp8": True},
+    "ltxv-2b-0.9.8-distilled.safetensors": {
+        "match": ["ltx*[-_]2b[-_.]*distilled*.safetensors"],
+        "avoid": ["upscaler", "lora"]},
+    "ltx-video-2b-v0.9.5.safetensors": {
+        "match": ["ltx*[-_]2b[-_.]*.safetensors"],
+        "avoid": ["distilled", "upscaler", "lora"]},
+    "wan2.2_ti2v_5B_fp16.safetensors": {"match": ["wan2.2_ti2v_5b*.safetensors", "wan2.2*ti2v*5b*.safetensors"]},
+    "wan2.2_vae.safetensors": {"match": ["wan2.2_vae*.safetensors", "wan2_2_vae*.safetensors"]},
+    "svd_xt.safetensors": {"match": ["svd_xt*.safetensors"]},
+    "wan2.1-i2v-14b-480p-Q4_K_M.gguf": {"match": ["wan2.1-i2v-14b-480p*.gguf"]},
+    "clip_vision_h.safetensors": {"match": ["clip_vision_h*.safetensors"]},
+    "wan_2.1_vae.safetensors": {"match": ["wan_2.1_vae*.safetensors", "wan2.1_vae*.safetensors"]},
+    "4x-UltraSharp.pth": {"match": ["4x*ultrasharp*"]},
+}
+
 KINDS = {"image": IMAGE_MODELS, "video": VIDEO_MODELS, "upscale": UPSCALE_MODELS}
 FAMILIES = {"sdxl": "image", "flux": "image", "ltxv": "video", "wan22_5b": "video",
             "svd": "video", "wan21_i2v": "video", "upscale": "upscale"}
@@ -241,6 +281,9 @@ class ModelRegistry:
         for kind, items in KINDS.items():
             for m in items:
                 self._models[m["id"]] = {**copy.deepcopy(m), "kind": kind}
+                for f in self._models[m["id"]]["files"]:
+                    for k, v in ALT_NAMES.get(f["name"], {}).items():
+                        f.setdefault(k, list(v) if isinstance(v, list) else v)
         if data_dir:
             extra = Path(data_dir) / "models.json"
             if extra.exists():

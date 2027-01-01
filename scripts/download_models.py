@@ -7,7 +7,9 @@
     python3 scripts/download_models.py --models flux_schnell wan22_ti2v_5b
     python3 scripts/download_models.py --preset all --dry-run
 
-Files go to ``<comfy-dir>/models/<folder>/`` (default ~/ComfyUI). Downloads
+Nothing is downloaded unless you name models or a preset. Files go to your
+existing ComfyUI's models folder (found automatically, or ``--models-dir``);
+files you already have, even under another name, are skipped. Downloads
 resume if interrupted. Gated repos (Stable Video Diffusion) need a Hugging Face
 token: accept the licence on the model page, then ``export HF_TOKEN=hf_...``.
 """
@@ -23,7 +25,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from studio.models import ModelRegistry  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 PRESETS = {
     "starter": ["dreamshaper_xl_lightning", "juggernaut_xl", "ltxv_2b_distilled", "ultrasharp_4x"],
@@ -81,25 +83,27 @@ def download(url: str, dest: Path, token: str | None) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--comfy-dir", default=os.environ.get("COMFY_DIR", str(Path.home() / "ComfyUI")))
+    ap.add_argument("--comfy-dir", default=os.environ.get("COMFY_DIR"),
+                    help="your ComfyUI folder (default: the studio setting, else found automatically)")
+    ap.add_argument("--models-dir", default=os.environ.get("COMFY_MODELS_DIR"),
+                    help="the models folder to download into (default: <ComfyUI>/models)")
+    ap.add_argument("--data-dir", default=str(Path(__file__).resolve().parents[1] / "data"))
     ap.add_argument("--models", nargs="*", default=[], help="model ids (see --list)")
     ap.add_argument("--preset", choices=sorted(PRESETS))
-    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--list", action="store_true", help="show installed/missing models (same as models_status.py)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    reg = ModelRegistry()
-    models_dir = Path(args.comfy_dir).expanduser() / "models"
+    from models_status import open_studio, report  # same folder
+    studio = open_studio(args.data_dir, comfy_dir=args.comfy_dir, models_dir=args.models_dir)
     if args.list:
-        for kind in ("image", "video", "upscale"):
-            print(f"\n{kind.upper()} MODELS")
-            for m in reg.list(kind):
-                size = sum(f.get("size_gb", 0) for f in m["files"])
-                have = all((models_dir / f["folder"] / f["name"]).exists() for f in m["files"])
-                print(f"  {'✓' if have else ' '} {m['id']:<26} {m['name']:<32} ~{size:5.1f} GB  "
-                      f"{'(default)' if m.get('default') else ''}")
-        print("\nShared files (text encoders, VAEs) are only downloaded once.")
+        print(report(studio))
         return
+    reg = studio.registry
+    dirs = studio.models_dirs()
+    if not dirs:
+        raise SystemExit("Couldn't find your ComfyUI models folder. Pass --models-dir \"/path/to/ComfyUI/models\".")
+    models_dir = Path(dirs[0])
 
     ids = list(args.models)
     if args.preset:
@@ -117,13 +121,13 @@ def main() -> None:
         ap.error(f"unknown model ids: {', '.join(unknown)}")
 
     files = reg.all_files(set(ids))
-    todo = [f for f in files if not (models_dir / f["folder"] / f["name"]).exists()]
+    # Skip files already installed, including under another name (e.g. a differently named LTX checkpoint).
+    missing = {(f["folder"], f["name"]) for i in ids for f in studio.missing_files(reg.get(i), studio.installed(True) or {})}
+    todo = [f for f in files if (f["folder"], f["name"]) in missing]
     need_gb = sum(f.get("size_gb", 0) for f in todo)
     print(f"ComfyUI models folder: {models_dir}")
     print(f"{len(files)} files needed, {len(todo)} to download (~{need_gb:.1f} GB).")
-    if not models_dir.parent.exists():
-        raise SystemExit(f"ComfyUI not found at {models_dir.parent}. Run scripts/setup_mac.sh first or pass --comfy-dir.")
-    free_gb = shutil.disk_usage(models_dir.parent).free / 1e9
+    free_gb = shutil.disk_usage(models_dir).free / 1e9
     if need_gb > free_gb - 10:
         raise SystemExit(f"Not enough disk space: need ~{need_gb:.0f} GB, {free_gb:.0f} GB free.")
     for f in todo:

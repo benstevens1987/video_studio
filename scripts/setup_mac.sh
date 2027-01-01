@@ -1,73 +1,161 @@
 #!/usr/bin/env bash
 # One-time setup for Apple-silicon Macs (built around a MacBook Pro M1 Max).
 #
-#   ./scripts/setup_mac.sh                 # ComfyUI + custom nodes + studio deps
-#   ./scripts/setup_mac.sh --models starter   # ...and download the starter models (~30 GB)
+# Uses the ComfyUI you already have. It looks in the usual places (~/ComfyUI,
+# ~/Documents/ComfyUI, the ComfyUI desktop app, Pinokio, a shallow search of your
+# home folder) and records where it is in data/settings.json. It doesn't pull,
+# reinstall or change that ComfyUI, and it downloads no models unless you ask.
 #
-# Env: COMFY_DIR (default ~/ComfyUI)
+#   ./scripts/setup_mac.sh                                  # find your ComfyUI + set up the studio
+#   ./scripts/setup_mac.sh --comfy-dir "/Volumes/AI Drive/ComfyUI"      # use this one
+#   ./scripts/setup_mac.sh --models-dir "/Volumes/AI Drive/models"      # models live somewhere else
+#   ./scripts/setup_mac.sh --install-comfyui                # no ComfyUI yet: install a fresh one in ~/ComfyUI
+#   ./scripts/setup_mac.sh --with-gguf                      # also add the ComfyUI-GGUF node (FLUX / Wan 14B)
+#   ./scripts/setup_mac.sh --update-comfyui                 # also git-pull your ComfyUI (off by default)
+#   ./scripts/setup_mac.sh --models starter                 # also download the starter models (~30 GB)
+#
+# Env: COMFY_DIR, COMFY_MODELS_DIR work the same as --comfy-dir / --models-dir.
 set -euo pipefail
 
-COMFY_DIR="${COMFY_DIR:-$HOME/ComfyUI}"
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-PRESET=""
-if [[ "${1:-}" == "--models" ]]; then PRESET="${2:-starter}"; fi
+COMFY_DIR="${COMFY_DIR:-}"
+MODELS_DIR="${COMFY_MODELS_DIR:-}"
+INSTALL=0; UPDATE=0; GGUF=0; PRESET=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --comfy-dir) COMFY_DIR="${2:?--comfy-dir needs a path}"; shift 2 ;;
+    --models-dir) MODELS_DIR="${2:?--models-dir needs a path}"; shift 2 ;;
+    --install-comfyui) INSTALL=1; shift ;;
+    --update-comfyui) UPDATE=1; shift ;;
+    --with-gguf) GGUF=1; shift ;;
+    --models) if [[ -n "${2:-}" && "${2:-}" != --* ]]; then PRESET="$2"; shift 2; else PRESET="starter"; shift; fi ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+done
 
 if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
   echo "This script is for Apple-silicon Macs (arm64 macOS)." >&2
   exit 1
 fi
-
 if ! command -v brew >/dev/null; then
   echo "Homebrew is required: https://brew.sh" >&2
   exit 1
 fi
 
-echo "==> Installing system tools (python 3.12, git, ffmpeg)"
+echo "==> System tools (python 3.12, ffmpeg)"
 brew list python@3.12 >/dev/null 2>&1 || brew install python@3.12
-brew list git >/dev/null 2>&1 || brew install git
 brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
 PY="$(brew --prefix python@3.12)/bin/python3.12"
 
-echo "==> ComfyUI in $COMFY_DIR"
-if [[ ! -d "$COMFY_DIR/.git" ]]; then
-  git clone https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
-else
-  git -C "$COMFY_DIR" pull --ff-only || echo "   (couldn't fast-forward ComfyUI; leaving it as is)"
+echo "==> Looking for your ComfyUI"
+# Several installs and none running: it lists them and asks (it never guesses). Exit 3 = not chosen.
+RC=0
+FOUND_ENV="$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy --env --ask ${COMFY_DIR:+--comfy-dir "$COMFY_DIR"})" || RC=$?
+if [[ "$RC" == 3 ]]; then
+  echo "Stopped without changing anything. Re-run with the one you use, e.g.:" >&2
+  echo "  ./scripts/setup_mac.sh --comfy-dir \"/path/to/ComfyUI\"" >&2
+  exit 1
 fi
-if [[ ! -d "$COMFY_DIR/venv" ]]; then
-  "$PY" -m venv "$COMFY_DIR/venv"
+COMFY_KIND=""; COMFY_BASE_DIR=""; COMFY_PYTHON=""
+if [[ -n "$FOUND_ENV" ]]; then
+  eval "$FOUND_ENV"   # shell-quoted KEY=value lines from studio.local_comfy (spaces are safe)
+  (cd "$REPO_DIR" && "$PY" -m studio.local_comfy --no-search --comfy-dir "$COMFY_BASE_DIR" | sed 's/^/   /')
+elif [[ -n "$COMFY_DIR" && "$INSTALL" != 1 ]]; then
+  echo "   No ComfyUI at: $COMFY_DIR" >&2
+  echo "   Check the path, or add --install-comfyui to install a new one there." >&2
+  exit 1
 fi
-# shellcheck disable=SC1091
-source "$COMFY_DIR/venv/bin/activate"
-python -m pip install --upgrade pip wheel
-# Stable PyTorch wheels for macOS include the Metal (MPS) backend.
-python -m pip install torch torchvision torchaudio
-python -m pip install -r "$COMFY_DIR/requirements.txt"
 
-echo "==> Custom nodes"
-mkdir -p "$COMFY_DIR/custom_nodes"
-if [[ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" ]]; then
-  git clone https://github.com/city96/ComfyUI-GGUF.git "$COMFY_DIR/custom_nodes/ComfyUI-GGUF"
+if [[ -z "$FOUND_ENV" && "$INSTALL" == 1 ]]; then
+  COMFY_DIR="${COMFY_DIR:-$HOME/ComfyUI}"
+  echo "==> Installing a new ComfyUI in $COMFY_DIR (you asked for --install-comfyui)"
+  brew list git >/dev/null 2>&1 || brew install git
+  if [[ -e "$COMFY_DIR" && ! -d "$COMFY_DIR/.git" ]]; then
+    echo "   $COMFY_DIR exists but isn't a ComfyUI checkout; not touching it." >&2
+    exit 1
+  fi
+  [[ -d "$COMFY_DIR/.git" ]] || git clone https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
+  [[ -d "$COMFY_DIR/venv" ]] || "$PY" -m venv "$COMFY_DIR/venv"
+  "$COMFY_DIR/venv/bin/python" -m pip install --upgrade pip wheel
+  # Stable PyTorch wheels for macOS include the Metal (MPS) backend.
+  "$COMFY_DIR/venv/bin/python" -m pip install torch torchvision torchaudio
+  "$COMFY_DIR/venv/bin/python" -m pip install -r "$COMFY_DIR/requirements.txt"
+  GGUF=1
+  eval "$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy --env --no-search --comfy-dir "$COMFY_DIR")"
 fi
-python -m pip install -r "$COMFY_DIR/custom_nodes/ComfyUI-GGUF/requirements.txt"
-deactivate
+
+if [[ -n "$COMFY_BASE_DIR" ]]; then
+  CODE_DIR="${COMFY_DIR:-}"
+  if [[ "$UPDATE" == 1 ]]; then
+    if [[ -n "$CODE_DIR" && -d "$CODE_DIR/.git" ]]; then
+      echo "==> Updating ComfyUI (git pull, you asked for --update-comfyui)"
+      git -C "$CODE_DIR" pull --ff-only || echo "   (couldn't fast-forward; left as is)"
+    else
+      echo "   --update-comfyui: this ComfyUI isn't a git checkout; update it the way you installed it."
+    fi
+  fi
+  if [[ "$GGUF" == 1 ]]; then
+    NODES="$COMFY_BASE_DIR/custom_nodes"
+    if [[ -d "$NODES/ComfyUI-GGUF" ]]; then
+      echo "   ComfyUI-GGUF node: already there"
+    elif [[ -n "$COMFY_PYTHON" ]]; then
+      echo "==> Adding the ComfyUI-GGUF custom node"
+      brew list git >/dev/null 2>&1 || brew install git
+      mkdir -p "$NODES"
+      git clone https://github.com/city96/ComfyUI-GGUF.git "$NODES/ComfyUI-GGUF"
+      "$COMFY_PYTHON" -m pip install -r "$NODES/ComfyUI-GGUF/requirements.txt"
+    else
+      echo "   Couldn't find ComfyUI's Python, so the GGUF node wasn't added. Install 'ComfyUI-GGUF' from ComfyUI's Manager."
+    fi
+  fi
+fi
 
 echo "==> Studio environment ($REPO_DIR/.venv)"
-if [[ ! -d "$REPO_DIR/.venv" ]]; then
-  "$PY" -m venv "$REPO_DIR/.venv"
-fi
-"$REPO_DIR/.venv/bin/python" -m pip install --upgrade pip
+[[ -d "$REPO_DIR/.venv" ]] || "$PY" -m venv "$REPO_DIR/.venv"
+"$REPO_DIR/.venv/bin/python" -m pip install --upgrade pip >/dev/null
 "$REPO_DIR/.venv/bin/python" -m pip install -r "$REPO_DIR/requirements.txt"
 
+mkdir -p "$REPO_DIR/data"
+if [[ -n "$COMFY_BASE_DIR" ]]; then
+  # models_dir is saved only if you gave one; otherwise the studio reads ComfyUI's own models/ folder
+  # plus every folder in its extra_model_paths.yaml (e.g. a shared models folder).
+  PORT="${COMFY_DEFAULT_PORT:-8188}"
+  (cd "$REPO_DIR" && "$REPO_DIR/.venv/bin/python" - "$COMFY_BASE_DIR" "$MODELS_DIR" "$PORT" <<'PYEOF'
+import sys
+from studio.settings import Settings
+base, models, port = sys.argv[1:4]
+s = Settings("data")
+patch = {"comfy_dir": base}
+if models:
+    patch["models_dir"] = models
+if s.get("comfy_url") == "http://127.0.0.1:8188" and port != "8188":
+    patch["comfy_url"] = f"http://127.0.0.1:{port}"  # the ComfyUI desktop app listens on 8000
+s.update(patch)
+print(f"   Saved to data/settings.json: comfy_dir={base!r}" + (f", models_dir={models!r}" if models else ""))
+PYEOF
+  )
+  echo "==> Your models"
+  "$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/models_status.py" || true
+else
+  cat <<EOF
+
+No existing ComfyUI was found, and nothing was installed.
+  - If you have one, run:  ./scripts/setup_mac.sh --comfy-dir "/path/to/ComfyUI"
+  - To install a new one:  ./scripts/setup_mac.sh --install-comfyui
+EOF
+fi
+
 if [[ -n "$PRESET" ]]; then
-  echo "==> Downloading models (preset: $PRESET)"
-  COMFY_DIR="$COMFY_DIR" "$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/download_models.py" --preset "$PRESET"
+  echo "==> Downloading models (preset: $PRESET, you asked for --models)"
+  "$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/download_models.py" --preset "$PRESET"
 fi
 
 cat <<EOF
 
-Setup complete.
-  Start everything:   ./scripts/start.sh
-  Download models:    .venv/bin/python scripts/download_models.py --list
-  Director (Claude):  export ANTHROPIC_API_KEY=sk-ant-...   (or paste it in the studio's Settings)
+Setup complete. Nothing was downloaded${PRESET:+ except the '$PRESET' models you asked for}.
+  Test run (1 image + 1 clip):  .venv/bin/python scripts/real_test.py
+  Start the studio:             ./scripts/start.sh
+  Installed / missing models:   .venv/bin/python scripts/models_status.py
+  Director (Claude):            export ANTHROPIC_API_KEY=sk-ant-...   (or paste it in the studio's Settings)
 EOF

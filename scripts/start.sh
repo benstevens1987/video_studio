@@ -1,47 +1,89 @@
 #!/usr/bin/env bash
-# Start ComfyUI (if it isn't already running) and the studio, then open the browser.
+# Start the studio against your ComfyUI (starting ComfyUI first if it isn't running), then open the browser.
 #
 #   ./scripts/start.sh            # real generation
 #   ./scripts/start.sh --mock     # demo mode: no ComfyUI, placeholder outputs
 #
-# Env: COMFY_DIR (default ~/ComfyUI), COMFY_PORT (8188), STUDIO_PORT (8000),
+# Uses the ComfyUI recorded by setup_mac.sh (data/settings.json), else finds it.
+# If ComfyUI is already running (however you started it), it's used as is.
+# Env: COMFY_DIR, COMFY_MODELS_DIR (override the saved folders), COMFY_PORT (8188; the
+#      desktop app uses 8000), STUDIO_PORT (8000, or 8010 if ComfyUI has 8000),
 #      COMFY_ARGS (extra ComfyUI flags, e.g. "--force-fp16")
 set -euo pipefail
 
-COMFY_DIR="${COMFY_DIR:-$HOME/ComfyUI}"
-COMFY_PORT="${COMFY_PORT:-8188}"
-STUDIO_PORT="${STUDIO_PORT:-8000}"
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$REPO_DIR/.venv/bin/python"
 [[ -x "$PY" ]] || PY="python3"
 mkdir -p "$REPO_DIR/data"
 
+saved() {  # a value from data/settings.json ("" if unset)
+  "$PY" - "$REPO_DIR/data/settings.json" "$1" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")
+except (OSError, ValueError):
+    print("")
+PYEOF
+}
+
+up() { curl -fsS --max-time 3 "http://127.0.0.1:$1/system_stats" >/dev/null 2>&1; }
+
 COMFY_PID=""
 cleanup() { [[ -n "$COMFY_PID" ]] && kill "$COMFY_PID" 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 
-if [[ "${1:-}" != "--mock" ]]; then
-  if curl -fsS "http://127.0.0.1:$COMFY_PORT/system_stats" >/dev/null 2>&1; then
-    echo "ComfyUI already running on :$COMFY_PORT"
-  elif [[ -x "$COMFY_DIR/venv/bin/python" ]]; then
+if [[ "${1:-}" == "--mock" ]]; then
+  ARGS=(--mock)
+  STUDIO_PORT="${STUDIO_PORT:-8000}"
+else
+  COMFY_DIR="${COMFY_DIR:-$(saved comfy_dir)}"
+  MODELS_DIR="${COMFY_MODELS_DIR:-$(saved models_dir)}"
+  FOUND_ENV="$(cd "$REPO_DIR" && "$PY" -m studio.local_comfy --env ${COMFY_DIR:+--no-search --comfy-dir "$COMFY_DIR"} || true)"
+  COMFY_KIND=""; COMFY_BASE_DIR=""; COMFY_MODELS_DIR=""; COMFY_PYTHON=""; COMFY_DEFAULT_PORT=8188
+  [[ -n "$FOUND_ENV" ]] && eval "$FOUND_ENV"
+  MODELS_DIR="${MODELS_DIR:-$COMFY_MODELS_DIR}"
+
+  # Which port? An explicit COMFY_PORT, else whichever of 8188 / 8000 already answers, else the install's default.
+  if [[ -z "${COMFY_PORT:-}" ]]; then
+    COMFY_PORT="$COMFY_DEFAULT_PORT"
+    for p in 8188 8000; do if up "$p"; then COMFY_PORT="$p"; break; fi; done
+  fi
+
+  if up "$COMFY_PORT"; then
+    echo "ComfyUI already running on :$COMFY_PORT - using it as is."
+  elif [[ "$COMFY_KIND" == "desktop" ]] && command -v open >/dev/null; then
+    echo "Opening the ComfyUI desktop app..."
+    open -a ComfyUI || true
+    for _ in $(seq 1 120); do up "$COMFY_PORT" && break; sleep 1; done
+  elif [[ -n "$COMFY_DIR" && -n "$COMFY_PYTHON" ]]; then
     echo "Starting ComfyUI ($COMFY_DIR) on :$COMFY_PORT - log: data/comfyui.log"
+    EXTRA=()
+    if [[ -n "$MODELS_DIR" && "$(cd "$MODELS_DIR" 2>/dev/null && pwd -P)" != "$(cd "$COMFY_BASE_DIR/models" 2>/dev/null && pwd -P)" ]]; then
+      # Models live outside ComfyUI's own folder: point ComfyUI at them too (its own files are left alone).
+      "$PY" -m studio.local_comfy --extra-paths-yaml "$MODELS_DIR" "$REPO_DIR/data/extra_model_paths.yaml"
+      EXTRA=(--extra-model-paths-config "$REPO_DIR/data/extra_model_paths.yaml")
+    fi
     (
       cd "$COMFY_DIR"
       # MPS fallback lets the few ops Metal lacks run on the CPU instead of erroring.
-      PYTORCH_ENABLE_MPS_FALLBACK=1 exec ./venv/bin/python main.py --listen 127.0.0.1 --port "$COMFY_PORT" \
-        ${COMFY_ARGS:-}
+      # shellcheck disable=SC2086
+      PYTORCH_ENABLE_MPS_FALLBACK=1 exec "$COMFY_PYTHON" main.py --listen 127.0.0.1 --port "$COMFY_PORT" \
+        "${EXTRA[@]}" ${COMFY_ARGS:-}
     ) >"$REPO_DIR/data/comfyui.log" 2>&1 &
     COMFY_PID=$!
-    for _ in $(seq 1 90); do
-      curl -fsS "http://127.0.0.1:$COMFY_PORT/system_stats" >/dev/null 2>&1 && break
-      sleep 1
-    done
+    for _ in $(seq 1 120); do up "$COMFY_PORT" && break; sleep 1; done
+    up "$COMFY_PORT" || echo "ComfyUI didn't answer within 2 minutes; see data/comfyui.log."
   else
-    echo "ComfyUI not found at $COMFY_DIR - run ./scripts/setup_mac.sh, or use --mock for demo mode."
+    echo "ComfyUI isn't running and I don't know how to start it. Start it the way you usually do, then run this again."
+    echo "(Or run ./scripts/setup_mac.sh --comfy-dir \"/path/to/ComfyUI\" so I can find it. Use --mock for demo mode.)"
   fi
   ARGS=(--comfy-url "http://127.0.0.1:$COMFY_PORT")
-else
-  ARGS=(--mock)
+  export COMFY_DIR="${COMFY_BASE_DIR:-$COMFY_DIR}" COMFY_MODELS_DIR="$MODELS_DIR"
+  # The desktop app's ComfyUI takes port 8000, so the studio moves to 8010.
+  if [[ -z "${STUDIO_PORT:-}" ]]; then
+    STUDIO_PORT=8000
+    [[ "$COMFY_PORT" == 8000 ]] && STUDIO_PORT=8010
+  fi
 fi
 
 ( sleep 1.5; command -v open >/dev/null && open "http://127.0.0.1:$STUDIO_PORT" ) &
