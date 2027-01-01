@@ -130,7 +130,8 @@ class PipelineTests(unittest.TestCase):
         p = self.idle(pid)
         self.assertEqual((p["stage"], len(p["concepts"])), ("concepts", 3))
         p = s.select_concept(pid, p["concepts"][1]["id"])
-        self.assertEqual(len(p["shots"]), 3)
+        # Default 15 s advert: 12.5 s of footage after the 2.5 s end card at 3 s a clip.
+        self.assertEqual(len(p["shots"]), 4)
         sid = p["shots"][0]["id"]
 
         s.start_images(pid, sid, {"variations": 2})
@@ -479,6 +480,10 @@ class StudioApiTests(unittest.TestCase):
         self.call("PATCH", "/api/settings", {"anthropic_api_key": "", "clip_seconds": 3})
         status, pr = self.call("GET", "/api/presets")
         self.assertIn("instagram_reel", [x["id"] for x in pr["platforms"]])
+        self.assertIn("short_film", [x["id"] for x in pr["video_types"]])
+        status, p = self.call("POST", "/api/projects", {"brief": {"description": "A short film about a lighthouse keeper"}})
+        self.assertEqual((status, p["brief"]["video_type"], p["brief"]["end_card"]), (201, "short_film", False))
+        self.call("DELETE", f"/api/projects/{p['id']}")
         self.assertEqual(self.call("GET", "/api/projects/ffffff")[0], 404)
         self.assertEqual(self.call("POST", "/api/projects", {"brief": {"aspect_ratio": "7:3"}})[0], 400)
 

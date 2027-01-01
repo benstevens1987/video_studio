@@ -1,4 +1,4 @@
-"""Ad projects: brief -> concepts -> shots -> image candidates -> video candidates -> export.
+"""Video projects (adverts, short films, music videos, explainers...): brief -> concepts -> shots -> image candidates -> video candidates -> export.
 
 Each project is ``<data_dir>/projects/<id>/project.json`` with generated files
 in ``<data_dir>/projects/<id>/assets/``. Every change bumps a global event
@@ -25,6 +25,16 @@ PLATFORMS = {
 }
 TONES = ("premium", "playful", "bold", "warm", "minimal", "cinematic", "energetic", "trustworthy", "luxurious")
 ACTIVE = ("queued", "running")
+VIDEO_TYPES = {
+    "advert": "Advert / commercial",
+    "short_film": "Short film / story",
+    "music_video": "Music video",
+    "explainer": "Explainer / how-to",
+    "documentary": "Documentary / portrait",
+    "social": "Social clip",
+    "other": "Something else",
+}
+END_CARD_SECONDS = 2.5  # length of the export end card (see media.export_ad)
 
 
 class ProjectError(ValueError):
@@ -39,8 +49,63 @@ def new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+TYPE_KEYWORDS = (  # checked in order against the description when no video_type is given
+    ("music_video", ("music video", "song", "lyric")),
+    ("explainer", ("explainer", "how to", "how-to", "tutorial", "explain")),
+    ("documentary", ("documentary", "portrait of")),
+    ("short_film", ("short film", "film about", "story about", "story of", "narrative")),
+    ("advert", ("advert", "commercial", "an ad ", "an ad for", "promo")),
+    ("social", ("tiktok", "reel", "social clip", "social post")),
+)
+
+
+def infer_video_type(brief: dict) -> str:
+    """Guess the kind of video when none was given: from the description's wording, else
+    product/brand/CTA fields mean an advert, else 'other'."""
+    text = f" {(brief.get('description') or '').lower()} "
+    for kind, words in TYPE_KEYWORDS:
+        if any(w in text for w in words):
+            return kind
+    brand = brief.get("brand") or {}
+    if brief.get("product") or brand.get("name") or brand.get("cta") or brand.get("tagline"):
+        return "advert"
+    return "other"
+
+
+def is_advert(brief: dict) -> bool:
+    return (brief or {}).get("video_type", "advert") == "advert"
+
+
+def wants_end_card(brief: dict) -> bool:
+    b = brief or {}
+    return bool(b["end_card"]) if b.get("end_card") is not None else is_advert(b)
+
+
+def wants_ad_copy(brief: dict) -> bool:
+    b = brief or {}
+    return bool(b["ad_copy"]) if b.get("ad_copy") is not None else is_advert(b)
+
+
+def upgrade_brief(b: dict) -> dict:
+    """Fill fields added after a project was saved. Older projects were all adverts."""
+    b.setdefault("video_type", "advert")
+    b.setdefault("end_card", is_advert(b))
+    b.setdefault("ad_copy", is_advert(b))
+    b.setdefault("duration_seconds", 15)
+    return b
+
+
+def _bool(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
 def clean_brief(data: dict, base: dict | None = None) -> dict:
     b = copy.deepcopy(base or {})
+    data = dict(data or {})
+    if "idea" in data and "description" not in data:
+        data["description"] = data["idea"]  # a plain description of the video
     for k in ("product", "description", "audience", "message", "tone", "style_notes", "avoid", "platform"):
         if k in data:
             b[k] = str(data[k] or "").strip()[:2000]
@@ -74,7 +139,25 @@ def clean_brief(data: dict, base: dict | None = None) -> dict:
         except (TypeError, ValueError):
             raise ProjectError("duration_seconds must be a number.")
     b.setdefault("duration_seconds", 15)
+    if data.get("video_type") is not None:
+        vt = str(data.get("video_type") or "").strip().lower().replace(" ", "_").replace("-", "_")
+        if vt not in VIDEO_TYPES:
+            raise ProjectError(f"video_type must be one of: {', '.join(VIDEO_TYPES)}.")
+        b["video_type"] = vt
+    elif not b.get("video_type"):
+        b["video_type"] = infer_video_type(b)
+    for k in ("end_card", "ad_copy"):
+        if k in data and data[k] is not None:
+            b[k] = _bool(data[k])
+        elif k not in b or ("video_type" in data and k not in data):
+            # Default follows the kind of video: on for adverts, off for everything else.
+            b[k] = is_advert(b)
     return b
+
+
+def _title_from(text: str | None, words: int = 8) -> str:
+    w = (text or "").split()
+    return " ".join(w[:words]) + ("…" if len(w) > words else "")
 
 
 def new_candidate(kind: str, model_id: str, prompt: str, negative: str = "", seed: int | None = None,
@@ -144,6 +227,7 @@ class ProjectStore:
         for f in sorted(self.root.glob("*/project.json")):
             try:
                 p = json.loads(f.read_text())
+                upgrade_brief(p.setdefault("brief", {}))
                 self._projects[p["id"]] = p
             except (ValueError, KeyError):
                 continue
@@ -202,7 +286,8 @@ class ProjectStore:
             thumb = f"/projects/{p['id']}/assets/{c['file']}" if c else None
         return {"id": p["id"], "name": p["name"], "created_at": p["created_at"], "updated_at": p["updated_at"],
                 "stage": project_stage(p), "aspect_ratio": p["brief"].get("aspect_ratio"),
-                "product": p["brief"].get("product"), "thumbnail_url": thumb, "shots": len(p.get("shots", [])),
+                "product": p["brief"].get("product"), "video_type": p["brief"].get("video_type", "advert"),
+                "thumbnail_url": thumb, "shots": len(p.get("shots", [])),
                 "busy": bool(p.get("busy")), "director_cost_usd": p["director_usage"]["cost_usd"]}
 
     def get(self, pid: str) -> dict | None:
@@ -230,7 +315,8 @@ class ProjectStore:
     # -- mutations ---------------------------------------------------------
     def create(self, data: dict) -> dict:
         brief = clean_brief(data.get("brief") or data)
-        name = str(data.get("name") or brief.get("product") or "Untitled ad").strip()[:120]
+        name = str(data.get("name") or brief.get("product") or _title_from(brief.get("description"))
+                   or ("Untitled ad" if is_advert(brief) else "Untitled video")).strip()[:120]
         p = {"id": new_id(), "name": name, "created_at": now(), "updated_at": now(), "version": 0,
              "brief": brief, "concepts": [], "concept_id": None, "shots": [], "copy": None, "exports": [],
              "busy": None, "last_error": None, "activity": [],

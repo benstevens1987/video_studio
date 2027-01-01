@@ -19,7 +19,7 @@ from .comfy import ComfyError
 from .director import DirectorError
 from .jobs import JobStore
 from .pipeline import Studio
-from .projects import PLATFORMS, TONES, ProjectError
+from .projects import PLATFORMS, TONES, VIDEO_TYPES, ProjectError
 from .references import MAX_VIDEO_BYTES, ROLES, ReferenceError, ReferenceStore, guess_type
 from .settings import SettingsError
 
@@ -248,6 +248,7 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         @route("GET", r"/api/presets")
         def presets(self):
             self._json(200, {"platforms": [{"id": k, **v} for k, v in PLATFORMS.items()], "tones": list(TONES),
+                             "video_types": [{"id": k, "label": v} for k, v in VIDEO_TYPES.items()],
                              "reference_roles": list(ROLES) + ["logo"], "aspect_ratios": ["16:9", "9:16", "1:1", "4:5"],
                              "director_efforts": ["low", "medium", "high", "xhigh", "max"]})
 
