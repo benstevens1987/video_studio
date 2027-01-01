@@ -21,9 +21,9 @@
     const SETUP_ACTIONS = ["image_prompts", "concepts"];
     const CLIP_ACTIONS = ["video_prompts", "refine"];
 
-    // Clips (not cancelled) that animate the given image.
+    // Example clips made from the given image: finished or on the way (not cancelled, not failed).
     function clipsMadeFrom(shot, imageId) {
-      return ((shot && shot.videos) || []).filter((v) => v.source_image_id === imageId && v.status !== "cancelled");
+      return ((shot && shot.videos) || []).filter((v) => v.source_image_id === imageId && v.status !== "cancelled" && v.status !== "failed");
     }
 
     // Warning to confirm before rejecting an image that already has example clips (null: no warning).
@@ -42,11 +42,26 @@
       return img && img.status === "done" ? src : null;
     }
 
-    // The approved clip to make the shot's picked clip, if none is picked yet. Clips that already
-    // failed to be picked are skipped so a broken one isn't retried on every update.
-    function clipToReconcile(shot, hidden = new Set(), failed = new Set()) {
+    // A failed attempt to pick a clip: a permanent error (the server refused it) blocks that clip;
+    // a temporary one (can't reach the studio, director busy, server error) only pauses it briefly.
+    const PICK_RETRY_MS = 20000;
+    function pickFailure(err, now) {
+      const status = err && err.status;
+      const busy = status === 400 && /busy/i.test((err && err.message) || "");
+      const permanent = status === 404 || (status === 400 && !busy);
+      return { until: permanent ? null : now + PICK_RETRY_MS };
+    }
+    function pickBlocked(failed, id, now) {
+      const f = failed && failed.get(id);
+      return !!f && (f.until == null || f.until > now);
+    }
+
+    // The approved clip to make the shot's picked clip, if none is picked yet. Clips whose pick was
+    // refused are skipped so a broken one isn't retried on every update; after a temporary error the
+    // clip is tried again once the short pause is over.
+    function clipToReconcile(shot, hidden = new Set(), failed = new Map(), now = 0) {
       if (!shot || shot.chosen_video_id) return null;
-      const ok = (shot.videos || []).filter((v) => v.favorite && v.status === "done" && !hidden.has(v.id) && !failed.has(v.id));
+      const ok = (shot.videos || []).filter((v) => v.favorite && v.status === "done" && !hidden.has(v.id) && !pickBlocked(failed, v.id, now));
       return ok.length ? ok[ok.length - 1] : null;
     }
 
@@ -58,15 +73,32 @@
     const setupError = (p) => !!(p && p.last_error && SETUP_ACTIONS.includes(p.last_error.action));
 
     // What to do about a project that has no image round yet:
-    //   none    it already has one          choose  concepts exist but none is chosen: ask, never guess
+    //   none    it already has one          choose  several concepts, none chosen: ask, never guess
     //   wait    the director is busy        blocked a start failed: show it, retry only when asked
-    //   start   start the image round now
+    //   start   start the image round now (a single concept is picked by itself)
     function setupAction(p, { failure = null, force = false } = {}) {
       if (!p || !needsSetup(p)) return "none";
-      if (!p.concept_id && (p.concepts || []).length) return "choose";
+      if (!p.concept_id && (p.concepts || []).length > 1) return "choose";
       if (p.busy) return "wait";
       if (!force && (failure || setupError(p))) return "blocked";
       return "start";
+    }
+
+    // Which concept to use when starting: the one asked for, the only one there is, a new one made from
+    // the description (no concepts yet), or ask (several). Never a missing id.
+    function conceptPlan(p, requested = null) {
+      if (requested) return { select: requested };
+      const cs = (p && p.concepts) || [];
+      if (cs.length === 1 && cs[0].id) return { select: cs[0].id };
+      if (!cs.length) return { custom: true };
+      return { ask: true };
+    }
+
+    // What "Try again" on a director error on the images screen does: restart setup, make a new image
+    // round, or nothing (no button) — e.g. while a concept still has to be chosen.
+    function errorRetry(p, setup) {
+      if (!setupError(p) || setup === "choose") return null;
+      return setup !== "none" ? "setup" : "images";
     }
 
     // The concept a "custom concept" call just added.
@@ -97,13 +129,29 @@
     }
 
     // While a cancel watch is on: which newly added clips to cancel, and whether the watch is over
-    // (no clip planning running or about to run).
+    // (no clip planning running or about to run). A sealed watch ends as soon as the planning it was
+    // for stops, whatever the person has asked for since.
     function lateClipsToCancel(p, watch, { runnerBusy = false } = {}) {
       const shot = firstShot(p);
       const known = new Set((watch && watch.known) || []);
       const cancel = ((shot && shot.videos) || []).filter((v) => !known.has(v.id) && ACTIVE_ST.has(v.status)).map((v) => v.id);
       const planning = !!(p && p.busy && CLIP_ACTIONS.includes(p.busy.action));
-      return { cancel, finished: !planning && !runnerBusy };
+      return { cancel, finished: !planning && (!!(watch && watch.sealed) || !runnerBusy) };
+    }
+
+    // The person asks for new clips after "Cancel clips": the old watch must never cancel them. If the
+    // planning it was for is still running, keep it only for that (sealed); otherwise drop it (null).
+    function watchOnNewClipRequest(p, watch) {
+      if (!watch) return null;
+      const planning = !!(p && p.busy && CLIP_ACTIONS.includes(p.busy.action));
+      return planning ? { ...watch, sealed: true } : null;
+    }
+
+    // Of these clips, the ones really cancelled (or being cancelled) in this copy of the project.
+    function reallyCancelled(p, ids) {
+      const shot = firstShot(p);
+      const byId = new Map(((shot && shot.videos) || []).map((v) => [v.id, v]));
+      return (ids || []).filter((id) => { const v = byId.get(id); return !!v && (v.status === "cancelled" || v.stage === "cancelling"); });
     }
 
     // Clips are still on their way for this project.
@@ -126,8 +174,9 @@
     }
 
     return {
-      clipsMadeFrom, rejectImageWarning, sourceImageToSelect, clipToReconcile, needsSetup, setupError,
-      setupAction, newConceptId, clipRoundRetry, planCancelClips, lateClipsToCancel, clipsActive,
+      clipsMadeFrom, rejectImageWarning, sourceImageToSelect, pickFailure, pickBlocked, clipToReconcile,
+      needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
+      planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
       notifyStep, shouldFetch,
     };
   })();
@@ -462,6 +511,12 @@
     has(pid) { return store.get(this.key(pid)) != null; },
     start(pid, watch) { store.set(this.key(pid), watch); },
     clear(pid) { store.set(this.key(pid), null); },
+    // Call before sending or queueing a new clip request, so the old cancel never touches its clips.
+    newRequest(p) {
+      if (!p) return;
+      const watch = store.get(this.key(p.id));
+      if (watch) store.set(this.key(p.id), Logic.watchOnNewClipRequest(p, watch));
+    },
     busy: new Set(),
     async apply(p) {
       const watch = p && store.get(this.key(p.id));
@@ -469,11 +524,13 @@
       const { cancel, finished } = Logic.lateClipsToCancel(p, watch, { runnerBusy: Runner.running.has(p.id) });
       this.busy.add(p.id);
       try {
+        const done = [];
         for (const id of cancel) {
           const fresh = await api("POST", `/api/projects/${p.id}/candidates/${id}/cancel`).catch(() => null);
           if (fresh && state.project && state.project.id === fresh.id) state.project = fresh;
+          if (fresh) done.push(...Logic.reallyCancelled(fresh, [id]));
         }
-        if (cancel.length) store.set(this.key(p.id), { known: watch.known.concat(cancel) });
+        if (done.length) store.set(this.key(p.id), { ...watch, known: watch.known.concat(done) });
         if (finished) this.clear(p.id);
       } finally { this.busy.delete(p.id); }
       if (cancel.length && view && view.update) view.update();
@@ -483,7 +540,7 @@
   const Runner = {
     running: new Set(),
     bootstrapping: new Set(),
-    pickFailed: new Set(),
+    pickFailed: new Map(), // clip id -> { until } (until null: the server refused it)
     async tick(p) {
       if (!p || p.busy || this.running.has(p.id)) return;
       const steps = Steps.list(p.id);
@@ -522,24 +579,27 @@
     // Keep the shot's picked clip consistent with the approved clips (one chosen clip per shot on main).
     async reconcile(p, shot) {
       if (this.running.has(p.id)) return;
-      const clip = Logic.clipToReconcile(shot, hidden, this.pickFailed);
+      const clip = Logic.clipToReconcile(shot, hidden, this.pickFailed, Date.now());
       if (!clip) return;
       this.running.add(p.id);
-      try { await pickClip(p, shot, clip); } catch (_) { this.pickFailed.add(clip.id); /* don't retry this one */ }
+      try { await pickClip(p, shot, clip); this.pickFailed.delete(clip.id); }
+      catch (e) { this.pickFailed.set(clip.id, Logic.pickFailure(e, Date.now())); }
       finally { this.running.delete(p.id); }
     },
     // A new project needs a concept with the description as its shot, then an image round.
     // Runs by itself only for a fresh project; after a failure only when the person asks (force).
     async bootstrap(p, { force = false, conceptId = null } = {}) {
       if (!p || this.bootstrapping.has(p.id)) return;
-      if (!conceptId && Logic.setupAction(p, { failure: BootFail.get(p.id), force }) !== "start") return;
+      if (conceptId ? p.busy : Logic.setupAction(p, { failure: BootFail.get(p.id), force }) !== "start") return;
       this.bootstrapping.add(p.id);
       if (force) BootFail.clear(p.id);
+      if (view && view.update) view.update(); // e.g. disable the concept buttons
       try {
         let cur = p;
         if (!cur.concept_id) {
-          let id = conceptId;
-          if (!id) {
+          const plan = Logic.conceptPlan(cur, conceptId);
+          let id = plan.select || null;
+          if (plan.custom) {
             // No concepts yet: the description becomes a one-shot concept of its own.
             const before = cur.concepts.map((c) => c.id);
             const desc = cur.brief.description || cur.brief.product || cur.name;
@@ -547,11 +607,13 @@
               title: cur.name, logline: desc, shots: [{ description: desc, camera: "" }],
             });
             id = Logic.newConceptId(before, cur.concepts);
+            if (!id) throw new Error("The idea for this video couldn't be saved. Try again.");
           }
-          cur = await api("POST", `/api/projects/${cur.id}/concepts/${id}/select`);
+          // No id (several concepts): nothing is sent; the person chooses.
+          if (id) cur = await api("POST", `/api/projects/${cur.id}/concepts/${id}/select`);
         }
         const shot = cur.shots[0];
-        if (shot && !shot.images.length && !Object.keys(shot.image_prompts || {}).length && !cur.busy) {
+        if (cur.concept_id && shot && !shot.images.length && !Object.keys(shot.image_prompts || {}).length && !cur.busy) {
           cur = await api("POST", `/api/projects/${cur.id}/shots/${shot.id}/images`, {});
         }
         if (state.project && state.project.id === cur.id) state.project = cur;
@@ -1267,6 +1329,7 @@
     catch (e) { toastError(e); }
   }
   async function retryCandidate(p, c) {
+    if (c.kind === "video") CancelWatch.newRequest(p);
     try {
       state.project = await api("POST", `/api/projects/${p.id}/candidates/${c.id}/regenerate`, {});
       await api("DELETE", `/api/projects/${p.id}/candidates/${c.id}`).catch(() => {});
@@ -1347,7 +1410,7 @@
       if (!approved.length) return;
       const queued = new Set(Steps.list(pid).filter((s) => s.t === "clips").map((s) => s.image));
       const need = approved.filter((c) => !queued.has(c.id) && !shot.videos.some((v) => v.source_image_id === c.id && v.status !== "cancelled"));
-      if (need.length) Steps.add(pid, need.map((c) => ({ t: "clips", image: c.id })));
+      if (need.length) { CancelWatch.newRequest(p); Steps.add(pid, need.map((c) => ({ t: "clips", image: c.id }))); }
       go(`/v/${pid}/clips`);
       Runner.tick(p);
     };
@@ -1391,9 +1454,10 @@
       const statusKids = [];
       const errorShown = isErrorFresh(p);
       if (errorShown) {
+        const retry = Logic.errorRetry(p, setup);
         statusKids.push(errorNotice(p.last_error.message,
-          !Logic.setupError(p) ? null
-            : setup !== "none" ? () => { dismissError(p); retrySetup(); }
+          !retry ? null
+            : retry === "setup" ? () => { dismissError(p); retrySetup(); }
             : async () => { dismissError(p); try { state.project = await api("POST", `/api/projects/${pid}/shots/${shot.id}/images`, {}); update(); } catch (e) { toastError(e); } },
           () => dismissError(p)));
       }
@@ -1417,7 +1481,8 @@
         // Concepts exist but none is chosen: ask, don't guess.
         emptyBox.appendChild(h("div", { class: "center-state" }, icon("image"), h("h2", { text: "Choose a concept first" }),
           h("p", { class: "muted", text: "This video has more than one idea. Pick the one to make images for." }),
-          p.concepts.map((c) => h("button", { type: "button", class: "btn", onclick: () => Runner.bootstrap(state.project, { force: true, conceptId: c.id }) },
+          p.concepts.map((c) => h("button", { type: "button", class: "btn", disabled: !!p.busy || Runner.bootstrapping.has(pid),
+            onclick: () => Runner.bootstrap(state.project, { force: true, conceptId: c.id }) },
             c.title || "Untitled concept"))));
       } else if (setup === "blocked" && !errorShown && !failShown) {
         // The start failed and its message was dismissed: wait for the person to ask again.
@@ -1535,6 +1600,7 @@
       cancel: (c) => cancelCandidate(state.project, c),
       retry: (c) => retryCandidate(state.project, c),
       ask: (c, text) => {
+        CancelWatch.newRequest(state.project);
         Steps.add(pid, [{ t: "feedback", cid: c.id, text }]);
         toast(`Asked for a new take: “${text}”.`);
         Runner.tick(state.project);
@@ -1549,10 +1615,18 @@
       Steps.save(pid, plan.steps);
       // Clips that planning already under way adds later are cancelled as they appear.
       CancelWatch.start(pid, plan.watch);
-      try {
-        for (const id of plan.cancel) state.project = await api("POST", `/api/projects/${pid}/candidates/${id}/cancel`);
-        toast(plan.cancel.length ? `Cancelled ${plural(plan.cancel.length, "clip")}. Finished clips are kept.` : "Cancelled. Finished clips are kept.");
-      } catch (e) { toastError(e); }
+      // Count only the clips the server really cancelled (or is cancelling).
+      const cancelled = [];
+      let failure = null;
+      for (const id of plan.cancel) {
+        try {
+          const fresh = await api("POST", `/api/projects/${pid}/candidates/${id}/cancel`);
+          if (state.project && state.project.id === fresh.id) state.project = fresh;
+          cancelled.push(...Logic.reallyCancelled(fresh, [id]));
+        } catch (e) { failure = e; }
+      }
+      if (failure) toastError(failure);
+      else toast(cancelled.length ? `Cancelled ${plural(cancelled.length, "clip")}. Finished clips are kept.` : "Cancelled. Finished clips are kept.");
       projectChanged(pid);
     };
 
@@ -1594,6 +1668,7 @@
           // Retry the round for the image it was for, not whichever image is chosen now.
           const step = Logic.clipRoundRetry(state.project, ClipRound.get(pid));
           if (!step) { toast("The image for those clips is no longer there. Approve an image to make new clips.", { tone: "error" }); update(); return; }
+          CancelWatch.newRequest(state.project);
           Steps.add(pid, [step]);
           Runner.tick(state.project);
           update();
@@ -1628,7 +1703,7 @@
         emptyBox.appendChild(h("div", { class: "center-state" }, icon("camera"), h("h2", { text: "No example clips yet" }),
           h("p", { class: "muted", text: approvedImgs.length ? "Make 3-second clips from your approved images." : "Approve at least one image to try it in motion." }),
           approvedImgs.length
-            ? h("button", { type: "button", class: "btn btn-selected", onclick: () => { Steps.add(pid, approvedImgs.map((c) => ({ t: "clips", image: c.id }))); Runner.tick(p); update(); } }, "Make example clips", icon("arrow"))
+            ? h("button", { type: "button", class: "btn btn-selected", onclick: () => { CancelWatch.newRequest(state.project); Steps.add(pid, approvedImgs.map((c) => ({ t: "clips", image: c.id }))); Runner.tick(p); update(); } }, "Make example clips", icon("arrow"))
             : h("a", { class: "btn btn-selected", href: `/v/${pid}/images`, "data-link": true }, icon("back"), "Back to images")));
       }
 

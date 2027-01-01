@@ -36,7 +36,7 @@ test("1: picking a clip never selects an image that no longer exists", () => {
 test("1: a clip that failed to be picked isn't retried on every update", () => {
   const shot = project({ images: [], videos: [clip("v1", "gone", { favorite: true })] }).shots[0];
   assert.equal(L.clipToReconcile(shot).id, "v1");
-  assert.equal(L.clipToReconcile(shot, new Set(), new Set(["v1"])), null);
+  assert.equal(L.clipToReconcile(shot, new Set(), new Map([["v1", { until: null }]])), null);
   assert.equal(L.clipToReconcile({ ...shot, chosen_video_id: "v1" }), null);
 });
 
@@ -127,6 +127,79 @@ test("7: concepts but none chosen: ask, never pick one", () => {
   assert.equal(L.setupAction(p), "choose");
   assert.equal(L.setupAction(p, { force: true }), "choose");
   assert.equal(L.setupAction({ ...p, concepts: [] }), "start");
+  assert.equal(L.setupAction({ ...p, concepts: [{ id: "k1" }] }), "start", "a single concept is used by itself");
   assert.equal(L.newConceptId(["k1", "k2"], [{ id: "k1" }, { id: "k2" }, { id: "k3" }]), "k3");
   assert.equal(L.newConceptId(["k1"], [{ id: "k1" }]), null);
+});
+
+// Follow-up round ----------------------------------------------------------------------------------
+test("cancel: a new clip request is never cancelled by an earlier cancel", () => {
+  const idle = project({ images: [img("a")], videos: [clip("v1", "a", { status: "cancelled" })] });
+  const watch = L.planCancelClips(idle, []).watch;
+  // Nothing was still planning: the watch is dropped when new clips are asked for.
+  assert.equal(L.watchOnNewClipRequest(idle, watch), null);
+  assert.equal(L.watchOnNewClipRequest(idle, null), null);
+
+  // The old planning is still running when the person asks again: the watch only covers that one.
+  const planning = { ...idle, busy: { action: "video_prompts" } };
+  const sealed = L.watchOnNewClipRequest(planning, watch);
+  assert.equal(sealed.sealed, true);
+  // Old planning finishes and adds v2: it's cancelled and the watch ends, even though the person's new
+  // request is about to be sent (runner busy).
+  const oldDone = project({ images: [img("a")], videos: [clip("v1", "a", { status: "cancelled" }), clip("v2", "a", { status: "queued" })] });
+  assert.deepEqual(L.lateClipsToCancel(oldDone, sealed, { runnerBusy: true }), { cancel: ["v2"], finished: true });
+  // An unsealed watch would have kept waiting for the runner and cancelled the new request's clips.
+  assert.equal(L.lateClipsToCancel(oldDone, watch, { runnerBusy: true }).finished, false);
+});
+
+test("cancel: only clips the server really cancelled are counted", () => {
+  const p = project({ images: [img("a")], videos: [
+    clip("v1", "a", { status: "cancelled", stage: "cancelled" }),
+    clip("v2", "a", { status: "running", stage: "cancelling" }),
+    clip("v3", "a", { status: "done", stage: "done" }),
+  ] });
+  assert.deepEqual(L.reallyCancelled(p, ["v1", "v2", "v3", "gone"]), ["v1", "v2"]);
+});
+
+test("concepts none chosen: no Try again button that does nothing", () => {
+  const err = { action: "image_prompts", message: "Director failed", at: "2027-01-01T00:00:00Z" };
+  const several = project({}, { concept_id: null, shots: [], concepts: [{ id: "k1" }, { id: "k2" }], last_error: err });
+  assert.equal(L.setupAction(several), "choose");
+  assert.equal(L.errorRetry(several, L.setupAction(several)), null);
+  const blocked = project({}, { last_error: err });
+  assert.equal(L.errorRetry(blocked, L.setupAction(blocked)), "setup");
+  const started = project({ images: [img("a")] }, { last_error: err });
+  assert.equal(L.errorRetry(started, L.setupAction(started)), "images");
+  assert.equal(L.errorRetry(project({}, { last_error: { ...err, action: "video_prompts" } }), "none"), null);
+});
+
+test("concepts: the only one is picked, a missing id is never used", () => {
+  assert.deepEqual(L.conceptPlan({ concepts: [{ id: "k1" }] }), { select: "k1" });
+  assert.deepEqual(L.conceptPlan({ concepts: [] }), { custom: true });
+  assert.deepEqual(L.conceptPlan({ concepts: [{ id: "k1" }, { id: "k2" }] }), { ask: true });
+  assert.deepEqual(L.conceptPlan({ concepts: [{ id: "k1" }, { id: "k2" }] }, "k2"), { select: "k2" });
+  for (const p of [{ concepts: [] }, { concepts: [{ id: null }] }, { concepts: [{ id: "a" }, { id: "b" }] }]) {
+    const plan = L.conceptPlan(p);
+    assert.ok(!("select" in plan) || plan.select, "never a null concept id");
+  }
+});
+
+test("pick: a temporary error only pauses a clip; a refused pick blocks it", () => {
+  const shot = project({ videos: [clip("v1", "a", { favorite: true })] }).shots[0];
+  const now = 1000000;
+  const temp = new Map([["v1", L.pickFailure({ status: 0, message: "Can't reach the studio." }, now)]]);
+  assert.equal(L.clipToReconcile(shot, new Set(), temp, now + 1), null, "paused right after the error");
+  assert.equal(L.clipToReconcile(shot, new Set(), temp, now + 60000).id, "v1", "tried again later");
+  const busy = L.pickFailure({ status: 400, message: "The director is busy." }, now);
+  assert.notEqual(busy.until, null);
+  assert.notEqual(L.pickFailure({ status: 500, message: "boom" }, now).until, null);
+  const refused = new Map([["v1", L.pickFailure({ status: 400, message: "Unknown candidate." }, now)]]);
+  assert.equal(L.clipToReconcile(shot, new Set(), refused, now + 3600000), null);
+});
+
+test("reject warning: failed clips aren't counted as example clips", () => {
+  const shot = project({ images: [img("a")], videos: [clip("v1", "a", { status: "failed" }), clip("v2", "a", { status: "cancelled" })] }).shots[0];
+  assert.equal(L.rejectImageWarning(shot, shot.images[0]), null);
+  shot.videos.push(clip("v3", "a"));
+  assert.match(L.rejectImageWarning(shot, shot.images[0]), /1 example clip\b/);
 });
