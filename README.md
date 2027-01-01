@@ -7,7 +7,9 @@ makes professional-looking **stills and short video shots**, keeping costs down:
 - **A frontier AI (Claude) is the creative director.** It reads your brief and references,
   pitches concepts with shot lists, writes a tailored prompt for every model, reviews the
   results with vision, writes motion direction and (for adverts) ad copy, all worded
-  for the kind of video you asked for. That's a handful of small API calls per video (typically **$0.20–0.60** with Claude Opus 5, less with Sonnet).
+  for the kind of video you asked for. A 15 s video is a handful of small API calls (typically **$0.20–0.60** with Claude Opus 5, less with Sonnet).
+  Most calls are per shot (image prompts, review, motion prompts), so the cost grows with the length:
+  a 60 s video at 3 s clips is about 20 shots and can cost roughly four times as much (about $1–2.50 with Opus).
 - **Open-source models in ComfyUI do the rendering**, free and on your own machine.
 
 ```

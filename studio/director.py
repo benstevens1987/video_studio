@@ -26,7 +26,7 @@ import base64
 import json
 from typing import Any
 
-from .projects import VIDEO_TYPES, is_advert
+from .projects import is_advert, video_type_of
 
 PRICING = {  # USD per million tokens (input, output)
     "claude-opus-5": (5.0, 25.0),
@@ -91,19 +91,31 @@ SYSTEM = (
 )
 
 
+# Clean nouns for prompts. The preset labels in VIDEO_TYPES ("Short film / story", "Something else")
+# are for menus and must never be pasted into a prompt.
+KIND_NOUNS = {"advert": "advert", "short_film": "short film", "music_video": "music video",
+              "explainer": "explainer", "documentary": "documentary", "social": "social clip",
+              "other": "video"}
+
+
 def video_kind(brief: dict) -> str:
-    return (brief or {}).get("video_type") or "advert"
+    return video_type_of(brief)
 
 
 def kind_label(brief: dict) -> str:
-    return VIDEO_TYPES.get(video_kind(brief), "video").lower()
+    """The kind of video as a plain noun, e.g. 'short film' or 'video'."""
+    return KIND_NOUNS.get(video_kind(brief), "video")
+
+
+def a_kind(brief: dict) -> str:
+    """kind_label with its article: 'a short film', 'an explainer'."""
+    noun = kind_label(brief)
+    return ("an " if noun[0] in "aeiou" else "a ") + noun
 
 
 def _noun(brief: dict) -> str:
     """How prompts refer to the piece: 'ad' for adverts, otherwise the kind of video."""
-    return "ad" if is_advert(brief) else {"short_film": "short film", "music_video": "music video",
-                                          "explainer": "explainer", "documentary": "documentary",
-                                          "social": "social clip"}.get(video_kind(brief), "video")
+    return "ad" if is_advert(brief) else kind_label(brief)
 
 
 class DirectorError(RuntimeError):
@@ -114,7 +126,7 @@ def brief_text(brief: dict, references: list[dict] | None = None) -> str:
     b = brief or {}
     brand = b.get("brand") or {}
     kind = video_kind(b)
-    lines = [f"Kind of video: {VIDEO_TYPES.get(kind, kind)}. {TYPE_GUIDES.get(kind, TYPE_GUIDES['other'])}",
+    lines = [f"Kind of video: {'video (no set format)' if kind == 'other' else kind_label(b)}. {TYPE_GUIDES.get(kind, TYPE_GUIDES['other'])}",
              f"Description: {b.get('description') or '-'}"]
     if b.get("duration_seconds"):
         lines.append(f"Length: about {b['duration_seconds']} seconds")
@@ -295,8 +307,8 @@ class ClaudeDirector(BaseDirector):
             f"All prompts must depict the same shot and idea so the models can be compared fairly. "
             + (f"Leave natural negative space for ad copy where it suits the platform's aspect ratio "
                f"({brief.get('aspect_ratio', '16:9')})." if is_advert(brief) else
-               f"Frame it for the {brief.get('aspect_ratio', '16:9')} aspect ratio as a still from a "
-               f"{kind_label(brief)}; keep characters, wardrobe and places consistent with the concept. "
+               f"Frame it for the {brief.get('aspect_ratio', '16:9')} aspect ratio as a still from "
+               f"{a_kind(brief)}; keep characters, wardrobe and places consistent with the concept. "
                f"No text, logos or products unless the description asks for them."))}]
         return self._call(content, _prompts_schema([m["id"] for m in models]))
 
@@ -386,11 +398,11 @@ STORY_BEATS = {
 }
 # Three looks for non-advert concepts: title, logline, style, mood, setting, palette, camera moves.
 APPROACHES = [
-    ("Quiet and intimate", "{s}, told up close and gently as a {noun}.",
+    ("Quiet and intimate", "{s}, told up close and gently as {a_noun}.",
      "naturalistic cinematic film still, soft window light, shallow depth of field, 35mm film grain",
      "tender", "the real, lived-in places of {s}", ["warm amber", "soft grey", "muted teal"],
      ["slow push-in", "static close-up", "gentle handheld drift", "rack focus", "slow dolly out"]),
-    ("Epic and atmospheric", "{s} on a grand scale, with sweeping light and weather as a {noun}.",
+    ("Epic and atmospheric", "{s} on a grand scale, with sweeping light and weather as {a_noun}.",
      "epic widescreen cinematography, dramatic volumetric light, anamorphic lens, rich contrast",
      "awe-struck", "vast, atmospheric landscapes around {s}", ["deep navy", "storm grey", "golden light"],
      ["sweeping aerial", "slow crane up", "wide tracking shot", "slow orbit", "dramatic push-in"]),
@@ -480,12 +492,12 @@ class OfflineDirector(BaseDirector):
         out = []
         for title, logline, vstyle, mood, setting, pal, cams in APPROACHES[:count]:
             descs = [b.format(s=subj) for b in beats]
-            line = logline.format(s=subj, noun=noun)
+            line = logline.format(s=subj, noun=noun, a_noun=a_kind(brief))
             out.append({"title": title, "logline": line[:1].upper() + line[1:],
                         "visual_style": ", ".join(x for x in (vstyle, style) if x),
                         "palette": palette or pal, "mood": brief.get("tone") or mood,
                         "setting": setting.format(s=subj),
-                        "why_it_works": f"Tells {subj} as a {kind_label(brief)} with a clear {mood} arc "
+                        "why_it_works": f"Tells {subj} as {a_kind(brief)} with a clear {mood} arc "
                                         f"from opening to ending.",
                         "shots": _spread(descs, cams, shots)})
         return out
@@ -494,7 +506,7 @@ class OfflineDirector(BaseDirector):
         ad = is_advert(brief)
         desc = (shot or {}).get("description") or brief.get("product") or _subject(brief) or "the subject"
         c = concept or {}
-        look = "professional advertising photography" if ad else f"cinematic still from a {kind_label(brief)}"
+        look = "professional advertising photography" if ad else f"cinematic still from {a_kind(brief)}"
         palette = ", ".join(c.get("palette") or [])
         avoid = brief.get("avoid") or ""
         prompts = []
@@ -526,7 +538,7 @@ class OfflineDirector(BaseDirector):
         cam = (shot or {}).get("camera") or "slow push-in"
         ad = is_advert(brief)
         subj = (brief.get("product") or "the product") if ad else (_subject(brief) or "the subject")
-        look = "high-end commercial look" if ad else f"{kind_label(brief)} look"
+        look = "high-end commercial look" if ad else f"cinematic {kind_label(brief)} look"
         prompts = []
         for m in models:
             if m.get("prompt_style") == "none":
@@ -554,7 +566,7 @@ class OfflineDirector(BaseDirector):
             tags = ["".join(w.capitalize() for w in subj.split()[-3:] if w.isalnum())[:30],
                     video_kind(brief).replace("_", "")]
             return {"headline": title, "tagline": c.get("logline") or subj, "cta": "",
-                    "caption": c.get("logline") or f"A {kind_label(brief)} about {subj}.",
+                    "caption": c.get("logline") or f"{a_kind(brief).capitalize()} about {subj}.",
                     "hashtags": [t for t in tags if t] + ["video"],
                     "voiceover": "" if video_kind(brief) == "music_video" else (c.get("logline") or subj),
                     "end_card_color": next((x for x in c.get("palette") or [] if str(x).startswith("#")), "#111111")}

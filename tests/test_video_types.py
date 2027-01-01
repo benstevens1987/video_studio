@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 
 from studio.comfy import MockComfy
-from studio.director import OfflineDirector, brief_text
+from studio.director import OfflineDirector, a_kind, brief_text, kind_label
 from studio.pipeline import Studio, plan_shot_count
-from studio.projects import ProjectError, clean_brief, infer_video_type
+from studio.projects import ProjectError, clean_brief, infer_video_type, is_advert, upgrade_brief, video_type_of
 
 LIGHTHOUSE = {"description": "A short film about a lighthouse keeper", "duration_seconds": 30}
 
@@ -61,12 +61,12 @@ class BriefTests(unittest.TestCase):
 
     def test_brief_text_only_mentions_advert_fields_for_adverts(self):
         film = brief_text(clean_brief(LIGHTHOUSE))
-        self.assertIn("Short film", film)
+        self.assertIn("Kind of video: short film.", film)
         self.assertIn("lighthouse keeper", film)
         self.assertNotIn("call to action", film)
         self.assertNotIn("Product", film)
         ad = brief_text(clean_brief({"product": "Trail shoe", "brand": {"name": "Peak", "cta": "Shop now"}}))
-        self.assertIn("Advert", ad)
+        self.assertIn("Kind of video: advert.", ad)
         self.assertIn("call to action: Shop now", ad)
 
 
@@ -235,6 +235,77 @@ class ClaudePromptWordingTests(unittest.TestCase):
         self.d.ad_copy(clean_brief(LIGHTHOUSE), [], None)
         self.assertIn("not an advert", self.text())
         self.assertIn("about 30 seconds", self.text())
+
+
+class ReviewFixTests(unittest.TestCase):
+    """Findings from the review of the any-kind-of-video change."""
+
+    def test_inference_matches_whole_words_and_advert_words_first(self):
+        self.assertEqual(infer_video_type({"description": "A lyrical ad for Aurora cold brew"}), "advert")
+        self.assertEqual(infer_video_type({"description": "A commercial with a catchy song"}), "advert")
+        # "ad" inside another word is not an advert word; "explain" inside "unexplained" is not a hint.
+        self.assertEqual(infer_video_type({"description": "A road trip across the badlands"}), "other")
+        self.assertEqual(infer_video_type({"description": "An unexplained glow over the bay"}), "other")
+        self.assertEqual(infer_video_type({"description": "Her song for the harbour"}), "music_video")
+
+    def test_product_or_brand_beats_weak_words(self):
+        self.assertEqual(infer_video_type({"description": "The story of our brand", "product": "Cold brew"}),
+                         "advert")
+        self.assertEqual(infer_video_type({"description": "A song about mornings",
+                                           "brand": {"name": "Aurora"}}), "advert")
+        self.assertEqual(infer_video_type({"description": "The story of our brand"}), "short_film")
+        # Strong words still name the kind outright.
+        self.assertEqual(infer_video_type({"description": "A music video", "product": "Cold brew"}), "music_video")
+
+    def test_same_or_null_type_keeps_the_users_choices(self):
+        film = clean_brief({**LIGHTHOUSE, "video_type": "short_film"})
+        film = clean_brief({"end_card": True, "ad_copy": True}, film)
+        for patch in ({"video_type": "short_film"}, {"video_type": None}, {"video_type": ""},
+                      {"description": "A short film about a lighthouse keeper's last night"}):
+            b = clean_brief(patch, film)
+            self.assertEqual((b["video_type"], b["end_card"], b["ad_copy"]), ("short_film", True, True), patch)
+        ad = clean_brief({"product": "Lamp", "end_card": False})
+        self.assertFalse(clean_brief({"video_type": "advert"}, ad)["end_card"])
+        # A real change still resets them to the new type's defaults.
+        b = clean_brief({"video_type": "advert"}, film)
+        self.assertEqual((b["end_card"], b["ad_copy"]), (True, True))
+        b = clean_brief({"video_type": "music_video"}, film)
+        self.assertEqual((b["end_card"], b["ad_copy"]), (False, False))
+
+    def test_empty_or_null_type_means_advert_everywhere(self):
+        for vt in (None, "", "  "):
+            brief = {"product": "Lamp", "video_type": vt}
+            self.assertEqual(video_type_of(brief), "advert")
+            self.assertTrue(is_advert(brief))
+            self.assertEqual(kind_label(brief), "advert")
+            self.assertEqual(upgrade_brief(dict(brief))["video_type"], "advert")
+            # Updating an old project with an empty type keeps it an advert, even with film-ish words.
+            b = clean_brief({"description": "The story of a lamp", "video_type": vt}, dict(brief))
+            self.assertEqual((b["video_type"], b["end_card"]), ("advert", True))
+        self.assertTrue(is_advert({}))
+        # A new project with an empty type is guessed from the description.
+        self.assertEqual(clean_brief({**LIGHTHOUSE, "video_type": ""})["video_type"], "short_film")
+        self.assertEqual(clean_brief({**LIGHTHOUSE, "video_type": None})["video_type"], "short_film")
+
+    def test_prompts_use_clean_nouns_not_preset_labels(self):
+        self.assertEqual(a_kind({"video_type": "explainer"}), "an explainer")
+        self.assertEqual(a_kind({"video_type": "short_film"}), "a short film")
+        self.assertEqual(kind_label({"video_type": "other"}), "video")
+        d = OfflineDirector()
+        for vt in ("short_film", "other", "explainer", "music_video"):
+            brief = clean_brief({**LIGHTHOUSE, "video_type": vt})
+            concepts = d.concepts(brief, [], [], count=3, shots=4)["concepts"]
+            c = concepts[0]
+            shot = c["shots"][0]
+            models = [{"id": "m1", "prompt_style": "natural"}, {"id": "m2", "prompt_style": "sdxl"}]
+            texts = [brief_text(brief), json.dumps(concepts),
+                     json.dumps(d.image_prompts(brief, [], c, shot, models, [])),
+                     json.dumps(d.video_prompts(brief, [], c, shot, models, None)),
+                     json.dumps(d.ad_copy(brief, [], c))]
+            joined = " ".join(texts).lower()
+            for bad in ("something else", "short film / story", "explainer / how-to", "a explainer",
+                        "a advert", " / "):
+                self.assertNotIn(bad, joined, (vt, bad))
 
 
 if __name__ == "__main__":
