@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video Studio</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="top"><h1>Video Studio</h1></header>
+  <main>
+    <form id="job-form" class="card" novalidate>
+      <h2>What should the studio make?</h2>
+      <div class="segmented" role="radiogroup" aria-label="Output type">
+        <label><input type="radio" name="output_type" value="image" checked> Image</label>
+        <label><input type="radio" name="output_type" value="video_clip"> Video clip</label>
+      </div>
+
+      <label class="field">Description
+        <textarea name="prompt" rows="3" placeholder="e.g. A product shot like the reference photo, on a marble counter with morning light"></textarea>
+      </label>
+
+      <div class="row">
+        <label class="field">Aspect ratio
+          <select name="aspect_ratio">
+            <option>16:9</option><option>9:16</option><option>1:1</option><option>4:5</option>
+          </select>
+        </label>
+        <label class="field" id="duration-field" hidden>Duration (seconds)
+          <input type="number" name="duration_seconds" min="1" max="60" step="0.5" value="5">
+        </label>
+      </div>
+
+      <h3>References <span class="muted">(optional): photos, videos or links showing what you want</span></h3>
+      <div id="dropzone" class="dropzone" tabindex="0" role="button"
+           aria-label="Upload reference images or videos">
+        <p><strong>Drop images or videos here</strong>, paste from your clipboard, or
+          <span class="link">browse files</span></p>
+        <p class="muted small">JPG, PNG, GIF, WebP, HEIC, AVIF up to 25 MB · MP4, MOV, WebM, MKV, AVI up to 500 MB</p>
+        <input id="file-input" type="file" accept="image/*,video/*" multiple hidden>
+      </div>
+
+      <div class="link-row">
+        <input id="link-input" type="url" placeholder="…or paste a link (image, video, YouTube, Vimeo, web page)">
+        <button type="button" id="add-link">Add link</button>
+      </div>
+
+      <p id="ref-error" class="error" role="alert" hidden></p>
+      <ul id="ref-list" class="ref-list"></ul>
+
+      <p id="form-error" class="error" role="alert" hidden></p>
+      <button type="submit" class="primary">Create request</button>
+    </form>
+
+    <section class="card">
+      <h2>Requests</h2>
+      <ul id="job-list" class="job-list"><li class="muted">No requests yet.</li></ul>
+    </section>
+  </main>
+  <template id="ref-template">
+    <li class="ref">
+      <div class="thumb"></div>
+      <div class="ref-body">
+        <div class="ref-title"></div>
+        <div class="ref-meta muted small"></div>
+        <div class="progress" hidden><div class="bar"></div></div>
+        <div class="ref-controls">
+          <select class="role" aria-label="How to use this reference">
+            <option value="general">Use as: general reference</option>
+            <option value="subject">Use as: subject / product</option>
+            <option value="style">Use as: style / look</option>
+            <option value="composition">Use as: composition / framing</option>
+            <option value="motion">Use as: motion / camera move</option>
+          </select>
+          <input class="notes" type="text" placeholder="Notes, e.g. match this lighting">
+        </div>
+      </div>
+      <button type="button" class="remove" aria-label="Remove reference">×</button>
+    </li>
+  </template>
+  <script src="app.js"></script>
+</body>
+</html>
