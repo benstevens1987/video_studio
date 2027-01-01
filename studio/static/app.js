@@ -1,231 +1,1458 @@
+/* Video Studio · browser app (no build step, no outside scripts).
+ *
+ * Screens: Home (describe a video + saved videos), My videos, Images (step 1), Example clips (step 2).
+ * Only routes documented in docs/API.md are used. Live updates arrive over /api/events (SSE).
+ *
+ * The URL is the source of truth for where you are (/v/<project>/images, /v/<project>/clips), and all
+ * decisions are stored on the server (approved = candidate.favorite, picked clip = chosen_video_id), so
+ * reloading returns to the same place. Multi-step work that must wait for the director (clips for several
+ * approved images, "ask for a change" on several images) is kept in a small per-project step list in
+ * localStorage and resumed after a reload.
+ */
 (() => {
   "use strict";
+
+  // ---------------------------------------------------------------------------------------------
+  // helpers
+  // ---------------------------------------------------------------------------------------------
   const $ = (sel, root = document) => root.querySelector(sel);
-  const form = $("#job-form");
-  const dropzone = $("#dropzone");
-  const fileInput = $("#file-input");
-  const refList = $("#ref-list");
-  const refError = $("#ref-error");
-  const formError = $("#form-error");
-  const tpl = $("#ref-template");
 
-  /** References attached to the request being composed: id -> {ref, el} */
-  const attached = new Map();
-  let pendingUploads = 0;
-
-  const showError = (el, msg) => { el.textContent = msg || ""; el.hidden = !msg; };
-  const fmtSize = (n) => n == null ? "" : n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`;
-
-  // -- output type toggle ---------------------------------------------------
-  const syncType = () => {
-    $("#duration-field").hidden = form.output_type.value !== "video_clip";
-  };
-  form.addEventListener("change", (e) => { if (e.target.name === "output_type") syncType(); });
-  syncType();
-
-  // -- reference rows -------------------------------------------------------
-  function createRow(title, previewUrl, kind) {
-    const el = tpl.content.firstElementChild.cloneNode(true);
-    $(".ref-title", el).textContent = title;
-    setThumb(el, previewUrl, kind);
-    refList.appendChild(el);
+  function h(tag, props, ...kids) {
+    const el = document.createElement(tag);
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (v == null || v === false) continue;
+        if (k === "class") el.className = v;
+        else if (k === "text") el.textContent = v;
+        else if (k === "style" && typeof v === "object") {
+          for (const [sk, sv] of Object.entries(v)) { if (sk.startsWith("--")) el.style.setProperty(sk, sv); else el.style[sk] = sv; }
+        }
+        else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v);
+        else if (k in el && typeof v !== "string") el[k] = v;
+        else el.setAttribute(k, v === true ? "" : v);
+      }
+    }
+    append(el, kids);
     return el;
   }
-
-  function setThumb(el, url, kind) {
-    const thumb = $(".thumb", el);
-    thumb.textContent = "";
-    if (url && kind === "image") {
-      const img = document.createElement("img");
-      img.src = url; img.alt = "";
-      thumb.appendChild(img);
-    } else if (url && kind === "video") {
-      const v = document.createElement("video");
-      v.src = url; v.muted = true; v.preload = "metadata"; v.playsInline = true;
-      v.addEventListener("mouseenter", () => v.play().catch(() => {}));
-      v.addEventListener("mouseleave", () => v.pause());
-      thumb.appendChild(v);
-    } else {
-      thumb.textContent = kind === "video" ? "▶ Video link" : kind === "image" ? "Image" : "🔗 Link";
+  function append(el, kids) {
+    for (const kid of kids.flat(Infinity)) {
+      if (kid == null || kid === false) continue;
+      el.appendChild(kid instanceof Node ? kid : document.createTextNode(String(kid)));
     }
+    return el;
   }
-
-  function bindRow(el, ref) {
-    attached.set(ref.id, { ref, el });
-    $(".progress", el).hidden = true;
-    const bits = [ref.kind === "link" ? "Web link" : ref.kind[0].toUpperCase() + ref.kind.slice(1)];
-    if (ref.source === "upload") bits.push(fmtSize(ref.size_bytes));
-    if (ref.url) bits.push(ref.url);
-    $(".ref-meta", el).textContent = bits.filter(Boolean).join(" · ");
-    const role = $(".role", el);
-    const notes = $(".notes", el);
-    role.value = ref.role; notes.value = ref.notes || "";
-    const save = () => patch(ref.id, { role: role.value, notes: notes.value });
-    role.addEventListener("change", save);
-    notes.addEventListener("change", save);
-    $(".remove", el).onclick = async () => {
-      el.remove();
-      attached.delete(ref.id);
-      await fetch(`/api/references/${ref.id}`, { method: "DELETE" }).catch(() => {});
-    };
+  const SVGNS = "http://www.w3.org/2000/svg";
+  function icon(name, cls = "i") {
+    const svg = document.createElementNS(SVGNS, "svg");
+    svg.setAttribute("class", cls);
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS(SVGNS, "use");
+    use.setAttribute("href", `#i-${name}`);
+    svg.appendChild(use);
+    return svg;
   }
-
-  async function patch(id, body) {
-    const res = await fetch(`/api/references/${id}`, {
-      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-    });
-    if (!res.ok) showError(refError, (await res.json().catch(() => ({}))).error || "Couldn't save changes.");
-  }
-
-  // -- uploads ----------------------------------------------------------------
-  function uploadFile(file) {
-    const kind = file.type.startsWith("video/") ? "video" : file.type.startsWith("image/") ? "image" : null;
-    const localUrl = kind ? URL.createObjectURL(file) : null;
-    const el = createRow(file.name || "Pasted image", localUrl, kind);
-    const progress = $(".progress", el);
-    const bar = $(".bar", progress);
-    progress.hidden = false;
-    $(".ref-meta", el).textContent = `Uploading… ${fmtSize(file.size)}`;
-    $(".ref-controls", el).hidden = true;
-    pendingUploads++;
-
-    const xhr = new XMLHttpRequest();
-    const params = new URLSearchParams({ filename: file.name || "pasted-image.png" });
-    xhr.open("POST", `/api/references/upload?${params}`);
-    xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) bar.style.width = `${(e.loaded / e.total) * 100}%`; };
-    const done = () => { pendingUploads--; };
-    xhr.onload = () => {
-      done();
-      let body = {};
-      try { body = JSON.parse(xhr.responseText); } catch (_) {}
-      if (xhr.status === 201) {
-        $(".ref-controls", el).hidden = false;
-        bindRow(el, body);
-      } else {
-        el.remove();
-        if (localUrl) URL.revokeObjectURL(localUrl);
-        showError(refError, `${file.name}: ${body.error || "upload failed."}`);
-      }
-    };
-    xhr.onerror = () => { done(); el.remove(); showError(refError, `${file.name}: upload failed (network error).`); };
-    $(".remove", el).onclick = () => { xhr.abort(); done(); el.remove(); };
-    xhr.send(file);
-  }
-
-  const handleFiles = (files) => {
-    showError(refError, "");
-    [...files].forEach(uploadFile);
+  const store = {
+    get(key, fallback = null) {
+      try { const v = localStorage.getItem(key); return v == null ? fallback : JSON.parse(v); } catch (_) { return fallback; }
+    },
+    set(key, value) {
+      try { if (value == null) localStorage.removeItem(key); else localStorage.setItem(key, JSON.stringify(value)); } catch (_) { /* private mode */ }
+    },
   };
 
-  dropzone.addEventListener("click", () => fileInput.click());
-  dropzone.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); }
-  });
-  fileInput.addEventListener("change", () => { handleFiles(fileInput.files); fileInput.value = ""; });
-  ["dragenter", "dragover"].forEach((t) => dropzone.addEventListener(t, (e) => {
-    e.preventDefault(); dropzone.classList.add("over");
-  }));
-  ["dragleave", "drop"].forEach((t) => dropzone.addEventListener(t, () => dropzone.classList.remove("over")));
-  dropzone.addEventListener("drop", (e) => {
-    e.preventDefault();
-    if (e.dataTransfer.files.length) return handleFiles(e.dataTransfer.files);
-    const url = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
-    if (url) addLink(url.split("\n")[0].trim());
-  });
-  document.addEventListener("paste", (e) => {
-    if (e.target.matches("textarea, input")) {
-      if (![...e.clipboardData.files].length) return;
-    }
-    const files = [...e.clipboardData.files];
-    if (files.length) { e.preventDefault(); handleFiles(files); }
-  });
-
-  // -- links ----------------------------------------------------------------
-  async function addLink(url) {
-    showError(refError, "");
-    if (!url) return;
-    const res = await fetch("/api/references/link", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) return showError(refError, body.error || "Couldn't add that link.");
-    const previewable = body.kind !== "link" && body.media_type;
-    const el = createRow(body.title, previewable ? body.url : null, body.kind);
-    bindRow(el, body);
-    $("#link-input").value = "";
+  class ApiError extends Error {
+    constructor(message, status) { super(message); this.status = status; }
   }
-  $("#add-link").addEventListener("click", () => addLink($("#link-input").value.trim()));
-  $("#link-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); addLink(e.target.value.trim()); }
-  });
-
-  // -- submit -----------------------------------------------------------------
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    showError(formError, "");
-    if (pendingUploads > 0) return showError(formError, "Please wait for uploads to finish.");
-    const btn = $("button[type=submit]", form);
-    btn.disabled = true;
+  async function api(method, path, body) {
+    let res;
     try {
-      const payload = {
-        output_type: form.output_type.value,
-        prompt: form.prompt.value,
-        aspect_ratio: form.aspect_ratio.value,
-        duration_seconds: form.output_type.value === "video_clip" ? Number(form.duration_seconds.value) : null,
-        reference_ids: [...attached.keys()],
-      };
-      const res = await fetch("/api/jobs", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      res = await fetch(path, {
+        method,
+        headers: body !== undefined ? { "Content-Type": "application/json" } : {},
+        body: body !== undefined ? JSON.stringify(body) : undefined,
       });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) return showError(formError, body.error || "Couldn't create the request.");
-      attached.clear();
-      refList.textContent = "";
-      form.prompt.value = "";
-      loadJobs();
-    } finally {
-      btn.disabled = false;
+    } catch (_) {
+      throw new ApiError("Can't reach the studio. Is it still running on this Mac?", 0);
     }
+    if (res.status === 204) return null;
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new ApiError((data && data.error) || `Something went wrong (${res.status}).`, res.status);
+    return data;
+  }
+  const isBusyError = (e) => e && e.status === 400 && /busy/i.test(e.message);
+
+  function fmtDuration(seconds) {
+    const s = Math.max(0, Math.round(seconds || 0));
+    if (s < 45) return "under a minute";
+    const m = Math.round(s / 60);
+    if (m < 60) return `${m} min`;
+    const hr = Math.floor(m / 60), rest = m % 60;
+    return rest ? `${hr} h ${rest} min` : `${hr} h`;
+  }
+  const timeLeft = (s) => (s < 45 ? "Less than a minute left" : `About ${fmtDuration(s)} left`);
+  function fmtAgo(iso) {
+    const t = Date.parse(iso);
+    if (!t) return "";
+    const s = Math.max(0, (Date.now() - t) / 1000);
+    if (s < 60) return "just now";
+    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+    if (s < 86400 * 7) return `${Math.floor(s / 86400)}d ago`;
+    return new Date(t).toLocaleDateString();
+  }
+  const fmtSize = (n) => n == null ? "" : n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`;
+  const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+  const arCss = (ar) => (ar || "16:9").replace(":", " / ");
+  const ACTIVE = new Set(["queued", "running"]);
+
+  // ---------------------------------------------------------------------------------------------
+  // app state
+  // ---------------------------------------------------------------------------------------------
+  const state = {
+    route: { name: "home" },
+    projects: null,          // summaries for home / my videos
+    projectsError: null,
+    project: null,           // full project for the open screen
+    projectError: null,
+    queue: { items: [], total_eta_seconds: 0, running: false },
+    models: null,            // /api/models
+    presets: null,
+    health: null,
+    live: "connecting",      // connecting | live | down
+  };
+  const hidden = new Set();    // candidates rejected in this session, waiting for their undo window
+  let view = null;             // current screen object {el, update(), destroy?()}
+
+  // ---------------------------------------------------------------------------------------------
+  // toasts
+  // ---------------------------------------------------------------------------------------------
+  function toast(message, { tone, action, onAction, timeout = 5000 } = {}) {
+    const el = h("div", { class: "toast", role: tone === "error" ? "alert" : "status", "data-tone": tone },
+      h("span", { class: "msg", text: message }));
+    let timer;
+    const close = () => { clearTimeout(timer); el.remove(); };
+    if (action) el.appendChild(h("button", { type: "button", text: action, onclick: () => { close(); onAction && onAction(); } }));
+    el.appendChild(h("button", { type: "button", "aria-label": "Dismiss", onclick: close }, icon("x")));
+    $("#toasts").appendChild(el);
+    timer = setTimeout(close, timeout);
+    return close;
+  }
+  const toastError = (e) => toast(e && e.message ? e.message : String(e), { tone: "error", timeout: 8000 });
+
+  // ---------------------------------------------------------------------------------------------
+  // top bar: theme, menu, connection
+  // ---------------------------------------------------------------------------------------------
+  function syncThemeButton() {
+    const dark = document.documentElement.dataset.theme !== "light";
+    const btn = $("#theme-toggle");
+    btn.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+    btn.replaceChildren(icon(dark ? "sun" : "moon"));
+  }
+  $("#theme-toggle").addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = next;
+    store.set("vs.theme", next);
+    syncThemeButton();
+  });
+  syncThemeButton();
+
+  const menuBtn = $("#menu-toggle");
+  const nav = $("#mainnav");
+  const setMenu = (open) => { nav.classList.toggle("open", open); menuBtn.setAttribute("aria-expanded", String(open)); };
+  menuBtn.addEventListener("click", () => setMenu(!nav.classList.contains("open")));
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") setMenu(false); });
+
+  function renderConn() {
+    const el = $("#conn");
+    const text = $(".conn-text", el);
+    const hl = state.health;
+    let st = "warn", label = "Connecting…", title = "";
+    if (state.live === "down") { st = "down"; label = "Reconnecting…"; title = "Lost the live connection to the studio. Retrying."; }
+    else if (hl) {
+      const c = hl.comfyui || {};
+      if (hl.mock_mode) { st = "ok"; label = "Demo mode"; title = "Placeholder images and clips, no ComfyUI needed."; }
+      else if (c.ok) { st = "ok"; label = "Local studio"; title = c.device ? `ComfyUI on ${c.device}` : "ComfyUI connected"; }
+      else { st = "down"; label = "Mac not connected"; title = c.error || "ComfyUI is not reachable."; }
+    }
+    el.dataset.state = st;
+    el.title = title;
+    text.textContent = label;
+  }
+
+  async function loadHealth() {
+    try { state.health = await api("GET", "/api/health"); } catch (_) { state.health = null; }
+    renderConn();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // live updates (SSE)
+  // ---------------------------------------------------------------------------------------------
+  let es = null, lastSeq = null, retryTimer = null, pollTimer = null;
+  function connectEvents() {
+    if (es) es.close();
+    const url = lastSeq != null ? `/api/events?after=${lastSeq}` : "/api/events";
+    es = new EventSource(url);
+    es.addEventListener("hello", (e) => {
+      const d = safeJson(e.data);
+      if (d && lastSeq == null) lastSeq = d.seq;
+      const wasDown = state.live === "down";
+      state.live = "live";
+      renderConn();
+      stopPolling();
+      if (wasDown) { refreshAll(); loadHealth(); }
+    });
+    es.addEventListener("change", (e) => {
+      const d = safeJson(e.data);
+      if (!d) return;
+      lastSeq = d.seq;
+      if (d.queue) state.queue = d.queue;
+      onChange(d.project_ids || []);
+    });
+    es.onerror = () => {
+      // Reconnect ourselves so we can pass ?after=<seq> and not miss anything.
+      es.close();
+      es = null;
+      if (state.live !== "down") { state.live = "down"; renderConn(); startPolling(); }
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(connectEvents, 3000);
+    };
+  }
+  const safeJson = (s) => { try { return JSON.parse(s); } catch (_) { return null; } };
+  function startPolling() {
+    stopPolling();
+    pollTimer = setInterval(() => refreshAll().catch(() => {}), 5000);
+  }
+  function stopPolling() { clearInterval(pollTimer); pollTimer = null; }
+
+  const changeTimers = new Map();
+  function onChange(ids) {
+    // Coalesce bursts of progress events into one fetch per project.
+    for (const pid of ids) {
+      if (changeTimers.has(pid)) continue;
+      changeTimers.set(pid, setTimeout(() => { changeTimers.delete(pid); projectChanged(pid); }, 250));
+    }
+    if (view && view.wantsList) scheduleListRefresh();
+    else if (ids.length) state.projects = null; // stale; refetch when needed
+    if (view && view.update) view.update();
+  }
+  let listTimer = null;
+  function scheduleListRefresh() {
+    if (listTimer) return;
+    listTimer = setTimeout(() => { listTimer = null; loadProjects(); }, 400);
+  }
+
+  async function projectChanged(pid) {
+    const open = state.project && state.project.id === pid;
+    if (!open && !Steps.has(pid)) return;
+    try {
+      const p = await api("GET", `/api/projects/${pid}`);
+      if (state.project && state.project.id === pid) { state.project = p; state.projectError = null; }
+      Runner.tick(p);
+      Notifier.check(p);
+      if (view && view.update) view.update();
+    } catch (e) {
+      if (e.status === 404 && state.project && state.project.id === pid) {
+        state.project = null; state.projectError = "This video was deleted.";
+        if (view && view.update) view.update();
+      }
+    }
+  }
+
+  async function refreshAll() {
+    const jobs = [api("GET", "/api/queue").then((q) => { state.queue = q; }).catch(() => {})];
+    if (state.project) jobs.push(projectChanged(state.project.id));
+    if (view && view.wantsList) jobs.push(loadProjects());
+    await Promise.all(jobs);
+    if (view && view.update) view.update();
+  }
+
+  async function loadProjects() {
+    try { state.projects = await api("GET", "/api/projects"); state.projectsError = null; }
+    catch (e) { state.projectsError = e.message; }
+    if (view && view.update) view.update();
+  }
+  async function loadModels() {
+    if (state.models) return state.models;
+    try { state.models = await api("GET", "/api/models"); } catch (_) { state.models = null; }
+    return state.models;
+  }
+  function modelInfo(id) {
+    const m = state.models;
+    if (!m) return null;
+    for (const k of ["image", "video", "upscale"]) {
+      const hit = (m[k] || []).find((x) => x.id === id);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const modelName = (id) => id === "upload" ? "Your photo" : ((modelInfo(id) || {}).name || id);
+  const modelEta = (id) => { const m = modelInfo(id); return m ? (m.avg_seconds || m.est_seconds || 60) : 60; };
+
+  // ---------------------------------------------------------------------------------------------
+  // per-project step list (persisted) + runner
+  // ---------------------------------------------------------------------------------------------
+  const Steps = {
+    key: (pid) => `vs.steps.${pid}`,
+    list(pid) { return store.get(this.key(pid), []); },
+    has(pid) { return this.list(pid).length > 0; },
+    add(pid, steps) { this.save(pid, this.list(pid).concat(steps)); },
+    save(pid, steps) { store.set(this.key(pid), steps.length ? steps : null); },
+    shift(pid) { const s = this.list(pid); s.shift(); this.save(pid, s); },
+    count(pid, type) { return this.list(pid).filter((s) => s.t === type).length; },
+  };
+
+  const Runner = {
+    running: new Set(),
+    bootstrapping: new Set(),
+    async tick(p) {
+      if (!p || p.busy || this.running.has(p.id)) return;
+      const steps = Steps.list(p.id);
+      const shot = p.shots && p.shots[0];
+      if (!steps.length) { if (shot) this.reconcile(p, shot); return; }
+      this.running.add(p.id);
+      const step = steps[0];
+      try {
+        if (step.t === "clips") {
+          const img = shot && shot.images.find((c) => c.id === step.image);
+          if (img && img.status === "done") {
+            if (shot.chosen_image_id !== img.id) await api("POST", `/api/projects/${p.id}/candidates/${img.id}/select`);
+            await api("POST", `/api/projects/${p.id}/shots/${shot.id}/videos`, {});
+          }
+        } else if (step.t === "feedback") {
+          const c = shot && [...shot.images, ...shot.videos].find((x) => x.id === step.cid);
+          if (c) await api("POST", `/api/projects/${p.id}/candidates/${c.id}/regenerate`, { feedback: step.text });
+        }
+        Steps.shift(p.id);
+      } catch (e) {
+        if (!isBusyError(e)) { Steps.shift(p.id); toastError(e); }
+      } finally {
+        this.running.delete(p.id);
+      }
+      // The director usually goes busy now; the next change event continues. If it didn't, keep going.
+      const fresh = await api("GET", `/api/projects/${p.id}`).catch(() => null);
+      if (fresh) {
+        if (state.project && state.project.id === fresh.id) state.project = fresh;
+        if (view && view.update) view.update();
+        if (!fresh.busy && Steps.has(fresh.id)) setTimeout(() => this.tick(fresh), 300);
+      }
+    },
+    // Keep the shot's picked clip consistent with the approved clips (one chosen clip per shot on main).
+    async reconcile(p, shot) {
+      if (shot.chosen_video_id || this.running.has(p.id)) return;
+      const approved = shot.videos.filter((v) => v.favorite && v.status === "done" && !hidden.has(v.id));
+      if (!approved.length) return;
+      this.running.add(p.id);
+      try { await pickClip(p, shot, approved[approved.length - 1]); } catch (_) { /* next tick */ }
+      finally { this.running.delete(p.id); }
+    },
+    // A new project needs a concept with the description as its shot, then an image round.
+    async bootstrap(p) {
+      if (!p || p.busy || this.bootstrapping.has(p.id)) return;
+      if (isErrorFresh(p)) return;
+      this.bootstrapping.add(p.id);
+      try {
+        let cur = p;
+        if (!cur.concept_id) {
+          if (!cur.concepts.length) {
+            const desc = cur.brief.description || cur.brief.product || cur.name;
+            cur = await api("POST", `/api/projects/${cur.id}/concepts/custom`, {
+              title: cur.name, logline: desc, shots: [{ description: desc, camera: "" }],
+            });
+          }
+          const concept = cur.concepts[cur.concepts.length - 1];
+          cur = await api("POST", `/api/projects/${cur.id}/concepts/${concept.id}/select`);
+        }
+        const shot = cur.shots[0];
+        if (shot && !shot.images.length && !Object.keys(shot.image_prompts || {}).length && !cur.busy) {
+          cur = await api("POST", `/api/projects/${cur.id}/shots/${shot.id}/images`, {});
+        }
+        if (state.project && state.project.id === cur.id) state.project = cur;
+        if (view && view.update) view.update();
+      } catch (e) {
+        if (!isBusyError(e)) toastError(e);
+      } finally {
+        this.bootstrapping.delete(p.id);
+      }
+    },
+  };
+
+  async function pickClip(p, shot, clip) {
+    if (clip.source_image_id && shot.chosen_image_id !== clip.source_image_id) {
+      await api("POST", `/api/projects/${p.id}/candidates/${clip.source_image_id}/select`);
+    }
+    return api("POST", `/api/projects/${p.id}/candidates/${clip.id}/select`);
+  }
+
+  // Director errors stay on the project until the next director call; only show ones newer than the
+  // user's last dismissal and newer than the work that came after them.
+  function isErrorFresh(p) {
+    const err = p.last_error;
+    if (!err) return false;
+    const dismissed = store.get(`vs.dismissed.${p.id}`);
+    if (dismissed && dismissed >= err.at) return false;
+    const shot = p.shots && p.shots[0];
+    if (shot) {
+      const newest = [...shot.images, ...shot.videos].reduce((m, c) => (c.created_at > m ? c.created_at : m), "");
+      if (newest && newest > err.at) return false;
+    }
+    return true;
+  }
+  const dismissError = (p) => store.set(`vs.dismissed.${p.id}`, p.last_error && p.last_error.at);
+
+  // ---------------------------------------------------------------------------------------------
+  // notifications when clips are ready
+  // ---------------------------------------------------------------------------------------------
+  const Notifier = {
+    wasActive: new Map(),
+    enabled() { return store.get("vs.notify", false) && "Notification" in window && Notification.permission === "granted"; },
+    check(p) {
+      const shot = p.shots && p.shots[0];
+      if (!shot) return;
+      const active = shot.videos.some((v) => ACTIVE.has(v.status)) || (p.busy && p.busy.action === "video_prompts") || Steps.count(p.id, "clips") > 0;
+      const before = this.wasActive.get(p.id);
+      this.wasActive.set(p.id, active);
+      if (before && !active && this.enabled() && shot.videos.some((v) => v.status === "done")) {
+        try { new Notification("Example clips are ready", { body: `${p.name}: compare the movement and approve a take.` }); } catch (_) { /* ignore */ }
+      }
+    },
+  };
+
+  // ---------------------------------------------------------------------------------------------
+  // routing
+  // ---------------------------------------------------------------------------------------------
+  function parseRoute() {
+    const path = location.pathname.replace(/\/+$/, "") || "/";
+    let m;
+    if ((m = path.match(/^\/v\/([\w-]+)\/(images|clips)$/))) return { name: m[2], pid: m[1] };
+    if ((m = path.match(/^\/v\/([\w-]+)$/))) return { name: "project", pid: m[1] };
+    if (path === "/videos") return { name: "videos" };
+    return { name: "home" };
+  }
+  function go(path, { replace = false } = {}) {
+    if (path !== location.pathname) history[replace ? "replaceState" : "pushState"]({}, "", path);
+    onRoute();
+  }
+  window.addEventListener("popstate", onRoute);
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest("a[data-link]");
+    if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    setMenu(false);
+    go(a.getAttribute("href"));
   });
 
-  // -- job list ---------------------------------------------------------------
-  async function loadJobs() {
-    const list = $("#job-list");
-    const jobs = await fetch("/api/jobs").then((r) => r.json()).catch(() => []);
-    list.textContent = "";
-    if (!jobs.length) {
-      list.innerHTML = '<li class="muted">No requests yet.</li>';
+  function stepFor(p) {
+    const shot = p.shots && p.shots[0];
+    const hasClips = shot && shot.videos.some((v) => v.status !== "cancelled");
+    const waitingClips = Steps.count(p.id, "clips") > 0 || (p.busy && p.busy.action === "video_prompts");
+    return hasClips || waitingClips ? "clips" : "images";
+  }
+
+  async function onRoute() {
+    const route = parseRoute();
+    const prevPid = state.route.pid;
+    state.route = route;
+    document.querySelectorAll("[data-nav]").forEach((a) => {
+      const on = (a.dataset.nav === "create" && route.name === "home") || (a.dataset.nav === "videos" && route.name === "videos");
+      if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+    });
+    if (route.pid) {
+      if (route.pid !== prevPid || !state.project || state.project.id !== route.pid) {
+        state.project = null; state.projectError = null;
+      }
+    }
+    if (route.name === "project") {
+      mount(loadingView());
+      const p = await loadProject(route.pid);
+      if (p) go(`/v/${p.id}/${stepFor(p)}`, { replace: true });
+      else mount(projectErrorView());
       return;
     }
-    for (const job of jobs) {
-      const li = document.createElement("li");
-      li.className = "job";
-      const head = document.createElement("div");
-      const what = job.output_type === "video_clip" ? `Video clip · ${job.duration_seconds}s` : "Image";
-      head.innerHTML = "<strong></strong> <span class='muted small'></span>";
-      head.querySelector("strong").textContent = `${what} · ${job.aspect_ratio}`;
-      head.querySelector("span").textContent = `${job.status} · ${new Date(job.created_at).toLocaleString()}`;
-      li.appendChild(head);
-      if (job.prompt) {
-        const p = document.createElement("div");
-        p.textContent = job.prompt;
-        li.appendChild(p);
-      }
-      if (job.references.length) {
-        const chips = document.createElement("div");
-        chips.className = "chips";
-        for (const r of job.references) {
-          const c = document.createElement("span");
-          c.className = "chip";
-          c.textContent = `${r.role}: ${r.title}`;
-          c.title = r.notes || r.url || "";
-          chips.appendChild(c);
-        }
-        li.appendChild(chips);
-      }
-      list.appendChild(li);
+    if (route.name === "home") mount(homeView());
+    else if (route.name === "videos") mount(videosView());
+    else if (route.name === "images") mount(imagesView(route.pid));
+    else if (route.name === "clips") mount(clipsView(route.pid));
+    if (route.pid && !state.project) loadProject(route.pid).then(() => view && view.update && view.update());
+  }
+
+  async function loadProject(pid) {
+    try {
+      const [p] = await Promise.all([api("GET", `/api/projects/${pid}`), loadModels(),
+        api("GET", "/api/queue").then((q) => { state.queue = q; }).catch(() => {})]);
+      state.project = p; state.projectError = null;
+      Runner.tick(p);
+      return p;
+    } catch (e) {
+      state.projectError = e.status === 404 ? "We couldn't find that video. It may have been deleted." : e.message;
+      return null;
     }
   }
-  loadJobs();
+
+  function mount(v) {
+    if (view && view.destroy) view.destroy();
+    view = v;
+    const main = $("#main");
+    main.replaceChildren(v.el);
+    if (v.title) document.title = `${v.title} · Video Studio`;
+    if (v.update) v.update();
+    window.scrollTo(0, 0);
+  }
+
+  function loadingView() {
+    return { el: h("div", { class: "center-state" }, h("span", { class: "spinner", "aria-hidden": "true" }), h("p", { class: "muted", text: "Opening your video…" })) };
+  }
+  function projectErrorView() {
+    return {
+      el: h("div", { class: "center-state" }, icon("alert"), h("h2", { text: "Video not found" }),
+        h("p", { class: "muted", text: state.projectError || "Something went wrong." }),
+        h("a", { class: "btn", href: "/", "data-link": true }, icon("back"), "Back to my videos")),
+    };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Home: composer + saved videos
+  // ---------------------------------------------------------------------------------------------
+  let composer = null; // persists across navigation so a half-written idea and its uploads are kept
+
+  function getComposer() {
+    if (composer) return composer;
+    const draft = store.get("vs.draft", {}) || {};
+    const refs = new Map();       // id -> reference
+    let pending = 0;
+
+    const desc = h("textarea", { class: "textarea", id: "desc", name: "description", rows: 5, maxlength: 2000,
+      placeholder: "Describe the subject, setting and movement…", required: true });
+    desc.value = draft.description || "";
+
+    const aspects = (state.presets && state.presets.aspect_ratios) || ["16:9", "9:16", "1:1", "4:5"];
+    const shape = h("span", { class: "shape" });
+    const aspect = h("select", { class: "select", id: "aspect", name: "aspect_ratio" },
+      aspects.map((a) => h("option", { value: a, text: a })));
+    aspect.value = aspects.includes(draft.aspect_ratio) ? draft.aspect_ratio : "16:9";
+    const syncShape = () => {
+      const [w, hh] = aspect.value.split(":").map(Number);
+      const scale = 20 / Math.max(w, hh);
+      shape.style.width = `${Math.round(w * scale * 1.2)}px`;
+      shape.style.height = `${Math.round(hh * scale)}px`;
+    };
+    syncShape();
+
+    let duration = Number(draft.duration_seconds) || 15;
+    const durOut = h("output", { id: "duration", "aria-live": "polite" });
+    const minus = h("button", { type: "button", "aria-label": "Shorter" }, icon("minus"));
+    const plus = h("button", { type: "button", "aria-label": "Longer" }, icon("plus"));
+    const syncDur = () => {
+      durOut.textContent = `${duration} s`;
+      minus.disabled = duration <= 5; plus.disabled = duration >= 60;
+    };
+    minus.onclick = () => { duration = Math.max(5, duration - 5); syncDur(); saveDraft(); };
+    plus.onclick = () => { duration = Math.min(60, duration + 5); syncDur(); saveDraft(); };
+    syncDur();
+
+    const fileInput = h("input", { type: "file", accept: "image/*,video/*", multiple: true, hidden: true });
+    const dropzone = h("div", { class: "dropzone", tabindex: "0", role: "button", "aria-label": "Add reference images or videos: drop files, paste, or browse" },
+      icon("upload"),
+      h("strong", null, "Drop files here or ", h("span", { class: "browse", text: "browse" })),
+      h("span", { class: "small", text: "Images up to 25 MB · Videos up to 500 MB · or paste" }));
+    const linkInput = h("input", { class: "input", type: "url", placeholder: "Paste a reference URL", "aria-label": "Reference link (image, video, YouTube, Vimeo or web page)" });
+    const addLinkBtn = h("button", { type: "button", class: "btn", text: "Add link" });
+    const refError = h("p", { class: "error-text", role: "alert" });
+    const refList = h("ul", { class: "refs", "aria-label": "References" });
+    const formError = h("p", { class: "error-text", role: "alert" });
+    const submit = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Make images", icon("arrow"));
+
+    const form = h("form", { class: "composer", novalidate: true },
+      h("h1", { text: "New video" }),
+      h("div", { class: "field" }, h("label", { class: "label", for: "desc", text: "Description" }), desc),
+      h("div", { class: "row-2" },
+        h("div", { class: "field" }, h("label", { class: "label", for: "aspect", text: "Aspect ratio" }),
+          h("div", { class: "select-wrap" }, shape, aspect, icon("down", "i chev"))),
+        h("div", { class: "field" }, h("span", { class: "label", id: "dur-label", text: "Duration" }),
+          h("div", { class: "stepper", role: "group", "aria-labelledby": "dur-label" }, minus, durOut, plus))),
+      h("div", { class: "field" },
+        h("span", { class: "label" }, "References", h("span", { class: "muted", text: "Optional" })),
+        dropzone, fileInput,
+        h("div", { class: "link-row" }, h("div", { class: "input-icon" }, icon("link"), linkInput), addLinkBtn),
+        refError, refList),
+      formError,
+      submit);
+
+    const showErr = (el, msg) => { el.textContent = msg || ""; };
+    function saveDraft() {
+      store.set("vs.draft", { description: desc.value, aspect_ratio: aspect.value, duration_seconds: duration, reference_ids: [...refs.keys()] });
+    }
+    desc.addEventListener("input", () => { saveDraft(); if (desc.value.trim()) showErr(formError, ""); });
+    aspect.addEventListener("change", () => { syncShape(); saveDraft(); });
+
+    // -- reference rows (kept from the first version: drag, paste, browse, links) --
+    function thumbFor(url, kind) {
+      if (url && kind === "image") return h("img", { src: url, alt: "" });
+      if (url && kind === "video") {
+        const v = h("video", { src: url, preload: "metadata" });
+        v.muted = true; v.playsInline = true;
+        v.addEventListener("mouseenter", () => v.play().catch(() => {}));
+        v.addEventListener("mouseleave", () => v.pause());
+        return v;
+      }
+      return icon(kind === "video" ? "camera" : kind === "image" ? "image" : "link");
+    }
+    function row(title, url, kind) {
+      const el = h("li", { class: "ref" },
+        h("div", { class: "ref-thumb" }, thumbFor(url, kind)),
+        h("div", { class: "ref-body" }, h("div", { class: "ref-title", text: title }), h("div", { class: "ref-meta" }),
+          h("div", { class: "bar", hidden: true }, h("span")), h("div", { class: "ref-controls", hidden: true })),
+        h("button", { type: "button", class: "icon-btn remove", "aria-label": `Remove ${title}` }, icon("x")));
+      refList.appendChild(el);
+      return el;
+    }
+    const ROLES = [["general", "General reference"], ["subject", "Subject / product"], ["style", "Style / look"],
+      ["composition", "Composition / framing"], ["motion", "Motion / camera move"]];
+    function bind(el, ref) {
+      refs.set(ref.id, ref);
+      saveDraft();
+      $(".bar", el).hidden = true;
+      const bits = [ref.kind === "link" ? "Web link" : ref.kind === "video" ? "Video" : "Image"];
+      if (ref.source === "upload") bits.push(fmtSize(ref.size_bytes));
+      if (ref.url) bits.push(ref.url);
+      $(".ref-meta", el).textContent = bits.filter(Boolean).join(" · ");
+      const role = h("select", { "aria-label": `How to use ${ref.title}` }, ROLES.map(([v, t]) => h("option", { value: v, text: `Use as: ${t}` })));
+      role.value = ROLES.some(([v]) => v === ref.role) ? ref.role : "general";
+      const notes = h("input", { type: "text", placeholder: "Notes, e.g. match this lighting", "aria-label": `Notes for ${ref.title}` });
+      notes.value = ref.notes || "";
+      const save = async () => {
+        try { Object.assign(ref, await api("PATCH", `/api/references/${ref.id}`, { role: role.value, notes: notes.value })); }
+        catch (e) { showErr(refError, e.message); }
+      };
+      role.addEventListener("change", save);
+      notes.addEventListener("change", save);
+      const controls = $(".ref-controls", el);
+      controls.replaceChildren(role, notes);
+      controls.hidden = false;
+      $(".remove", el).onclick = async () => {
+        el.remove(); refs.delete(ref.id); saveDraft();
+        await api("DELETE", `/api/references/${ref.id}`).catch(() => {});
+      };
+    }
+    function upload(file) {
+      const kind = file.type.startsWith("video/") ? "video" : file.type.startsWith("image/") ? "image" : null;
+      const local = kind ? URL.createObjectURL(file) : null;
+      const name = file.name || "Pasted image";
+      const el = row(name, local, kind);
+      const bar = $(".bar", el);
+      bar.hidden = false;
+      $(".ref-meta", el).textContent = `Uploading… ${fmtSize(file.size)}`;
+      pending++;
+      const xhr = new XMLHttpRequest();
+      const params = new URLSearchParams({ filename: file.name || "pasted-image.png" });
+      xhr.open("POST", `/api/references/upload?${params}`);
+      xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable) $("span", bar).style.width = `${(e.loaded / e.total) * 100}%`; };
+      const done = () => { pending = Math.max(0, pending - 1); };
+      xhr.onload = () => {
+        done();
+        const body = safeJson(xhr.responseText) || {};
+        if (xhr.status === 201) bind(el, body);
+        else { el.remove(); if (local) URL.revokeObjectURL(local); showErr(refError, `${name}: ${body.error || "upload failed."}`); }
+      };
+      xhr.onerror = () => { done(); el.remove(); showErr(refError, `${name}: upload failed (network error).`); };
+      $(".remove", el).onclick = () => { xhr.abort(); done(); el.remove(); };
+      xhr.send(file);
+    }
+    const handleFiles = (files) => { showErr(refError, ""); [...files].forEach(upload); };
+    async function addLink(url) {
+      showErr(refError, "");
+      if (!url) return showErr(refError, "Paste a link first.");
+      addLinkBtn.disabled = true;
+      try {
+        const ref = await api("POST", "/api/references/link", { url });
+        const previewable = ref.kind !== "link" && ref.media_type;
+        bind(row(ref.title, previewable ? ref.url : null, ref.kind), ref);
+        linkInput.value = "";
+      } catch (e) { showErr(refError, e.message || "Couldn't add that link."); }
+      finally { addLinkBtn.disabled = false; }
+    }
+    dropzone.addEventListener("click", () => fileInput.click());
+    dropzone.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); } });
+    fileInput.addEventListener("change", () => { handleFiles(fileInput.files); fileInput.value = ""; });
+    ["dragenter", "dragover"].forEach((t) => dropzone.addEventListener(t, (e) => { e.preventDefault(); dropzone.classList.add("over"); }));
+    ["dragleave", "drop"].forEach((t) => dropzone.addEventListener(t, () => dropzone.classList.remove("over")));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      if (e.dataTransfer.files.length) return handleFiles(e.dataTransfer.files);
+      const url = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
+      if (url) addLink(url.split("\n")[0].trim());
+    });
+    addLinkBtn.addEventListener("click", () => addLink(linkInput.value.trim()));
+    linkInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addLink(linkInput.value.trim()); } });
+    // Paste anywhere on the home screen (images from the clipboard become references).
+    document.addEventListener("paste", (e) => {
+      if (!form.isConnected) return;
+      const files = [...((e.clipboardData && e.clipboardData.files) || [])];
+      if (files.length) { e.preventDefault(); handleFiles(files); }
+    });
+
+    // Restore references attached to the draft before a reload.
+    if (Array.isArray(draft.reference_ids) && draft.reference_ids.length) {
+      api("GET", "/api/references").then((all) => {
+        const wanted = new Set(draft.reference_ids);
+        all.filter((r) => wanted.has(r.id)).reverse().forEach((r) => {
+          const previewable = r.kind !== "link" && (r.file_url || r.media_type);
+          bind(row(r.title, previewable ? (r.file_url || r.url) : null, r.kind), r);
+        });
+      }).catch(() => {});
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showErr(formError, "");
+      const text = desc.value.trim();
+      if (!text) { showErr(formError, "Describe the video first: the subject, the setting and how it moves."); desc.focus(); return; }
+      if (pending > 0) return showErr(formError, "Please wait for the uploads to finish.");
+      submit.disabled = true;
+      submit.replaceChildren(h("span", { class: "spinner", "aria-hidden": "true" }), "Starting…");
+      try {
+        const name = nameFrom(text);
+        const brief = { description: text, aspect_ratio: aspect.value, duration_seconds: duration, reference_ids: [...refs.keys()] };
+        if (name.short) brief.product = name.text;
+        let p = await api("POST", "/api/projects", { name: name.text, brief });
+        state.project = p;
+        go(`/v/${p.id}/images`);
+        Runner.bootstrap(p);
+        // Clear the composer for the next idea.
+        desc.value = ""; refs.clear(); refList.replaceChildren(); store.set("vs.draft", null);
+        state.projects = null;
+      } catch (err) {
+        showErr(formError, err.message);
+      } finally {
+        submit.disabled = false;
+        submit.replaceChildren("Make images", icon("arrow"));
+      }
+    });
+
+    composer = { el: form };
+    return composer;
+  }
+
+  function nameFrom(text) {
+    const first = (text.match(/^[^\n.!?]*/) || [""])[0].trim();
+    if (first.length && first.length <= 48) return { text: first, short: true };
+    const words = text.split(/\s+/).slice(0, 6).join(" ");
+    return { text: words.length > 48 ? words.slice(0, 47) + "…" : words + "…", short: false };
+  }
+
+  const STAGE_CHIP = {
+    brief: ["Starting", null], concepts: ["Starting", null], images_needed: ["Starting", null],
+    generating_images: ["Making images", null], pick_image: ["Images ready", "next"],
+    videos_needed: ["Images approved", null], generating_videos: ["Making clips", null],
+    pick_video: ["Clips ready", "next"], done: ["Clip approved", "done"], finish: ["Clip approved", "done"],
+  };
+
+  function videoCard(s) {
+    const [label, tone] = STAGE_CHIP[s.stage] || [s.stage, null];
+    const chipIcon = /clip/i.test(label) ? "camera" : "image";
+    return h("a", { class: "video-card", href: `/v/${s.id}`, "data-link": true, "aria-label": `${s.name}, ${label}` },
+      h("div", { class: "thumb" },
+        s.thumbnail_url ? h("img", { src: s.thumbnail_url, alt: "", loading: "lazy" })
+          : h("div", { class: "placeholder skeleton" }, icon("image")),
+        h("span", { class: "chip", "data-tone": tone }, tone === "done" ? icon("check") : icon(chipIcon), s.busy ? "Director working" : label)),
+      h("div", { class: "meta" }, h("span", { class: "name", text: s.name }), h("time", { class: "when", datetime: s.updated_at, text: fmtAgo(s.updated_at) })));
+  }
+
+  function emptyArt() {
+    const wrap = h("div");
+    // Static, trusted markup (the film-frames illustration from the approved empty state).
+    wrap.innerHTML = `<svg class="art" viewBox="0 0 260 190" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="6" stroke-linejoin="round">
+      <g transform="rotate(12 190 110)"><rect x="140" y="58" width="96" height="100" rx="10"/><g fill="currentColor" stroke="none">
+      <rect x="154" y="68" width="11" height="9" rx="2"/><rect x="178" y="68" width="11" height="9" rx="2"/><rect x="202" y="68" width="11" height="9" rx="2"/>
+      <rect x="154" y="139" width="11" height="9" rx="2"/><rect x="178" y="139" width="11" height="9" rx="2"/><rect x="202" y="139" width="11" height="9" rx="2"/></g></g>
+      <g transform="rotate(-8 100 110)"><rect x="30" y="50" width="150" height="116" rx="12" fill="var(--canvas)"/><g fill="currentColor" stroke="none">
+      <rect x="46" y="60" width="14" height="10" rx="2"/><rect x="72" y="60" width="14" height="10" rx="2"/><rect x="98" y="60" width="14" height="10" rx="2"/><rect x="124" y="60" width="14" height="10" rx="2"/><rect x="150" y="60" width="14" height="10" rx="2"/>
+      <rect x="46" y="146" width="14" height="10" rx="2"/><rect x="72" y="146" width="14" height="10" rx="2"/><rect x="98" y="146" width="14" height="10" rx="2"/><rect x="124" y="146" width="14" height="10" rx="2"/><rect x="150" y="146" width="14" height="10" rx="2"/></g>
+      <path d="M92 86l34 22-34 22z" fill="#FFDE59" stroke="#FFDE59"/></g>
+      <path d="M205 14l-8 22M228 26l-20 14M236 52l-24 2" stroke="#FFDE59" stroke-linecap="round"/></svg>`;
+    return wrap.firstElementChild;
+  }
+
+  function emptyState() {
+    return h("div", { class: "empty" }, emptyArt(),
+      h("h2", { text: "No saved videos yet" }),
+      h("p", { class: "muted", text: "Start with a description or a reference." }),
+      h("ol", { class: "steps" },
+        h("li", null, h("span", { class: "n", text: "1" }), "Pick your favourite images"),
+        h("li", null, h("span", { class: "n", text: "2" }), "Try 3-second clips"),
+        h("li", null, h("span", { class: "n", text: "3" }), "Approve the theme and make your video")));
+  }
+
+  function savedList(limit) {
+    const box = h("div");
+    const update = () => {
+      if (state.projectsError && !state.projects) {
+        box.replaceChildren(h("div", { class: "notice", role: "alert" }, icon("alert"),
+          h("div", null, h("strong", { text: "Couldn't load your saved videos." }), h("p", { class: "muted", text: state.projectsError }),
+            h("div", { class: "actions" }, h("button", { type: "button", class: "btn", text: "Try again", onclick: loadProjects })))));
+        return;
+      }
+      if (!state.projects) {
+        box.replaceChildren(h("div", { class: "video-grid", "aria-busy": "true" },
+          [0, 1, 2, 3].map(() => h("div", { class: "video-card" }, h("div", { class: "thumb skeleton" }), h("div", { class: "meta" }, h("span", { class: "name muted", text: "Loading…" }))))));
+        return;
+      }
+      if (!state.projects.length) { box.replaceChildren(emptyState()); return; }
+      const items = limit ? state.projects.slice(0, limit) : state.projects;
+      box.replaceChildren(h("div", { class: "video-grid" }, items.map(videoCard)));
+    };
+    return { el: box, update };
+  }
+
+  function homeView() {
+    const c = getComposer();
+    const list = savedList(6);
+    const viewAll = h("a", { class: "text-link", href: "/videos", "data-link": true }, "View all", icon("arrow"));
+    const el = h("div", { class: "home" }, c.el,
+      h("section", { class: "saved", "aria-labelledby": "saved-h" },
+        h("div", { class: "saved-head" }, h("h1", { id: "saved-h", text: "Saved videos" }), viewAll), list.el));
+    if (!state.projects) loadProjects();
+    return {
+      el, title: "New video", wantsList: true,
+      update() { viewAll.hidden = !(state.projects && state.projects.length > 6); list.update(); },
+    };
+  }
+
+  function videosView() {
+    const list = savedList(0);
+    const el = h("section", { class: "saved", style: { paddingLeft: "0" } },
+      h("div", { class: "saved-head" }, h("h1", { text: "My videos" }),
+        h("a", { class: "text-link", href: "/", "data-link": true }, icon("plus"), "New video")), list.el);
+    if (!state.projects) loadProjects();
+    return { el, title: "My videos", wantsList: true, update: list.update };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // project screens: shared pieces
+  // ---------------------------------------------------------------------------------------------
+  const STEPS = [["images", "Images"], ["clips", "Example clips"], ["theme", "Theme"], ["making", "Making"], ["finish", "Finish"]];
+
+  function projectHeader(pid, current) {
+    const title = h("span", { text: (state.project && state.project.name) || "Loading…" });
+    const back = h("a", { class: "back", href: "/", "data-link": true, "aria-label": "Back to saved videos" }, icon("back"), title);
+    const ol = h("ol");
+    const navEl = h("nav", { class: "steps-nav", "aria-label": "Steps" }, ol);
+    const count = h("span", { class: "step-count" });
+    const el = h("div", { class: "proj-head" }, back, navEl, count);
+    const update = () => {
+      const p = state.project;
+      title.textContent = p ? p.name : "Loading…";
+      const shot = p && p.shots && p.shots[0];
+      const clipsOpen = p && stepFor(p) === "clips";
+      const imagesDone = shot && shot.images.some((c) => c.favorite) && clipsOpen;
+      const clipsDone = shot && !!shot.chosen_video_id && shot.videos.some((v) => v.favorite);
+      const idx = STEPS.findIndex(([k]) => k === current);
+      count.textContent = `Step ${idx + 1} of ${STEPS.length}`;
+      ol.replaceChildren(...STEPS.map(([key, label], i) => {
+        const done = (key === "images" && imagesDone) || (key === "clips" && clipsDone);
+        const inner = [done ? icon("check") : null, h("span", { class: "num", text: String(i + 1) }), label];
+        let node;
+        if (key === current) node = h("span", { class: "step", "aria-current": "step" }, inner);
+        else if (key === "images" || (key === "clips" && clipsOpen)) node = h("a", { class: "step", href: `/v/${pid}/${key}`, "data-link": true }, inner);
+        else node = h("span", { class: "step", "data-state": "soon", title: key === "clips" ? "Approve an image first" : "Coming in the next part of the studio" }, inner);
+        return h("li", null, node);
+      }));
+    };
+    return { el, update };
+  }
+
+  function queueFor(pid) {
+    const items = (state.queue && state.queue.items) || [];
+    const mine = new Map();
+    let ahead = 0, aheadSeconds = 0, lastFinish = 0;
+    let seenMine = false;
+    for (const it of items) {
+      if (it.project_id === pid) {
+        mine.set(it.candidate_id, it);
+        seenMine = true;
+        lastFinish = Math.max(lastFinish, it.finishes_in_seconds || 0);
+      } else if (!seenMine) {
+        ahead++; aheadSeconds = it.finishes_in_seconds || aheadSeconds;
+      }
+    }
+    return { mine, ahead, aheadSeconds, lastFinish };
+  }
+
+  function openLightbox(c, caption) {
+    const dlg = $("#lightbox");
+    const body = $(".lightbox-body", dlg);
+    let media;
+    if (c.media_type && c.media_type.startsWith("video/")) {
+      media = h("video", { src: c.file_url, controls: true, loop: true, autoplay: true, playsinline: true });
+      media.muted = true;
+    } else media = h("img", { src: c.file_url, alt: caption || "" });
+    body.replaceChildren(media);
+    $(".lightbox-caption", dlg).textContent = caption || "";
+    dlg.addEventListener("close", () => body.replaceChildren(), { once: true });
+    if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", "");
+  }
+
+  // Candidate card, updated in place so playing clips and typed text survive live updates.
+  function candidateCard(kind, handlers) {
+    const mediaBox = h("div", { class: "media" });
+    const tick = h("span", { class: "tick", "aria-hidden": "true" }, icon("check"));
+    const title = h("span", { class: "title" });
+    const by = h("span", { class: "by" });
+    const note = h("p", { class: "note" });
+    const actions = h("div", { class: "actions" });
+    const askBox = h("div", { class: "ask", hidden: true });
+    const el = h("article", { class: "cand" }, mediaBox, h("div", { class: "meta" }, title, by), note, actions, askBox);
+    let shownKey = null, c = null, mediaEl = null, overlay = null, playerParts = null;
+
+    function setMedia(cand) {
+      const key = `${cand.status}|${cand.file_url}`;
+      if (key === shownKey) return;
+      shownKey = key;
+      mediaBox.replaceChildren();
+      mediaEl = null; playerParts = null;
+      if (cand.file_url && cand.status === "done") {
+        if (cand.media_type && cand.media_type.startsWith("video/")) {
+          const v = h("video", { src: cand.file_url, loop: true, autoplay: true, playsinline: true, preload: "auto" });
+          v.muted = true;
+          mediaEl = v;
+          mediaBox.appendChild(v);
+          mediaBox.appendChild(player(v));
+        } else {
+          mediaEl = h("img", { src: cand.file_url, alt: `${kind === "video" ? "Clip" : "Image"} from ${modelName(cand.model_id)}`, loading: "lazy" });
+          mediaBox.appendChild(mediaEl);
+          if (kind === "video") mediaBox.appendChild(h("span", { class: "demo-tag", text: "Demo loop" }));
+        }
+        mediaBox.appendChild(h("button", { type: "button", class: "expand", "aria-label": "View larger", onclick: () => openLightbox(c, c.prompt) }, icon("expand")));
+        mediaBox.classList.remove("waiting");
+      } else {
+        mediaBox.classList.add("waiting");
+      }
+      mediaBox.appendChild(tick);
+      overlay = h("div", { class: "overlay" });
+      if (cand.status === "done") overlay.hidden = true;
+      mediaBox.appendChild(overlay);
+    }
+
+    function player(v) {
+      const btn = h("button", { type: "button", "aria-label": "Pause" }, icon("pause"));
+      const time = h("span", { class: "time", text: "0:00 / 0:03" });
+      const fill = h("span");
+      const bar = h("div", { class: "bar" }, fill);
+      const fmt = (t) => `0:${String(Math.floor(t || 0)).padStart(2, "0")}`;
+      v.addEventListener("timeupdate", () => {
+        time.textContent = `${fmt(v.currentTime)} / ${fmt(v.duration || 3)}`;
+        fill.style.width = `${(v.currentTime / (v.duration || 3)) * 100}%`;
+      });
+      const sync = () => { btn.replaceChildren(icon(v.paused ? "play" : "pause")); btn.setAttribute("aria-label", v.paused ? "Play" : "Pause"); };
+      v.addEventListener("play", sync); v.addEventListener("pause", sync);
+      btn.onclick = () => { if (v.paused) v.play().catch(() => {}); else v.pause(); };
+      playerParts = { v };
+      return h("div", { class: "player" }, btn, time, bar);
+    }
+
+    function setOverlay(cand, q) {
+      if (!overlay) return;
+      if (cand.status === "done") { overlay.hidden = true; return; }
+      overlay.hidden = false;
+      overlay.dataset.state = cand.status;
+      if (cand.status === "running") {
+        const pct = Math.round((cand.progress || 0) * 100);
+        const left = q ? q.eta_seconds : modelEta(cand.model_id) * (1 - (cand.progress || 0));
+        overlay.replaceChildren(h("div", { class: "pct num", text: `${pct}%` }),
+          h("div", { class: "bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct), "aria-label": "Progress" },
+            h("span", { style: { width: `${pct}%` } })),
+          h("div", { class: "small-t eta", text: cand.stage && cand.stage !== "sampling" && pct < 5 ? capital(cand.stage) + "…" : timeLeft(left) }));
+      } else if (cand.status === "queued") {
+        const starts = q ? Math.max(0, (q.finishes_in_seconds || 0) - (q.eta_seconds || 0)) : null;
+        overlay.replaceChildren(icon("clock"), h("div", { class: "big", text: "Next in line" }),
+          h("div", { class: "small-t eta", text: starts == null ? "Waiting for the Mac" : starts < 45 ? "Starting soon" : `Starts in about ${fmtDuration(starts)}` }));
+      } else if (cand.status === "failed") {
+        overlay.replaceChildren(icon("alert"), h("div", { class: "big", text: "This one stopped" }),
+          h("div", { class: "small-t", text: cand.error || "Something went wrong while making it." }));
+      } else {
+        overlay.replaceChildren(h("div", { class: "small-t", text: "Cancelled" }));
+      }
+    }
+
+    function setActions(cand) {
+      const btns = [];
+      if (ACTIVE.has(cand.status)) {
+        btns.push(h("button", { type: "button", class: "btn", onclick: () => handlers.cancel(c) }, icon("x"), "Cancel"));
+        actions.className = "actions one";
+      } else if (cand.status === "failed") {
+        btns.push(h("button", { type: "button", class: "btn", onclick: () => handlers.reject(c) }, icon("x"), "Remove"));
+        btns.push(h("button", { type: "button", class: "btn", onclick: () => handlers.retry(c) }, icon("retry"), "Try again"));
+        actions.className = "actions";
+      } else {
+        btns.push(h("button", { type: "button", class: "btn", "aria-label": `Reject ${title.textContent}`, onclick: () => handlers.reject(c) }, icon("x"), "Reject"));
+        btns.push(cand.favorite
+          ? h("button", { type: "button", class: "btn btn-selected", "aria-pressed": "true", onclick: () => handlers.approve(c, false) }, icon("check"), "Approved")
+          : h("button", { type: "button", class: "btn", "aria-pressed": "false", onclick: () => handlers.approve(c, true) }, icon(kind === "video" ? "check" : "plus"), "Approve"));
+        actions.className = "actions";
+      }
+      actions.replaceChildren(...btns);
+    }
+
+    // Per-clip "ask for a change".
+    if (handlers.ask) {
+      const input = h("input", { class: "input", type: "text", placeholder: "e.g. slower, less camera shake", "aria-label": "Describe the change" });
+      const sendBtn = h("button", { type: "button", class: "btn", text: "Send" });
+      const send = () => { const t = input.value.trim(); if (!t) { input.focus(); return; } handlers.ask(c, t); input.value = ""; askBox.hidden = true; };
+      sendBtn.onclick = send;
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); send(); } });
+      askBox.replaceChildren(input, sendBtn);
+    }
+    const askToggle = handlers.ask ? h("button", { type: "button", class: "text-link small", style: { fontSize: "14px", justifySelf: "start" },
+      onclick: () => { askBox.hidden = !askBox.hidden; if (!askBox.hidden) $("input", askBox).focus(); } }, "Ask for a change") : null;
+    if (askToggle) el.insertBefore(askToggle, askBox);
+
+    return {
+      el,
+      get media() { return playerParts ? playerParts.v : null; },
+      update(cand, q, meta) {
+        c = cand;
+        el.classList.toggle("approved", !!cand.favorite && cand.status === "done");
+        title.textContent = meta.title;
+        by.textContent = meta.by || "";
+        note.textContent = meta.note || "";
+        note.hidden = !meta.note;
+        setMedia(cand);
+        setOverlay(cand, q);
+        setActions(cand);
+        if (askToggle) askToggle.hidden = cand.status !== "done";
+      },
+    };
+  }
+  const setKids = (el, ...kids) => { el.replaceChildren(); append(el, kids); };
+  const capital = (s) => s ? s[0].toUpperCase() + s.slice(1) : s;
+
+  function syncCards(container, items, cards, make) {
+    const seen = new Set();
+    items.forEach((it, i) => {
+      let card = cards.get(it.key);
+      if (!card) { card = make(it); cards.set(it.key, card); }
+      card.update(it);
+      const node = card.el;
+      if (container.children[i] !== node) container.insertBefore(node, container.children[i] || null);
+      seen.add(it.key);
+    });
+    for (const [key, card] of cards) if (!seen.has(key)) { card.el.remove(); cards.delete(key); }
+  }
+
+  // Reject with a short undo window; running/queued work is cancelled straight away.
+  function rejectCandidate(p, c, label) {
+    if (ACTIVE.has(c.status)) return cancelCandidate(p, c);
+    hidden.add(c.id);
+    if (view && view.update) view.update();
+    let undone = false;
+    const commit = async () => {
+      window.removeEventListener("pagehide", onHide);
+      if (undone) return;
+      try {
+        await api("DELETE", `/api/projects/${p.id}/candidates/${c.id}`);
+      } catch (e) { hidden.delete(c.id); toastError(e); }
+      hidden.delete(c.id);
+      projectChanged(p.id);
+    };
+    const onHide = () => { if (!undone) fetch(`/api/projects/${p.id}/candidates/${c.id}`, { method: "DELETE", keepalive: true }); undone = true; };
+    window.addEventListener("pagehide", onHide);
+    const timer = setTimeout(commit, 6000);
+    toast(`${label} rejected.`, {
+      action: "Undo", timeout: 6000,
+      onAction: () => { undone = true; clearTimeout(timer); window.removeEventListener("pagehide", onHide); hidden.delete(c.id); if (view && view.update) view.update(); },
+    });
+  }
+  async function cancelCandidate(p, c) {
+    try { state.project = await api("POST", `/api/projects/${p.id}/candidates/${c.id}/cancel`); if (view && view.update) view.update(); }
+    catch (e) { toastError(e); }
+  }
+  async function retryCandidate(p, c) {
+    try {
+      state.project = await api("POST", `/api/projects/${p.id}/candidates/${c.id}/regenerate`, {});
+      await api("DELETE", `/api/projects/${p.id}/candidates/${c.id}`).catch(() => {});
+      projectChanged(p.id);
+    } catch (e) { toastError(e); }
+  }
+
+  function errorNotice(p, onRetry) {
+    const err = p.last_error;
+    return h("div", { class: "notice", role: "alert" }, icon("alert"),
+      h("div", null, h("strong", { text: "The director couldn't finish that." }), h("p", { text: err.message }),
+        h("div", { class: "actions" },
+          onRetry ? h("button", { type: "button", class: "btn btn-selected", onclick: onRetry }, icon("retry"), "Try again") : null,
+          h("button", { type: "button", class: "btn btn-quiet", text: "Dismiss", onclick: () => { dismissError(p); view && view.update(); } }))));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Step 1: images
+  // ---------------------------------------------------------------------------------------------
+  function imagesView(pid) {
+    const head = projectHeader(pid, "images");
+    const sub = h("p", { class: "sub" });
+    const status = h("div", { role: "status", "aria-live": "polite" });
+    const grid = h("div", { class: "cand-grid" });
+    const emptyBox = h("div");
+    const cards = new Map();
+    const feedback = h("input", { class: "input", type: "text", id: "img-feedback", maxlength: 500, placeholder: "Try a softer shadow under the shoe…" });
+    const feedbackBtn = h("button", { type: "button", class: "btn", text: "Make variations" });
+    const feedbackHint = h("p", { class: "muted small" });
+    const ask = h("section", { class: "ask-panel", "aria-labelledby": "ask-h" },
+      h("label", { class: "label", id: "ask-h", for: "img-feedback", text: "Ask for changes" }),
+      h("div", { class: "ask-row" }, feedback, feedbackBtn), feedbackHint);
+    const summary = h("div", { class: "summary" });
+    const next = h("button", { type: "button", class: "btn btn-primary" }, "Make example clips", icon("arrow"));
+    const bar = h("div", { class: "action-bar" }, summary, next);
+    const el = h("div", null, head.el,
+      h("div", { class: "screen-head" }, h("div", null, h("h1", { text: "Choose your images" }), sub)),
+      status, emptyBox, grid, ask, bar);
+
+    const handlers = {
+      approve: async (c, on) => {
+        try { state.project = await api("POST", `/api/projects/${pid}/candidates/${c.id}/favorite`, { favorite: on }); update(); }
+        catch (e) { toastError(e); }
+      },
+      reject: (c) => rejectCandidate(state.project, c, "Image"),
+      cancel: (c) => cancelCandidate(state.project, c),
+      retry: (c) => retryCandidate(state.project, c),
+    };
+
+    feedbackBtn.onclick = () => {
+      const p = state.project;
+      const text = feedback.value.trim();
+      if (!p) return;
+      if (!text) { feedback.focus(); feedbackHint.textContent = "Describe what to change in everyday words, for example “warmer light, less clutter”."; return; }
+      const shot = p.shots[0];
+      const done = shot.images.filter((c) => c.status === "done" && c.model_id !== "upload" && !hidden.has(c.id));
+      const approved = done.filter((c) => c.favorite);
+      const targets = (approved.length ? approved : done).slice(0, 6);
+      if (!targets.length) { feedbackHint.textContent = "Wait for at least one image to finish first."; return; }
+      Steps.add(pid, targets.map((c) => ({ t: "feedback", cid: c.id, text })));
+      feedback.value = "";
+      toast(`Asked for ${plural(targets.length, "new variation")}: “${text}”.`);
+      Runner.tick(p);
+      update();
+    };
+    feedback.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); feedbackBtn.click(); } });
+
+    next.onclick = async () => {
+      const p = state.project;
+      if (!p) return;
+      const shot = p.shots[0];
+      const approved = shot.images.filter((c) => c.favorite && c.status === "done" && !hidden.has(c.id));
+      if (!approved.length) return;
+      const queued = new Set(Steps.list(pid).filter((s) => s.t === "clips").map((s) => s.image));
+      const need = approved.filter((c) => !queued.has(c.id) && !shot.videos.some((v) => v.source_image_id === c.id && v.status !== "cancelled"));
+      if (need.length) Steps.add(pid, need.map((c) => ({ t: "clips", image: c.id })));
+      go(`/v/${pid}/clips`);
+      Runner.tick(p);
+    };
+
+    function update() {
+      head.update();
+      const p = state.project;
+      if (!p) {
+        if (state.projectError) { sub.textContent = state.projectError; grid.replaceChildren(); }
+        else sub.textContent = "Loading…";
+        next.disabled = true;
+        return;
+      }
+      if (p.name) document.title = `${p.name} · Images · Video Studio`;
+      // New or half-started project: finish setting it up.
+      const shot = p.shots && p.shots[0];
+      if (!shot || (!shot.images.length && !Object.keys(shot.image_prompts || {}).length)) Runner.bootstrap(p);
+
+      const q = queueFor(pid);
+      const images = shot ? shot.images.filter((c) => c.status !== "cancelled" && !hidden.has(c.id)) : [];
+      const active = images.filter((c) => ACTIVE.has(c.status));
+      const doneImgs = images.filter((c) => c.status === "done");
+      const approved = doneImgs.filter((c) => c.favorite);
+      const directorWorking = p.busy && ["image_prompts", "refine", "concepts"].includes(p.busy.action);
+      const pendingFeedback = Steps.count(pid, "feedback");
+      const ar = arCss(p.brief.aspect_ratio);
+
+      // Status line
+      const parts = [];
+      if (directorWorking) parts.push(h("span", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), `${p.busy.message}…`));
+      else if (!shot || (!images.length && !Object.keys(shot.image_prompts || {}).length && !isErrorFresh(p))) parts.push(h("span", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Getting your images started…"));
+      if (active.length) {
+        const waitBehind = q.ahead ? ` Waiting behind ${plural(q.ahead, "job")} from other videos.` : "";
+        parts.push(h("span", { class: "status-line" }, `Your Mac makes one image at a time. ${timeLeft(q.lastFinish || active.reduce((s, c) => s + modelEta(c.model_id), 0))}.${waitBehind}`));
+      }
+      if (pendingFeedback) parts.push(h("span", { class: "status-line muted" }, `${plural(pendingFeedback, "change")} waiting for the director.`));
+      sub.textContent = doneImgs.length ? "Approve one or more to try in motion." : "Images appear here as each model finishes.";
+      const statusKids = [];
+      if (isErrorFresh(p)) statusKids.push(errorNotice(p, p.last_error.action === "image_prompts" || p.last_error.action === "concepts"
+        ? async () => { dismissError(p); try { state.project = await api("POST", `/api/projects/${pid}/shots/${shot.id}/images`, {}); update(); } catch (e) { toastError(e); } }
+        : null));
+      if (parts.length) statusKids.push(h("p", { class: "muted", style: { display: "grid", gap: "4px", marginBottom: "20px" } }, parts));
+      status.replaceChildren(...statusKids);
+
+      // Placeholders while the director writes prompts.
+      const items = images.map((c) => ({ key: c.id, c, q: q.mine.get(c.id) }));
+      if (directorWorking && p.busy.action === "image_prompts" && !images.length) {
+        const ids = (p.options && p.options.image_models) || (state.models && state.models.selected && state.models.selected.image) || [];
+        ids.forEach((id) => items.push({ key: `ph-${id}`, placeholder: true, model: id }));
+      }
+      syncCards(grid, items, cards, (it) => it.placeholder ? placeholderCard(ar) : wrapCard(candidateCard("image", handlers), ar));
+
+      // Empty state: every image rejected.
+      const nothing = shot && !images.length && !directorWorking && Object.keys(shot.image_prompts || {}).length && !active.length;
+      emptyBox.replaceChildren();
+      if (nothing) {
+        emptyBox.appendChild(h("div", { class: "center-state" }, icon("image"), h("h2", { text: "No images left to choose from" }),
+          h("p", { class: "muted", text: "Make a fresh round with the same prompts and new seeds, or describe a change." }),
+          h("button", { type: "button", class: "btn btn-selected", onclick: async () => {
+            try { state.project = await api("POST", `/api/projects/${pid}/shots/${shot.id}/images`, { reuse_prompts: true }); update(); } catch (e) { toastError(e); }
+          } }, icon("retry"), "Make new images")));
+      }
+
+      ask.hidden = !doneImgs.length;
+      feedbackHint.textContent = approved.length ? `Changes apply to the ${plural(approved.length, "approved image")}.` : "Changes apply to every finished image. Approve some first to narrow it down.";
+
+      // Footer
+      const clipModels = (p.options && p.options.video_models) || (state.models && state.models.selected && state.models.selected.video) || [];
+      const clipSecs = clipModels.reduce((s, id) => s + modelEta(id), 0) * Math.max(1, approved.length);
+      setKids(summary, approved.length ? `${plural(approved.length, "image")} approved` : doneImgs.length ? "Approve at least one image" : "Waiting for images",
+        approved.length && clipModels.length ? h("small", { class: "eta", text: `${plural(clipModels.length * approved.length, "example clip")} · about ${fmtDuration(clipSecs)} on this Mac` }) : null);
+      next.disabled = !approved.length;
+    }
+
+    function wrapCard(card, ar) {
+      return {
+        el: card.el,
+        update: (it) => {
+          card.el.style.setProperty("--ar", ar);
+          const c = it.c;
+          card.update(c, it.q, { title: modelName(c.model_id), by: c.upscale_of ? "2× upscale" : (c.parent_id ? "Variation" : ""), note: c.review && c.review.strengths ? `Director: ${c.review.strengths}` : "" });
+        },
+      };
+    }
+
+    return { el, update, title: "Images" };
+  }
+
+  function placeholderCard(ar) {
+    const name = h("span", { class: "title" });
+    const el = h("article", { class: "cand", "aria-busy": "true" },
+      h("div", { class: "media skeleton", style: { "--ar": ar } }, h("div", { class: "overlay", style: { background: "transparent" } }, h("span", { class: "small-t muted", text: "Writing a prompt…" }))),
+      h("div", { class: "meta" }, name));
+    return { el, update: (it) => { el.style.setProperty("--ar", ar); name.textContent = modelName(it.model); } };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Step 2: example clips
+  // ---------------------------------------------------------------------------------------------
+  function clipsView(pid) {
+    const head = projectHeader(pid, "clips");
+    const h1 = h("h1", { text: "Compare example clips" });
+    const sub = h("p", { class: "sub" });
+    const pauseAll = h("button", { type: "button", class: "btn" }, icon("pause"), "Pause all");
+    const status = h("div", { role: "status", "aria-live": "polite" });
+    const grid = h("div", { class: "cand-grid clip-grid" });
+    const cards = new Map();
+    const notifyInput = h("input", { type: "checkbox", id: "notify", role: "switch" });
+    const notifyHint = h("span", { class: "muted small" });
+    const notifyRow = h("div", { class: "toggle-row" }, icon("bell"),
+      h("label", { class: "switch" }, notifyInput, h("span")),
+      h("label", { for: "notify" }, h("strong", { style: { display: "block" }, text: "Notify me when the clips are ready" }),
+        h("span", { class: "muted", text: "Keep your Mac awake. You can work on other videos." }), " ", notifyHint));
+    const summary = h("div", { class: "summary" });
+    const cancelBtn = h("button", { type: "button", class: "btn btn-quiet", text: "Cancel clips" });
+    const nextBtn = h("a", { class: "btn btn-primary", href: "/", "data-link": true }, "Back to my videos", icon("arrow"));
+    const bar = h("div", { class: "action-bar split" }, summary, cancelBtn, nextBtn);
+    const emptyBox = h("div");
+    const el = h("div", null, head.el,
+      h("div", { class: "screen-head" }, h("div", null, h1, sub), pauseAll),
+      status, emptyBox, grid, notifyRow, bar);
+
+    notifyInput.checked = !!store.get("vs.notify", false) && "Notification" in window && Notification.permission === "granted";
+    notifyInput.addEventListener("change", async () => {
+      if (!("Notification" in window)) { notifyInput.checked = false; notifyHint.textContent = "This browser can't show notifications."; return; }
+      if (notifyInput.checked && Notification.permission !== "granted") {
+        const perm = await Notification.requestPermission().catch(() => "denied");
+        if (perm !== "granted") { notifyInput.checked = false; notifyHint.textContent = "Notifications are blocked for this page in the browser settings."; }
+      }
+      store.set("vs.notify", notifyInput.checked);
+    });
+
+    let paused = false;
+    pauseAll.onclick = () => {
+      paused = !paused;
+      for (const card of cards.values()) {
+        const v = card.media;
+        if (!v) continue;
+        if (paused) v.pause(); else { v.currentTime = 0; v.play().catch(() => {}); }
+      }
+      if (!paused) syncStart();
+      pauseAll.replaceChildren(icon(paused ? "play" : "pause"), paused ? "Play all" : "Pause all");
+    };
+    // Keep loops in step so the movement can be compared side by side.
+    function syncStart() { for (const card of cards.values()) { const v = card.media; if (v) v.currentTime = 0; } }
+
+    const handlers = {
+      approve: async (c, on) => {
+        const p = state.project;
+        const shot = p.shots[0];
+        try {
+          state.project = await api("POST", `/api/projects/${pid}/candidates/${c.id}/favorite`, { favorite: on });
+          if (on) state.project = await pickClip(p, shot, c);
+          else if (shot.chosen_video_id === c.id) {
+            state.project = await api("POST", `/api/projects/${pid}/shots/${shot.id}/unselect`, { kind: "video" });
+            const other = state.project.shots[0].videos.filter((v) => v.favorite && v.status === "done" && v.id !== c.id);
+            if (other.length) state.project = await pickClip(state.project, state.project.shots[0], other[other.length - 1]);
+          }
+          update();
+        } catch (e) { toastError(e); }
+      },
+      reject: (c) => rejectCandidate(state.project, c, "Clip"),
+      cancel: (c) => cancelCandidate(state.project, c),
+      retry: (c) => retryCandidate(state.project, c),
+      ask: (c, text) => {
+        Steps.add(pid, [{ t: "feedback", cid: c.id, text }]);
+        toast(`Asked for a new take: “${text}”.`);
+        Runner.tick(state.project);
+        update();
+      },
+    };
+
+    cancelBtn.onclick = async () => {
+      const p = state.project;
+      if (!p) return;
+      Steps.save(pid, Steps.list(pid).filter((s) => s.t !== "clips"));
+      const active = p.shots[0].videos.filter((v) => ACTIVE.has(v.status));
+      try {
+        for (const v of active) state.project = await api("POST", `/api/projects/${pid}/candidates/${v.id}/cancel`);
+        toast(active.length ? `Cancelled ${plural(active.length, "clip")}. Finished clips are kept.` : "Nothing left to cancel.");
+      } catch (e) { toastError(e); }
+      projectChanged(pid);
+    };
+
+    function update() {
+      head.update();
+      const p = state.project;
+      if (!p) {
+        sub.textContent = state.projectError || "Loading…";
+        return;
+      }
+      if (p.name) document.title = `${p.name} · Example clips · Video Studio`;
+      const shot = p.shots[0];
+      if (!shot) { go(`/v/${pid}/images`, { replace: true }); return; }
+      const q = queueFor(pid);
+      const clips = shot.videos.filter((v) => v.status !== "cancelled" && !hidden.has(v.id));
+      const active = clips.filter((v) => ACTIVE.has(v.status));
+      const done = clips.filter((v) => v.status === "done");
+      const approved = done.filter((v) => v.favorite);
+      const pendingClipSteps = Steps.list(pid).filter((s) => s.t === "clips");
+      const directing = p.busy && p.busy.action === "video_prompts";
+      const waiting = active.length > 0 || directing || pendingClipSteps.length > 0;
+
+      // Headline + time left
+      const ar = arCss(p.brief.aspect_ratio);
+      const est = q.lastFinish || active.reduce((s, c) => s + modelEta(c.model_id) * (1 - (c.progress || 0)), 0);
+      if (waiting && !done.length) {
+        h1.textContent = "Making your example clips";
+        sub.textContent = `Your Mac makes one clip at a time.${est ? ` ${timeLeft(est)}.` : ""}`;
+      } else {
+        h1.textContent = "Compare example clips";
+        sub.textContent = `Each clip loops for ${Math.round((shot.videos.find((v) => v.duration) || {}).duration || 3)} seconds. Pick the movement you like.${waiting && est ? ` More on the way: about ${fmtDuration(est)} left.` : ""}`;
+      }
+      pauseAll.hidden = !done.some((v) => v.media_type && v.media_type.startsWith("video/"));
+
+      const kids = [];
+      if (isErrorFresh(p)) kids.push(errorNotice(p, p.last_error.action === "video_prompts" ? async () => {
+        dismissError(p);
+        try { state.project = await api("POST", `/api/projects/${pid}/shots/${shot.id}/videos`, {}); update(); } catch (e) { toastError(e); }
+      } : null));
+      const lines = [];
+      if (directing) lines.push(h("span", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), `${p.busy.message}…`));
+      else if (p.busy && p.busy.action === "refine") lines.push(h("span", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), `${p.busy.message}…`));
+      if (pendingClipSteps.length) lines.push(h("span", { class: "status-line" }, `Clips for ${plural(pendingClipSteps.length, "more approved image")} will start next.`));
+      if (q.ahead && active.length) lines.push(h("span", { class: "status-line" }, `Waiting behind ${plural(q.ahead, "job")} from other videos (about ${fmtDuration(q.aheadSeconds)}).`));
+      if (lines.length) kids.push(h("p", { class: "muted", style: { display: "grid", gap: "4px", marginBottom: "20px" } }, lines));
+      status.replaceChildren(...kids);
+
+      // Cards grouped by the still they animate.
+      const items = [];
+      const bySource = new Map();
+      for (const v of clips) {
+        const k = v.source_image_id || "none";
+        if (!bySource.has(k)) bySource.set(k, []);
+        bySource.get(k).push(v);
+      }
+      const multi = bySource.size > 1;
+      for (const [src, list] of bySource) {
+        if (multi) items.push({ key: `g-${src}`, group: true, src });
+        for (const v of list) items.push({ key: v.id, c: v, q: q.mine.get(v.id) });
+      }
+      syncCards(grid, items, cards, (it) => it.group ? groupLabel(shot) : clipCard(ar));
+
+      emptyBox.replaceChildren();
+      if (!clips.length && !waiting) {
+        const approvedImgs = shot.images.filter((c) => c.favorite && c.status === "done");
+        emptyBox.appendChild(h("div", { class: "center-state" }, icon("camera"), h("h2", { text: "No example clips yet" }),
+          h("p", { class: "muted", text: approvedImgs.length ? "Make 3-second clips from your approved images." : "Approve at least one image to try it in motion." }),
+          approvedImgs.length
+            ? h("button", { type: "button", class: "btn btn-selected", onclick: () => { Steps.add(pid, approvedImgs.map((c) => ({ t: "clips", image: c.id }))); Runner.tick(p); update(); } }, "Make example clips", icon("arrow"))
+            : h("a", { class: "btn btn-selected", href: `/v/${pid}/images`, "data-link": true }, icon("back"), "Back to images")));
+      }
+
+      // Footer
+      notifyRow.hidden = !waiting;
+      cancelBtn.hidden = !waiting;
+      if (approved.length) {
+        setKids(summary, h("span", { class: "done-note" }, icon("check"), `${plural(approved.length, "clip")} approved`),
+          h("small", { text: "Saved. The theme and the full video come next." }));
+      } else if (done.length) setKids(summary, `${plural(done.length, "clip")} to compare`, h("small", { text: "Approve the movement you like." }));
+      else setKids(summary, waiting ? "Leave this page open or come back later." : "");
+      nextBtn.replaceChildren(waiting && !done.length ? "Back to my videos" : "My videos", icon("arrow"));
+    }
+
+    function groupLabel(shot) {
+      const el = h("div", { class: "group-label" });
+      return {
+        el, update: (it) => {
+          const img = shot.images.find((c) => c.id === it.src) || (state.project && state.project.shots[0].images.find((c) => c.id === it.src));
+          setKids(el, img && img.file_url ? h("img", { src: img.file_url, alt: "" }) : null,
+            `From the ${img ? modelName(img.model_id) : "approved"} image`);
+        },
+      };
+    }
+    function clipCard(ar) {
+      const card = candidateCard("video", handlers);
+      return {
+        el: card.el,
+        get media() { return card.media; },
+        update: (it) => {
+          card.el.style.setProperty("--ar", ar);
+          const c = it.c;
+          card.update(c, it.q, { title: modelName(c.model_id), by: c.motion_intensity ? `${capital(c.motion_intensity)} motion` : "", note: c.parent_id ? "New take from your change" : "" });
+        },
+      };
+    }
+
+    return { el, update, title: "Example clips" };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // start
+  // ---------------------------------------------------------------------------------------------
+  async function start() {
+    renderConn();
+    connectEvents();
+    loadHealth();
+    api("GET", "/api/presets").then((p) => { state.presets = p; }).catch(() => {});
+    loadModels();
+    onRoute();
+    // Resume pending steps for other projects (e.g. clips for a second image) after a reload.
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith("vs.steps.")) projectChanged(k.slice("vs.steps.".length));
+      }
+    } catch (_) { /* storage unavailable */ }
+    setInterval(() => { if (view && view.wantsList && state.projects) view.update(); }, 60000); // refresh "2m ago"
+    setInterval(loadHealth, 60000);
+  }
+  start();
 })();
