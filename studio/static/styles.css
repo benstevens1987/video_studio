@@ -149,8 +149,8 @@ main { max-width: 1440px; margin: 0 auto; padding: 32px 32px 48px; outline: none
 .bar > span { display: block; height: 100%; width: 0; background: var(--primary); border-radius: 3px; transition: width .3s; }
 
 .video-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 20px; }
-.video-card { position: relative; display: grid; gap: 8px; text-decoration: none; min-width: 0; }
-.video-link { display: grid; gap: 8px; text-decoration: none; min-width: 0; }
+.video-card { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; text-decoration: none; min-width: 0; }
+.video-link { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; text-decoration: none; min-width: 0; }
 .video-card .thumb { position: relative; aspect-ratio: 16 / 8.3; border-radius: var(--r-media); overflow: hidden; background: var(--raise); }
 .video-card .thumb img { width: 100%; height: 100%; object-fit: cover; transition: transform .3s; }
 .video-card:hover .thumb img { transform: scale(1.03); }
@@ -249,8 +249,10 @@ main { max-width: 1440px; margin: 0 auto; padding: 32px 32px 48px; outline: none
 .cand .overlay .i { width: 48px; height: 48px; }
 .cand .overlay .small-t { font-size: 16px; }
 .cand .overlay[data-state="failed"] .i { color: #FF8A7A; }
-.cand .overlay[data-state="failed"] { grid-template-columns: minmax(0, 1fr); }
-.cand .overlay .err { max-width: 100%; overflow-wrap: anywhere; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; }
+.cand .overlay[data-state="failed"] { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 12px 16px; }
+.cand .overlay[data-state="failed"] .i { width: 32px; height: 32px; }
+.cand .overlay[data-state="failed"] .big { font-size: 20px; }
+.cand .overlay .err { max-width: 100%; font-size: 14px; line-height: 1.35; overflow-wrap: anywhere; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
 .cand .overlay[data-state="queued"] { background: rgba(10,10,11,.5); }
 .cand .media.waiting { background: linear-gradient(135deg, #2a1d17, #15181b 60%); }
 .cand .meta { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
@@ -355,7 +357,6 @@ main { max-width: 1440px; margin: 0 auto; padding: 32px 32px 48px; outline: none
   .card-btn .i { width: 18px; height: 18px; }
   .head-side { justify-content: stretch; align-items: stretch; }
   .type-field { width: 100%; }
-  .cand .overlay .small-t { font-size: 14px; }
   .proj-head { margin-bottom: 8px; gap: 12px; flex-wrap: nowrap; }
   .back { font-size: 18px; gap: 10px; }
   .back .i { width: 20px; height: 20px; }

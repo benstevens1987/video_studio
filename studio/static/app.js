@@ -908,7 +908,7 @@
     let wantedKind = draft.video_type || "";
     const syncKinds = () => {
       kind.replaceChildren(h("option", { value: "", text: "Guess from the description" }),
-        videoTypes().map((t) => h("option", { value: t.id, text: t.label })));
+        ...videoTypes().map((t) => h("option", { value: t.id, text: t.label })));
       kind.value = videoTypes().some((t) => t.id === wantedKind) ? wantedKind : "";
     };
     syncKinds();
