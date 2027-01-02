@@ -9,6 +9,7 @@ import unittest
 
 from studio.projects import ProjectError
 from studio.server import create_server
+from tests.test_clip_rounds import wait_until
 from tests.test_things_06f import Base, BEER, FOX
 
 
@@ -21,6 +22,10 @@ class ServerBase(Base):
         self.addCleanup(self.srv.shutdown)
         self.conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
         self.addCleanup(self.conn.close)
+        self.addCleanup(self.settle)   # runs first: no director call still saving when the folder goes
+
+    def settle(self):
+        wait_until(lambda: not any((self.s.projects.get(x["id"]) or {}).get("busy") for x in self.s.projects.list()), timeout=20)
 
     def call(self, method, path, body=None, raw=None):
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)

@@ -471,6 +471,13 @@ models folder), file-name matching, installed-only rounds, and `real_test.py` en
 ComfyUI. No GPU, API key, Claude or ChatGPT sign-in is needed: the tests never run the real `claude` or
 `codex` (`tests/__init__.py` sets `VIDEO_STUDIO_CLAUDE_CLI=none` and `VIDEO_STUDIO_CODEX_CLI=none`).
 
+`python3 scripts/demo_http_check.py` starts `studio.server --mock` and takes the beer idea ("someone drinking a
+bottle of beer at the bar") to a finished MP4 (list, a picture of each thing, reject and Undo, Ask for a
+change, approve, scenes, clips, theme, build) and the red fox (one thing, no list) at the same time, over
+HTTP, while a poller asks for the queue and both plans on one kept-alive connection. It fails on any 404,
+500 or 501 answer or a traceback in the server's log. Nothing is downloaded and ComfyUI isn't used. If
+your ffmpeg has no `drawtext` filter (some Linux builds), the beer build runs without its end card.
+
 ## Code map
 
 | Path | What |

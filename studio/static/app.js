@@ -2157,7 +2157,7 @@
       if (key === thingKey) return;
       thingKey = key;
       const q = models.length ? `?${new URLSearchParams({ models: models.join(",") })}` : "";
-      api("GET", `/api/projects/${pid}/things/pictures${q}`).then((out) => { if (thingKey === key) { thingInfo = { ...out, key }; update(); } })
+      api("GET", `/api/projects/${pid}/things/pictures` + q).then((out) => { if (thingKey === key) { thingInfo = { ...out, key }; update(); } })
         .catch(() => { if (thingKey === key) thingKey = null; });   // asked again at the next update
     }
     const tickedModels = () => (choices && ticked ? Logic.chooserPlan(choices, [...ticked]).model_ids : []);
