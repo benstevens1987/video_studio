@@ -11,6 +11,9 @@ is only used for small, high-leverage calls:
 * ``refine``        rewrites one prompt from the user's feedback ("warmer, less busy")
 * ``ad_copy``       headline, tagline, CTA, caption, hashtags, voiceover (adverts; for other
                     videos the same fields hold a title card, caption and narration)
+* ``theme``         after the person approves images and example clips: the theme of the whole
+                    video (look, lighting, camera style, recurring people/objects, the image and
+                    video model, the full shot list), or a revision of it from their words
 
 The brief says what kind of video it is (``video_type``: advert, short film, music
 video, explainer...). Prompts are worded for that kind; product, brand, audience and
@@ -105,6 +108,7 @@ TYPICAL_TOKENS = {
     "video_prompts": (1900, 2600),
     "refine": (1300, 1600),
     "ad_copy": (1600, 2200),
+    "theme": (3200, 7000),
 }
 DIRECTOR_MAX_TOKENS = 16000   # the output cap on every director call: the most a call can cost
 IMAGE_TOKENS = 1600            # about one ~1.15 megapixel image
@@ -270,6 +274,17 @@ def needs_look(concept: dict | None) -> bool:
                for k in ("visual_style", "palette", "mood", "setting"))
 
 
+def _recurring_text(rec) -> str:
+    """The theme's recurring people or objects as one line: "name (description); ..."."""
+    out = []
+    for x in rec or []:
+        x = {"name": x, "description": ""} if isinstance(x, str) else (x if isinstance(x, dict) else {})
+        name, desc = _clean(x.get("name")), _clean(x.get("description"))
+        if name or desc:
+            out.append(f"{name} ({desc})" if name and desc else name or desc)
+    return "; ".join(out)
+
+
 def _concept_text(concept: dict | None, shot: dict | None) -> str:
     """The chosen concept and its look for a prompt, leaving out anything that isn't filled in."""
     parts = []
@@ -280,7 +295,12 @@ def _concept_text(concept: dict | None, shot: dict | None) -> str:
                 ("Visual style", _clean(c.get("visual_style"))),
                 ("Palette", ", ".join(_palette(c.get("palette")))),
                 ("Mood", _clean(c.get("mood"))),
-                ("Setting", _clean(c.get("setting")))]
+                ("Setting", _clean(c.get("setting"))),
+                # From the approved theme (shots after the first): keep every shot consistent with it.
+                ("Lighting (approved theme)", _clean(c.get("lighting"))),
+                ("Camera style (approved theme)", _clean(c.get("camera_style"))),
+                ("Recurring people or objects (approved theme; keep them looking the same in every shot)",
+                 _recurring_text(c.get("recurring")))]
         parts += [f"{k}: {v}" for k, v in rows if v]
     if shot:
         if _clean(shot.get("description")):
@@ -326,6 +346,17 @@ LOOK_SCHEMA = _obj({"visual_style": STR, "palette": {"type": "array", "items": S
 def _plan_prompts_schema(ids: list[str]) -> dict:
     """The look first, then the prompts that follow it: one call instead of two."""
     return _obj({"look": LOOK_SCHEMA, "prompts": _prompts_schema(ids)["properties"]["prompts"]})
+
+
+def _theme_schema(image_ids: list[str], video_ids: list[str]) -> dict:
+    """The theme: the look, then lighting, camera, recurring people/objects, models and the shot list.
+    A model field is an enum of the installed models offered (an empty string when none is)."""
+    pick = lambda ids: {"type": "string", "enum": list(ids) or [""]}  # noqa: E731
+    return _obj({**LOOK_SCHEMA["properties"], "lighting": STR, "camera_style": STR,
+                 "recurring": {"type": "array", "items": _obj({"name": STR, "description": STR})},
+                 "image_model": pick(image_ids), "video_model": pick(video_ids),
+                 "shots": {"type": "array", "items": _obj({"description": STR, "camera": STR})},
+                 "note": STR})
 
 
 REFINE_SCHEMA = _obj({"prompt": STR, "negative_prompt": STR, "note": STR})
@@ -384,7 +415,8 @@ class ClaudeDirector(BaseDirector):
                       max_tokens: int = DIRECTOR_MAX_TOKENS) -> dict:
         """Tokens and USD for this call, worked out before it is sent (cost None if unpriced).
         ``cost_usd`` is the typical cost; ``max_cost_usd`` the most it can cost: its known input
-        plus ``max_tokens`` of output (the budget holds this, so the limit can't be passed)."""
+        plus ``max_tokens`` of output. The budget holds this; a dearer refusal fallback or a
+        longer real input than counted can still cost slightly more (see docs/API.md, "The limit")."""
         eff = FIXED_EFFORT.get(action, effort or self.effort)
         chars = sum(len(b.get("text", "")) for b in content if b.get("type") == "text")
         images = sum(b.get("type") == "image" for b in content)
@@ -574,6 +606,43 @@ class ClaudeDirector(BaseDirector):
         content = [{"type": "text", "text": (
             f"Brief:\n{brief_text(brief, references)}\n\n{_concept_text(concept, None)}\n\n{ask}")}]
         return self._call("ad_copy", content, COPY_SCHEMA, effort="medium")
+
+    def theme(self, brief, references, concept, hero, images, clips, shots, clip_seconds, image_models,
+              video_models, current=None, change=None, preferred=None):
+        """The theme of the whole video from the idea and the approved images and clips. ``images`` /
+        ``clips``: (label, bytes, media type) of the approved stills and frames of the approved clips.
+        ``current`` + ``change``: revise the current theme from the person's words."""
+        pref = preferred or {}
+
+        def menu(models, kind):
+            if not models:
+                return f"No {kind} model is installed: set {kind}_model to an empty string."
+            return "\n".join(f"- {m['id']} ({m['name']})" + (" - the person approved work from this one"
+                                                             if m["id"] in pref.get(kind, []) else "")
+                             for m in models)
+        ask = (f"The person approved the images and example clips shown above for the first (hero) shot of "
+               f"this {_noun(brief)}. Write the theme of the whole video, so every later shot matches them: "
+               f"visual_style (medium, lens, texture), palette (3-5 colours), mood, setting, idea (one or two "
+               f"sentences), lighting, camera_style (framing and movement across the video), recurring (the "
+               f"people or objects that appear in several shots, each with a description precise enough to keep "
+               f"them the same: face, hair, clothes, materials, colours), image_model and video_model (the best "
+               f"for the rest of the video, from the installed ones below), and shots: exactly {shots} shots of "
+               f"about {clip_seconds:g} seconds each, in running order, shot 1 being the approved hero shot "
+               f"({_clean((hero or {}).get('description')) or 'as shown'}). Shot descriptions are visual and "
+               f"specific; camera is the framing/move. Follow what the approved images and clips show rather "
+               f"than the earlier plan where they differ. In 'note', one sentence on what the theme keeps from "
+               f"the approved work.\n\nImage models:\n{menu(image_models, 'image')}\n\nVideo models:\n"
+               f"{menu(video_models, 'video')}")
+        if current:
+            keep = {k: current.get(k) for k in LOOK_FIELDS + ("lighting", "camera_style", "recurring",
+                                                               "image_model", "video_model", "shots")}
+            ask += (f"\n\nThe current theme:\n{json.dumps(keep, indent=1)}\n\nThe person asks for this change: "
+                    f"{change or '(write it again)'}\nRevise the theme to do that, keeping everything they didn't "
+                    f"ask to change; in 'note', say in one sentence what you changed.")
+        content = self._images(list(images) + list(clips)) + [{"type": "text", "text": (
+            f"Brief:\n{brief_text(brief, references)}\n\n{_concept_text(concept, None)}\n\n{ask}")}]
+        return self._call("theme", content, _theme_schema([m["id"] for m in image_models],
+                                                          [m["id"] for m in video_models]))
 
 
 # -- offline templates ------------------------------------------------------
@@ -788,11 +857,15 @@ class OfflineDirector(BaseDirector):
         kind_look = "professional advertising photography" if ad else f"cinematic still from {a_kind(brief)}"
         palette = ", ".join(look["palette"])
         avoid = _clean(brief.get("avoid"))
+        c = concept or {}
+        light = _clean(c.get("lighting"))   # from the approved theme, on shots after the first
+        rec = _recurring_text(c.get("recurring"))
         prompts = []
         for m in models:
             if m.get("prompt_style") == "sdxl":
-                parts = [desc, look["setting"], look["visual_style"], f"{palette} colour palette", f"{look['mood']} mood",
-                         kind_look, "85mm lens, softbox lighting" if ad else "35mm lens, motivated natural lighting",
+                parts = [desc, rec, look["setting"], look["visual_style"], f"{palette} colour palette", f"{look['mood']} mood",
+                         kind_look, ("85mm lens, " if ad else "35mm lens, ") + light if light else
+                         ("85mm lens, softbox lighting" if ad else "35mm lens, motivated natural lighting"),
                          "sharp focus, high detail"]
                 prompt = ", ".join(x.strip(" ,.") for x in parts if x and x.strip(" ,."))
                 neg = ", ".join(x for x in ["text, watermark, logo, blurry, lowres, deformed, extra fingers, "
@@ -801,7 +874,10 @@ class OfflineDirector(BaseDirector):
                 prompt = (f"A {kind_look}: {desc.rstrip('.')}. The setting is {look['setting'].rstrip('.')}, "
                           f"styled as {look['visual_style'].rstrip('.')}, with a {palette} palette and a "
                           f"{look['mood'].rstrip('.')} mood. "
-                          + ("Shot on an 85mm lens with soft, directional light, crisp focus on the product, no text."
+                          + (f"Featuring {rec.rstrip('.')}, looking the same as in the other shots. " if rec else "")
+                          + (f"Shot on {'an 85mm' if ad else 'a 35mm'} lens; lighting: {light.rstrip('.')}; no text."
+                             if light else
+                             "Shot on an 85mm lens with soft, directional light, crisp focus on the product, no text."
                              if ad else "Shot on a 35mm lens with motivated, atmospheric light, no text.")
                           + (f" Avoid {avoid.rstrip('.')}." if avoid else ""))
                 neg = ""
@@ -818,9 +894,14 @@ class OfflineDirector(BaseDirector):
         ad = is_advert(brief)
         subj = (brief.get("product") or "the product") if ad else (_subject(brief) or "the subject")
         look = "high-end commercial look" if ad else f"cinematic {kind_label(brief)} look"
-        mood = _clean((concept or {}).get("mood"))
+        c = concept or {}
+        mood = _clean(c.get("mood"))
         if mood:
             look = f"{mood} mood, {look}"
+        # From the approved theme, on shots after the first.
+        light = _clean(c.get("lighting")) or "soft light glides across the surfaces"
+        style = _clean(c.get("camera_style"))
+        rec = _recurring_text(c.get("recurring"))
         prompts = []
         for m in models:
             if m.get("prompt_style") == "none":
@@ -828,8 +909,11 @@ class OfflineDirector(BaseDirector):
             else:
                 prompts.append({"model_id": m["id"], "prompt": (
                     f"{subj} stays the focus of the frame. Over about {clip_seconds:g} seconds the camera "
-                    f"performs a smooth {cam} while soft light glides across the surfaces and subtle atmosphere "
-                    f"drifts through the scene. Cinematic, steady, {look}."),
+                    f"performs a smooth {cam} while {light.rstrip('.')} and subtle atmosphere "
+                    f"drifts through the scene."
+                    + (f" Camera style: {style.rstrip('.')}." if style else "")
+                    + (f" Keep {rec.rstrip('.')} unchanged." if rec else "")
+                    + f" Cinematic, steady, {look}."),
                     "negative_prompt": "morphing, warping, jitter, flicker, distorted text, extra limbs, low quality",
                     "motion_intensity": "medium"})
         return {"prompts": prompts}
@@ -861,6 +945,81 @@ class OfflineDirector(BaseDirector):
                 "voiceover": f"{brief.get('message') or 'Something new is here.'} {p}. "
                              f"{brand.get('tagline') or ''} {brand.get('cta') or 'Shop now'}.".strip(),
                 "end_card_color": next((c for c in brand.get("colors") or [] if str(c).startswith("#")), "#111111")}
+
+    def theme(self, brief, references, concept, hero, images, clips, shots, clip_seconds, image_models,
+              video_models, current=None, change=None, preferred=None):
+        return offline_theme(self, brief, concept, hero, shots, image_models, video_models, current, change,
+                             preferred)
+
+
+# Lighting and camera style per kind of video for the offline theme.
+KIND_LIGHT = {
+    "advert": ("soft directional key light with a gentle rim, clean highlights on the product",
+               "steady, precise moves: slow push-ins, macro slides and orbits around the hero"),
+    "short_film": ("motivated natural light from windows and practical lamps, soft shadows",
+                   "observational and close: slow push-ins, gentle handheld, rack focus on faces"),
+    "music_video": ("bold coloured light, strong contrast and moving light sources",
+                    "dynamic moves that cut on the beat: orbits, fast push-ins, lateral glides"),
+    "explainer": ("bright, even, shadow-free light that keeps every detail clear",
+                  "calm, centred framing; slow, steady push-ins on the thing being explained"),
+    "documentary": ("available natural light, real textures, nothing staged",
+                    "handheld observational camera, patient framing, slow pans"),
+    "social": ("crisp, bright light with punchy highlights",
+               "close, quick and varied: snap push-ins, surprising angles"),
+    "other": ("soft natural light with considered contrast",
+              "smooth, purposeful camera moves at a calm pace"),
+}
+
+
+def _theme_pick(models: list[dict], preferred: list[str]) -> str | None:
+    ids = [m["id"] for m in models]
+    return next((i for i in preferred if i in ids), ids[0] if ids else None)
+
+
+def offline_theme(director, brief, concept, hero, shots, image_models, video_models, current=None,
+                  change=None, preferred=None):
+    """The theme from templates (free, no API): the look in force, lighting and camera for the kind of
+    video, the subject as the recurring element, the models the approved work came from, and a shot
+    list of the requested length that starts with the hero shot. A change in words is added to the
+    visual style; the rest of the current theme is kept."""
+    b = brief or {}
+    kind = "advert" if is_advert(b) else video_kind(b)
+    pref = preferred or {}
+    look = fill_look(concept, b, concept)
+    if current:
+        light, cam = current.get("lighting") or "", current.get("camera_style") or ""
+        recurring = list(current.get("recurring") or [])
+        plan = [dict(x) for x in current.get("shots") or []]
+    else:
+        light, cam = KIND_LIGHT.get(kind, KIND_LIGHT["other"])
+        subj = (b.get("product") if kind == "advert" else None) or _subject(b) or "the subject"
+        recurring = [{"name": subj[:80], "description": f"{subj}, looking the same in every shot as in the "
+                                                        f"approved images ({look['setting']})."}]
+        plan = []
+    if len(plan) != shots:
+        made = director.concepts(b, [], [], count=1, shots=shots)["concepts"][0]["shots"]
+        plan = (plan + made[len(plan):])[:shots]
+    if plan and hero and not current:
+        plan[0] = {"description": _clean(hero.get("description")) or plan[0]["description"],
+                   "camera": _clean(hero.get("camera")) or plan[0]["camera"]}
+    note = "Kept the look of the approved images and clips (offline director)."
+    prev = (current or {}).get("offline_change") or {}
+    offline_change = prev or None
+    if change:
+        if prev.get("style") and look["visual_style"] == prev["style"]:
+            # The visual style is still what the last revision made it: take that wording out again, so
+            # a new change replaces the earlier one instead of piling onto the visual style.
+            look["visual_style"] = prev.get("base") or look["visual_style"]
+        base = look["visual_style"].rstrip(", ")
+        look["visual_style"] = f"{base}, {_clean(change)}"
+        offline_change = {"base": base, "text": _clean(change), "style": look["visual_style"]}
+        note = "Added your change to the visual style (offline director); it replaces any earlier change."
+    return {**look, "offline_change": offline_change, "lighting": light, "camera_style": cam, "recurring": recurring,
+            "image_model": (current or {}).get("image_model") if (current or {}).get("image_model") in
+            [m["id"] for m in image_models] else _theme_pick(image_models, pref.get("image", [])),
+            "video_model": (current or {}).get("video_model") if (current or {}).get("video_model") in
+            [m["id"] for m in video_models] else _theme_pick(video_models, pref.get("video", [])),
+            "shots": plan, "note": note}
 
 
 def make_director(settings: dict) -> BaseDirector:

@@ -482,6 +482,23 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def changes(self, pid, cid):
             self._json(202, self._need_studio().request_changes(pid, cid, self._json_body().get("text", "")))
 
+        # -- the theme of the whole video: proposed after approved images and clips, agreed by the person --
+        @route("POST", rf"/api/projects/{ID}/theme")
+        def propose_theme(self, pid):
+            self._json(202, self._need_studio().propose_theme(pid))
+
+        @route("PATCH", rf"/api/projects/{ID}/theme")
+        def patch_theme(self, pid):
+            self._json(200, self._need_studio().update_theme(pid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/theme/changes")
+        def theme_changes(self, pid):
+            self._json(202, self._need_studio().request_theme_changes(pid, self._json_body().get("text", "")))
+
+        @route("POST", rf"/api/projects/{ID}/theme/approve")
+        def approve_theme(self, pid):
+            self._json(200, self._need_studio().approve_theme(pid, self._flag("approved")))
+
         @route("POST", rf"/api/projects/{ID}/copy")
         def ad_copy(self, pid):
             self._json(202, self._need_studio().ad_copy(pid))
