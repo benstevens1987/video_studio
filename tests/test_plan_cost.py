@@ -363,8 +363,8 @@ class EstimateTests(ClaudeCase):
         pid = self.studio.projects.create({"brief": {**SHORT_FILM, "duration_seconds": 30}})["id"]
         est = self.studio.director_estimate(pid, {"step": "video"})
         by = {c["action"]: c["count"] for c in est["calls"]}
-        self.assertEqual(by, {"plan_image_prompts": 1, "image_prompts": 9, "video_prompts": 10})  # 30 s / 3 s clips
-        self.assertEqual(est["total_calls"], 20)
+        self.assertEqual(by, {"theme": 1, "plan_image_prompts": 1, "image_prompts": 9, "video_prompts": 10})  # 30 s / 3 s clips; the theme first
+        self.assertEqual(est["total_calls"], 21)
 
     def test_estimate_for_a_video_not_made_yet_and_advert_copy(self):
         est = self.studio.director_estimate(None, {"step": "video", "brief": {

@@ -274,6 +274,12 @@ def upgrade_project(p: dict) -> dict:
             c["favorite"] = a == "approved"
     p.setdefault("pending", [])
     p.setdefault("clip_rounds", [])
+    p.setdefault("theme", None)
+    if "theme_required" not in p:
+        # Projects saved before the theme step whose later shots already have work carry on as they
+        # were; every other project agrees its theme before the rest of the video is made.
+        later = (p.get("shots") or [])[1:]
+        p["theme_required"] = not any(s.get("images") or s.get("videos") for s in later)
     return p
 
 
@@ -338,9 +344,80 @@ def project_stage(p: dict) -> str:
     if not p.get("concept_id"):
         return "concepts"
     shots = p.get("shots") or []
+    if needs_theme(p):
+        return "theme"
     if shots and all(s.get("chosen_video_id") for s in shots):
         return "finish"
     return shot_stage(shots[0]) if shots else "concepts"
+
+
+# -- the theme of the whole video ------------------------------------------------------------------
+# Agreed after the person approves images and example clips on the hero shot. Its look (visual_style,
+# palette, mood, setting, idea) is the concept's look in force, set with apply_look(stage="theme"), so
+# there is one place for the look; ``p["theme"]`` holds the rest and the approval.
+THEME_FIELDS = ("lighting", "camera_style", "recurring", "image_model", "video_model", "shots")
+THEME_EDITABLE = LOOK_FIELDS + THEME_FIELDS
+THEME_STATUSES = ("none", "writing", "failed", "proposed", "approved", "needs_approval")
+
+
+def hero_clips_approved(p: dict) -> bool:
+    """The person approved at least one finished image and one finished clip on the hero shot."""
+    shot = (p.get("shots") or [None])[0]
+    if not shot:
+        return False
+    ok = lambda cs: any(c.get("approval") == "approved" and c.get("status") == "done" for c in cs)  # noqa: E731
+    return ok(shot.get("images", [])) and ok(shot.get("videos", []))
+
+
+def theme_concept(p: dict) -> dict | None:
+    return next((c for c in p.get("concepts", []) if c["id"] == p.get("concept_id")), None)
+
+
+def theme_status(p: dict) -> str:
+    """none | writing | failed | proposed | approved | needs_approval (computed, never stored)."""
+    t = p.get("theme")
+    if any(x.get("t") == "theme" for x in p.get("pending", [])):
+        return "writing"
+    if not t or not t.get("version"):
+        return "failed" if t and t.get("error") else "none"
+    a = t.get("approved")
+    if not a:
+        return "proposed"
+    look = (theme_concept(p) or {}).get("look") or {}
+    same = a.get("version") == t["version"] and a.get("look_version") == look.get("version") \
+        and a.get("concept_id") == p.get("concept_id")
+    return "approved" if same else "needs_approval"
+
+
+def theme_approved(p: dict) -> bool:
+    return theme_status(p) == "approved"
+
+
+def needs_theme(p: dict) -> bool:
+    """The theme step is where the project is: clips approved, theme not (or no longer) approved."""
+    return bool(p.get("theme_required", True)) and hero_clips_approved(p) and not theme_approved(p)
+
+
+def theme_view(p: dict) -> dict | None:
+    """The theme as the screens see it: its own fields plus the look in force from the concept."""
+    t = p.get("theme")
+    status = theme_status(p)
+    if not t and status == "none":
+        return None
+    t = copy.deepcopy(t or {})
+    c = theme_concept(p) or {}
+    look = c.get("look") or {}
+    out = {"status": status, "version": t.get("version", 0)}
+    for k in LOOK_FIELDS:
+        out[k] = list(c.get(k) or []) if k == "palette" else str(c.get(k) or "")
+    for k in THEME_FIELDS:
+        out[k] = t.get(k, [] if k in ("recurring", "shots") else ("" if k in ("lighting", "camera_style") else None))
+    out.update({k: t.get(k) for k in ("note", "source", "model", "proposed_at", "edited_at", "error",
+                                       "approved", "requests", "edited", "model_choices")})
+    out["look_version"] = look.get("version")
+    out["writing"] = status == "writing"
+    out["pending"] = [copy.deepcopy(x) for x in p.get("pending", []) if x.get("t") == "theme"]
+    return out
 
 
 def _all_stopped(cands: list) -> dict | None:
@@ -501,7 +578,7 @@ class ProjectStore:
                 "stage": project_stage(p), "aspect_ratio": p["brief"].get("aspect_ratio"),
                 "product": p["brief"].get("product"), "video_type": video_type_of(p["brief"]),
                 "thumbnail_url": thumb, "shots": len(p.get("shots", [])),
-                "busy": bool(p.get("busy")), "failed": project_failure(p),
+                "busy": bool(p.get("busy")), "failed": project_failure(p), "theme_status": theme_status(p),
                 "director_cost_usd": p["director_usage"]["cost_usd"]}
 
     def get(self, pid: str) -> dict | None:
@@ -525,6 +602,8 @@ class ProjectStore:
         for e in v.get("exports", []):
             e["file_url"] = f"/projects/{p['id']}/assets/{e['file']}" if e.get("file") else None
         v["exploration"] = exploration_view(p)
+        v["theme"] = theme_view(p)
+        v["theme_required"] = bool(p.get("theme_required", True))
         return v
 
     # -- mutations ---------------------------------------------------------
@@ -535,6 +614,7 @@ class ProjectStore:
         p = {"id": new_id(), "name": name, "created_at": now(), "updated_at": now(), "version": 0,
              "brief": brief, "concepts": [], "concept_id": None, "shots": [], "copy": None, "exports": [],
              "busy": None, "last_error": None, "activity": [], "pending": [], "clip_rounds": [],
+             "theme": None, "theme_required": True,
              "director_usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "calls": 0},
              "options": {"image_models": data.get("image_models"), "video_models": data.get("video_models")}}
         with self.lock:
