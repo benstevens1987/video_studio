@@ -862,3 +862,28 @@ corrected after a real run (Juggernaut XL 1 min 59 s for a 1344×768 image, LTX-
 still rough). Jobs run **one at a time** (they share the Mac's unified memory): two images are ~4 min,
 2 approved images × 2 clips ~26 min, and **a whole 30 s video (9 more images and clips) is about 77 min**.
 Show ETAs and let people keep working (edit copy, add shots) while the queue runs.
+
+## The things an idea needs, then scenes (task 06f)
+
+Page one of the idea sends these extra brief fields (all optional; only `description` is required), and
+every director call gets them: `must_show` (list of names: "Who or what must be shown?"), `setting`,
+`what_happens`, `tone` (mood or style), `avoid`, and for adverts `product`, `brand.name` and
+`closing_message`.
+
+| Method | Path | What it does |
+| --- | --- | --- |
+| POST | `/api/projects/{id}/things/plan` | One director call (`things_plan`, strict `THINGS_SCHEMA`; offline: word rules) lists `p.things.items`: `{id, name, description, why, kind: person\|object\|place, by, approved_id}` and `p.things.scene`. One thing only → `status: "single"` (no list, no scenes). Everything in `must_show` is on the list, with the person's name for it. |
+| PATCH | `/api/projects/{id}/things` | `{things: [{id?, name, description, kind?}], scene?}`: rename, edit, remove or add. |
+| GET | `/api/projects/{id}/things/pictures` | `{picture_count, to_make, model_ids, estimate_seconds, combine}` before "Make pictures". |
+| POST | `/api/projects/{id}/things/pictures` | A picture of every thing without a choice, one per quick image model, each alone on a plain background, in `p.things.images` (each with `thing_id`). `{thing_id}`: try again for that thing only. Refused (409) when no combining model is installed. |
+| POST | `/api/projects/{id}/things/{tid}/photo` | `{reference_id}` of an uploaded photo: approved at once for that thing, replaces the earlier choice; no pictures are made for it. |
+| POST | `/api/projects/{id}/things/{tid}/approve` | `{candidate_id}` (null un-approves): one approved picture per thing. |
+| POST | `/api/projects/{id}/things/scenes` | When every thing is approved: `{count}` (default 2) scene pictures on the hero shot, made by the combining model from the approved pictures (`reference_image_ids`, `scene: true`). Approve them as images; clips start from them. |
+| POST | `/api/projects/{id}/things/whole-scene` | No combining model: carry on as before with one whole-scene prompt that describes every thing. |
+| POST | `/api/projects/{id}/things/skip` | Treat the idea as one thing. |
+| GET | `/api/combine` | `{available, model, models, message}`: the combining models (FLUX.2 klein 4B: 2 pictures; Qwen-Image-Edit-2511: 3, listed but not wired yet), with licence, size and the command. Nothing is downloaded. |
+
+Candidate routes (`/candidates/{cid}/reject`, `/changes`, `/retry`...) work on thing pictures too. Shots get
+`things: [thing ids]` when the theme's shot list is applied; `PATCH /shots/{sid}` takes `{things: [...]}`
+(or `null` for "from its words"). The whole-video build gives each shot's image the approved pictures of
+its things as reference pictures, when the theme's image model takes them.

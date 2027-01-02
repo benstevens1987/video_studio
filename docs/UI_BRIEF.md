@@ -449,3 +449,23 @@ Return the three files in full, each wrapped exactly like this (no other text be
 Write complete, working, production-quality code. No placeholders and no "TODO: implement".
 If you must cut something, keep the core flow (wizard → concepts → images → pick → motion →
 pick → finish/export, with live updates) rock solid and polished.
+
+## Idea and Images pages (task 06f)
+
+Page one is "What’s the video?": "Your idea" (required; empty says "Tell us what the video is about."),
+"Who or what must be shown?" (comma between each), "Setting", and "More details" with "What happens?",
+"Mood or style", "Anything to avoid?", "Product", "Brand" and "Closing message". The button is "Continue
+to images". Uploads, links and style or motion references stay on the form as before.
+
+Page two (Images, still step 1 of the bar) reads the idea, then shows "Check what’s in the video before
+you make any pictures." with one editable row per thing (name, how it looks, why), a bin, "Add another",
+"Upload your own" (person rows say "Only use a photo of someone who has agreed to it."; over 25 MB says
+"Choose a photo up to 25 MB."), the count of pictures and the time, and "Make pictures". Each thing is its
+own group: "Approve" (one per group), "Try again" for that thing only, "Replace" after an own photo. When
+every thing is approved: "Make scenes"; scenes appear in the usual image grid and go on to example clips.
+No combining model: a notice with the size and command, "Check again" and "Carry on with one picture of
+the whole scene". One thing (the red fox): no list and no scenes.
+
+Not done yet in this run: the design's full layouts for states 03–17 (summary links, Undo on remove and
+reject, per-picture "Ask for a change" field next to a thing picture, the 768/375 px rearrangements),
+and the scene review that compares the scene with the approved pictures.

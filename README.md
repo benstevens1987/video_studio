@@ -503,3 +503,25 @@ exports), `settings.json` (incl. `comfy_dir`, `models_dir`, `file_overrides`; `C
 (the model-folder options your ComfyUI was last seen running with), `model_stats.json`
 (learnt timings), `jobs.json` (the legacy simple request queue) and `real_test/` (the test run's own
 project and `last_report.json`).
+
+## Every picture an idea needs (task 06f)
+
+"An advert showing someone drinking a bottle of beer" needs two pictures: the drinker and the bottle. The
+first page only asks about the video (just the idea is required). The images page then lists what the
+video needs (one director call, or simple word rules offline), lets you rename, edit, remove or add a
+thing, or upload your own photo of it, makes a picture of each thing alone on a plain background with
+the quick image models, one approved per thing, and then combines them into scene pictures with a
+combining model. The approved pictures stay with the theme and go to every later shot of the whole-video
+build that shows that thing. A one-subject idea ("a red fox exploring a snowy town") skips all this.
+
+Combining models: FLUX.2 klein 4B (Apache 2.0, commercial and UK use allowed; bf16, about 16 GB with its
+text encoder and VAE; runs on PyTorch MPS; its edit template takes 2 pictures) is used when installed.
+Qwen-Image-Edit-2511 (Apache 2.0; up to 3 pictures; fp8 doesn't run on the Mac, GGUF Q8_0 about 22 GB
+plus the 16.6 GB text encoder) is listed as the stronger option but isn't wired in yet. With more things
+than a model takes, the place is left to the words first. No combining model installed: the app says so
+before any picture is made and offers to carry on with one whole-scene prompt. Nothing downloads by itself.
+
+Combining has not been tried for real. To try it with two pictures on the Mac, with FLUX.2 klein 4B
+installed and ComfyUI running:
+
+    python3 -m studio.server --port 8765 &  sleep 3; P=$(curl -s -XPOST localhost:8765/api/projects -H 'Content-Type: application/json' -d '{"brief":{"description":"An advert showing someone drinking a bottle of beer","video_type":"advert"}}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])'); curl -s -XPOST localhost:8765/api/projects/$P/things/plan >/dev/null; sleep 5; curl -s -XPOST localhost:8765/api/projects/$P/things/pictures -d '{"models":["flux2_klein_4b"]}' >/dev/null; echo "Approve one picture per thing at http://localhost:8765/v/$P/images, then press Make scenes."

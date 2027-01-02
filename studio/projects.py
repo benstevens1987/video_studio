@@ -644,6 +644,9 @@ class ProjectStore:
             s["stage"] = shot_stage(s)
             for c in s["images"] + s["videos"]:
                 c["file_url"] = f"/projects/{p['id']}/assets/{c['file']}" if c.get("file") else None
+        if isinstance(v.get("things"), dict):   # pictures of each thing (task 06f)
+            for c in v["things"].get("images", []):
+                c["file_url"] = f"/projects/{p['id']}/assets/{c['file']}" if c.get("file") else None
         for e in v.get("exports", []):
             e["file_url"] = f"/projects/{p['id']}/assets/{e['file']}" if e.get("file") else None
         v["exploration"] = exploration_view(p)

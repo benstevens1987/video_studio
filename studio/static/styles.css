@@ -406,3 +406,14 @@ main { max-width: 1440px; margin: 0 auto; padding: 32px 32px 48px; outline: none
   .model-eta { grid-column: 3; text-align: right; }
 }
 @media (max-width: 600px) { .action-bar .btn { width: 100%; } }
+
+/* Task 06f: page two, the things an idea needs */
+.more-details { margin: 8px 0 16px; }
+.more-details summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
+.things-panel { display: grid; gap: 20px; margin: 16px 0 24px; }
+.thing-row { border: 1px solid var(--border, #34373B); border-radius: 14px; padding: 16px; display: grid; gap: 12px; }
+.thing-fields { display: grid; gap: 8px; }
+.thing-pics { display: flex; flex-wrap: wrap; gap: 20px; }
+.thing-pic { display: grid; gap: 8px; width: min(240px, 100%); }
+.thing-pic img { width: 100%; border-radius: 14px; background: #1D1F21; }
+.thing-pic.chosen img { outline: 3px solid #FFDE59; outline-offset: 2px; }

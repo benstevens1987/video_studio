@@ -1159,11 +1159,38 @@
     const refError = h("p", { class: "error-text", role: "alert" });
     const refList = h("ul", { class: "refs", "aria-label": "References" });
     const formError = h("p", { class: "error-text", role: "alert" });
-    const submit = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Make images", icon("arrow"));
+    const submit = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Continue to images", icon("arrow"));
+
+    // Page one (task 06f): only the idea is required; the director works out what is left empty.
+    const opt = (id, label, ph) => {
+      const inp = h("input", { class: "input", type: "text", id, maxlength: 300, placeholder: ph });
+      return { inp, el: h("div", { class: "field" }, h("label", { class: "label", for: id }, label, h("span", { class: "muted", text: "Optional" })), inp) };
+    };
+    const mustShow = opt("must-show", "Who or what must be shown?", "e.g. a woman in her thirties, a bottle of beer (comma between each)");
+    const setting = opt("setting", "Setting", "e.g. a busy pub at night");
+    const happens = opt("what-happens", "What happens?", "e.g. she takes the first sip and smiles");
+    const mood = opt("mood", "Mood or style", "e.g. warm, golden-hour, relaxed");
+    const avoid = opt("avoid", "Anything to avoid?", "e.g. no crowds");
+    const product = opt("product", "Product", "Advert only");
+    const brandName = opt("brand-name", "Brand", "Advert only. Left empty: an invented, plain label");
+    const closing = opt("closing", "Closing message", "Advert only");
+    const moreDetails = h("details", { class: "more-details" }, h("summary", { text: "More details" }),
+      happens.el, mood.el, avoid.el, product.el, brandName.el, closing.el);
+    const briefExtras = () => {
+      const v = (o) => o.inp.value.trim();
+      const out = { must_show: v(mustShow).split(",").map((x) => x.trim()).filter(Boolean), setting: v(setting),
+        what_happens: v(happens), tone: v(mood), avoid: v(avoid) };
+      if (v(product)) out.product = v(product);
+      if (v(closing)) out.closing_message = v(closing);
+      if (v(brandName)) out.brand = { name: v(brandName) };
+      return out;
+    };
 
     const form = h("form", { class: "composer", novalidate: true },
-      h("h1", { text: "New video" }),
-      h("div", { class: "field" }, h("label", { class: "label", for: "desc", text: "Description" }), desc),
+      h("h1", { text: "What’s the video?" }),
+      h("div", { class: "field" }, h("label", { class: "label", for: "desc", text: "Your idea" }), desc,
+        h("p", { class: "muted small", text: "Just the idea is enough. The director will fill in the gaps." })),
+      mustShow.el, setting.el, moreDetails,
       h("div", { class: "field" },
         h("label", { class: "label", for: "kind" }, "Kind of video", h("span", { class: "muted", text: "Optional" })),
         h("div", { class: "select-wrap plain" }, kind, icon("down", "i chev"))),
@@ -1310,7 +1337,7 @@
       e.preventDefault();
       showErr(formError, "");
       const text = desc.value.trim();
-      if (!text) { showErr(formError, "Describe the video first: the subject, the setting and how it moves."); desc.focus(); return; }
+      if (!text) { showErr(formError, "Tell us what the video is about."); desc.focus(); return; }
       if (pending > 0) return showErr(formError, "Please wait for the uploads to finish.");
       submit.disabled = true;
       submit.replaceChildren(h("span", { class: "spinner", "aria-hidden": "true" }), "Starting…");
@@ -1318,6 +1345,7 @@
         // Never a product from the description: it would turn any short idea into an advert.
         const body = Logic.newProjectBody(text, { aspect_ratio: aspect.value, duration_seconds: duration,
           reference_ids: [...refs.keys()], video_type: wantedKind });
+        Object.assign(body.brief || body, briefExtras());
         let p = await api("POST", "/api/projects", body);
         if (!wantedKind) store.set(`vs.typeguess.${p.id}`, true); // the kind shown is the app's guess
         state.project = p;
@@ -1330,7 +1358,7 @@
         showErr(formError, err.message);
       } finally {
         submit.disabled = false;
-        submit.replaceChildren("Make images", icon("arrow"));
+        submit.replaceChildren("Continue to images", icon("arrow"));
       }
     });
 
@@ -1849,11 +1877,98 @@
     const bar = h("div", { class: "action-bar" }, summary, next);
     const kindPick = typePicker(pid, "images");
     const offerBox = h("div");
+    const thingsBox = h("div");
     const make = h("button", { type: "button", class: "btn btn-primary", text: "Make images", hidden: true });
     bar.appendChild(make);
     const el = h("div", null, head.el,
       h("div", { class: "screen-head" }, h("div", null, h("h1", { text: "Choose your images" }), sub), kindPick.el),
-      status, offerBox, emptyBox, grid, ask, bar);
+      status, thingsBox, offerBox, emptyBox, grid, ask, bar);
+
+    // Page two (task 06f): what the video needs, a picture of each thing, then scenes.
+    let planAsked = false;
+    function thingPanel(p) {
+      const t = p.things;
+      if (!t) {
+        if (!planAsked && !p.busy && !(Logic.heroShot(p) || { images: [] }).images.length) {
+          planAsked = true;
+          api("POST", `/api/projects/${pid}/things/plan`).then((out) => { state.project = out; update(); }).catch(toastError);
+        }
+        return null;
+      }
+      if (t.status === "planning") return h("p", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Reading your idea…");
+      if (t.status === "single" || t.status === "whole_scene") return null;
+      const post = (path, body) => api("POST", `/api/projects/${pid}/things${path}`, body || {})
+        .then((out) => { state.project = out; update(); }).catch(toastError);
+      const rows = t.items.map((x) => {
+        const name = h("input", { class: "input", type: "text", value: x.name, "aria-label": "Name" });
+        const descr = h("input", { class: "input", type: "text", value: x.description, "aria-label": "How it looks" });
+        const save = () => api("PATCH", `/api/projects/${pid}/things`, { things: t.items.map((y) => y.id === x.id
+          ? { id: y.id, name: name.value, description: descr.value } : { id: y.id, name: y.name, description: y.description }) })
+          .then((out) => { state.project = out; }).catch(toastError);
+        name.onchange = save; descr.onchange = save;
+        const remove = h("button", { type: "button", class: "btn btn-quiet", "aria-label": `Remove ${x.name}`, onclick: () =>
+          api("PATCH", `/api/projects/${pid}/things`, { things: t.items.filter((y) => y.id !== x.id).map((y) => ({ id: y.id, name: y.name, description: y.description })) })
+            .then((out) => { state.project = out; update(); }).catch(toastError) }, icon("trash"));
+        const file = h("input", { type: "file", accept: "image/jpeg,image/png,image/gif,image/webp,image/heic,image/avif", hidden: true });
+        file.onchange = () => {
+          const f = file.files[0];
+          if (!f) return;
+          if (f.size > 25 * 1024 * 1024) { toast("Choose a photo up to 25 MB.", { tone: "error" }); return; }
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", `/api/references/upload?${new URLSearchParams({ filename: f.name })}`);
+          xhr.setRequestHeader("Content-Type", f.type || "application/octet-stream");
+          xhr.onload = () => {
+            const body = safeJson(xhr.responseText) || {};
+            if (xhr.status === 201) post(`/${x.id}/photo`, { reference_id: body.id });
+            else toast(body.error || "Use a JPG, PNG, GIF, WebP, HEIC or AVIF photo.", { tone: "error" });
+          };
+          xhr.send(f);
+        };
+        const pics = (t.images || []).filter((c) => c.thing_id === x.id && c.status !== "cancelled");
+        const picRow = h("div", { class: "thing-pics" }, pics.map((c) => {
+          const chosen = x.approved_id === c.id;
+          const img = c.status === "done" && c.file_url ? h("img", { src: c.file_url, alt: `${x.name}`, loading: "lazy" })
+            : h("span", { class: "muted small", text: c.status === "failed" ? "Picture failed" : "Making…" });
+          return h("div", { class: `thing-pic${chosen ? " chosen" : ""}` }, img,
+            c.status === "done" ? h("button", { type: "button", class: chosen ? "btn" : "btn btn-primary", text: chosen ? (c.source === "upload" ? "Your photo" : "Approved") : "Approve",
+              onclick: () => post(`/${x.id}/approve`, { candidate_id: chosen ? null : c.id }) }) : null);
+        }));
+        return h("div", { class: "thing-row", "data-thing": x.id },
+          h("div", { class: "thing-fields" }, name, descr, x.why ? h("p", { class: "muted small", text: x.why }) : null,
+            x.kind === "person" ? h("p", { class: "muted small", text: "Only use a photo of someone who has agreed to it." }) : null),
+          h("div", { class: "actions" },
+            h("button", { type: "button", class: "btn", onclick: () => file.click() }, icon("upload"), x.approved_id ? "Replace" : "Upload your own"), file,
+            t.status !== "planned" && !x.approved_id ? h("button", { type: "button", class: "btn btn-quiet", text: "Try again", onclick: () => post("/pictures", { thing_id: x.id }) }) : null,
+            remove), picRow);
+      });
+      const add = h("button", { type: "button", class: "btn btn-quiet", onclick: () =>
+        api("PATCH", `/api/projects/${pid}/things`, { things: [...t.items.map((y) => ({ id: y.id, name: y.name, description: y.description })), { name: "New thing", description: "" }] })
+          .then((out) => { state.project = out; update(); }).catch(toastError) }, icon("plus"), "Add another");
+      const kids = [h("h2", { text: t.status === "planned" ? "Check what’s in the video before you make any pictures." : "Choose one picture of each thing" }), ...rows, add];
+      const allChosen = t.items.every((x) => x.approved_id);
+      const combine = thingInfo && thingInfo.combine;
+      if (combine && !combine.available) {
+        kids.push(h("div", { class: "notice", "data-tone": "warn" }, icon("alert"), h("div", null,
+          h("strong", { text: "No combining model is installed" }), h("p", { text: combine.message }),
+          h("div", { class: "actions" }, h("button", { type: "button", class: "btn", text: "Check again", onclick: () => { thingKey = null; update(); } }),
+            h("button", { type: "button", class: "btn btn-primary", text: "Carry on with one picture of the whole scene", onclick: () => post("/whole-scene") })))));
+      } else if (t.status === "planned" || !allChosen) {
+        const n = thingInfo ? thingInfo.picture_count : 0;
+        kids.push(h("div", { class: "actions" }, thingInfo ? h("span", { class: "muted small", text: `${plural(n, "picture")} · about ${Logic.mins(thingInfo.estimate_seconds)}` }) : null,
+          t.status === "planned" ? h("button", { type: "button", class: "btn btn-primary", text: "Make pictures", onclick: () => post("/pictures") }) : null));
+      }
+      if (allChosen && t.status !== "scenes") kids.push(h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-primary", text: "Make scenes", onclick: () => post("/scenes") })));
+      return h("section", { class: "things-panel", "aria-label": "What the video needs" }, kids);
+    }
+    let thingInfo = null, thingKey = null;
+    function refreshThingInfo(p) {
+      const t = p.things;
+      if (!t || !["planned", "pictures"].includes(t.status)) return;
+      const key = `${t.items.map((x) => x.id + (x.approved_id || "")).join(",")}|${t.status}`;
+      if (key === thingKey) return;
+      thingKey = key;
+      api("GET", `/api/projects/${pid}/things/pictures`).then((out) => { if (thingKey === key) { thingInfo = out; update(); } }).catch(() => {});
+    }
 
     // The model chooser (before the first images) and the offers after a round, from the server.
     let choices = null, choicesKey = null, ticked = null, starting = false;
@@ -2039,6 +2154,9 @@
         return;
       }
       if (p.name) document.title = `${p.name} · Images · Video Studio`;
+      refreshThingInfo(p);
+      const tp = thingPanel(p);
+      thingsBox.replaceChildren(...(tp ? [tp] : []));
       // New or half-started project: finish setting it up (by itself only if nothing failed yet).
       const shot = Logic.heroShot(p);
       const bootFail = BootFail.get(pid);
