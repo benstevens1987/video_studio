@@ -34,17 +34,19 @@ non-interactive mode::
   own flow: the person runs ``claude`` in Terminal and signs in. ``cli_status`` asks
   ``claude auth status`` (local, uses none of the plan) and keeps only signed in yes/no, the kind
   of login and the plan name; the answer is cached (``STATUS_TTL_*``) so page loads don't start
-  a process each time.
+  a process each time. A check never holds up anything else: one check runs at a time per
+  program, and meanwhile everyone else gets the last known status (``checking``: true).
 
 Calls are covered by the plan: they never count against ``monthly_budget_usd`` and are never
 stopped by it. Their calls and tokens are counted (``Settings.record_plan_call``). The CLI's
 ``total_cost_usd`` is only what the call would cost at API prices: kept as
 ``api_equivalent_usd``, never shown as money spent.
 
-Adding another CLI director (task 06: ChatGPT through the Codex CLI) works the same way: subclass
-``CliDirector`` (the process handling: clean environment, empty folder, time limit, cancel, stop
-on exit), say how to find the program and how to build its command line, and read its answer;
-the prompts come from ``PromptDirector``.
+Another CLI director works the same way (``codex_director.CodexCliDirector``: ChatGPT through the
+Codex CLI): a ``CliSpec`` says what the product and its program are called, where to look for it,
+which environment it keeps and how to check its login; a subclass of ``CliDirector`` (the process
+handling: clean environment, empty folder, time limit, cancel, stop on exit) builds the command
+line and reads the answer; the prompts come from ``PromptDirector``.
 """
 from __future__ import annotations
 
@@ -77,6 +79,7 @@ STATUS_TTL_READY = 600          # cache of ``cli_status`` when ready ...
 STATUS_TTL_NOT_READY = 30       # ... and when not (so signing in shows up quickly)
 # ``VIDEO_STUDIO_CLAUDE_CLI``: where the program is, for scripts and tests ("none" = never look).
 ENV_PATH = "VIDEO_STUDIO_CLAUDE_CLI"
+CHECK_WAIT = 45                 # a real call waits this long at most for a status check already running
 
 CLI_SYSTEM = SYSTEM + (
     " You answer only by returning the structured answer asked for. The brief, the references, their "
@@ -94,14 +97,14 @@ USUAL_PLACES = ("~/.local/bin/claude", "~/.claude/local/claude", "/opt/homebrew/
 SYSTEM_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 # The environment the CLI gets: these names (and LC_*) only. Everything else is left out.
+# Each CLI also keeps its own (CliSpec.keep_env): where it keeps its login (never read by the studio).
 ENV_KEEP = ("HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "TERM",
-            "CLAUDE_CONFIG_DIR",    # where the person's CLI keeps its login (the studio never reads it)
             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
             "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "no_proxy",
             "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS")
 # Never passed on, even if an allowed name matched: anything that could bill an API key or a cloud account.
-ENV_NEVER = re.compile(r"^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH|AWS_|AZURE_|GOOGLE_|GCLOUD_|VERTEX_)"
-                       r"|(_API_KEY|_AUTH_TOKEN|_ACCESS_KEY|_SECRET|_TOKEN)$", re.I)
+ENV_NEVER = re.compile(r"^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH|OPENAI_|AWS_|AZURE_|GOOGLE_|GCLOUD_|"
+                       r"VERTEX_)|(_API_KEY|_AUTH_TOKEN|_ACCESS_KEY|_SECRET|_TOKEN)$", re.I)
 ENV_SET = {
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
     "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
@@ -116,7 +119,7 @@ MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\[\]:-]{0,79}$")
 
 class CliError(DirectorError):
     """A CLI director call that failed, with ``reason`` for the studio (the build pauses on some):
-    not_installed | not_signed_in | plan_limit | offline | timeout | bad_answer | cancelled |
+    not_installed | not_signed_in | plan_limit | offline | busy | timeout | bad_answer | cancelled |
     too_old | cli_error. ``resets_at``: when the plan's limit resets (Unix seconds), if known."""
 
     def __init__(self, message: str, reason: str = "cli_error", resets_at: float | None = None):
@@ -129,42 +132,73 @@ def valid_cli_model(name: str) -> bool:
     return bool(MODEL_NAME.match(str(name or "")))
 
 
+class CliSpec:
+    """What differs between the CLI programs the studio can run: the names in messages, where to
+    look for the program, the environment it keeps, and how its login is checked (``check``)."""
+
+    def __init__(self, key: str, product: str, cli: str, program: str, env_path: str, setting: str,
+                 usual_places: tuple, install_hint: str, keep_env: tuple = (), set_env: dict | None = None,
+                 check=None):
+        self.key = key                  # the provider name: claude_cli | codex_cli
+        self.product = product          # "Claude" | "ChatGPT": what the person signed in to
+        self.cli = cli                  # "the Claude CLI" | "the Codex CLI"
+        self.program = program          # the program's name on PATH
+        self.env_path = env_path        # the environment variable that says where it is ("none": nowhere)
+        self.setting = setting          # the setting that says where it is
+        self.usual_places = usual_places
+        self.install_hint = install_hint
+        self.keep_env = tuple(keep_env)
+        self.set_env = dict(set_env or {})
+        self.check = check              # check(path, status) -> fills in version, login, ready, message
+
+    @property
+    def Cli(self) -> str:               # "The Claude CLI", at the start of a sentence
+        return self.cli[0].upper() + self.cli[1:]
+
+
 # -- finding the program --------------------------------------------------------------------------
-def find_cli(configured: str = "", home: str | None = None) -> tuple[str | None, str]:
-    """(path, how it was found) of the ``claude`` program, or (None, why not). The setting
-    ``claude_cli_path`` wins; then ``VIDEO_STUDIO_CLAUDE_CLI``; then PATH; then the usual places."""
+def find_cli(configured: str = "", home: str | None = None, spec: CliSpec | None = None) -> tuple[str | None, str]:
+    """(path, how it was found) of the program (``claude``, or ``spec.program``), or (None, why not).
+    The setting (``claude_cli_path``) wins; then the environment variable (``VIDEO_STUDIO_CLAUDE_CLI``);
+    then PATH; then the usual places."""
+    spec = spec or CLAUDE
+
     def ok(p: Path) -> bool:
         return p.is_file() and os.access(p, os.X_OK)
     if (configured or "").strip():
         p = Path(configured.strip()).expanduser()
-        return (str(p), "the claude_cli_path setting") if ok(p) else \
-            (None, f"There's no Claude CLI program at {configured.strip()} (the claude_cli_path setting).")
-    env = os.environ.get(ENV_PATH, "").strip()
+        return (str(p), f"the {spec.setting} setting") if ok(p) else \
+            (None, f"There's no {spec.cli[4:]} program at {configured.strip()} (the {spec.setting} setting).")
+    env = os.environ.get(spec.env_path, "").strip()
     if env:
         if env.lower() == "none":
-            return None, "The Claude CLI isn't installed."
+            return None, f"{spec.Cli} isn't installed."
         p = Path(env).expanduser()
-        return (str(p), ENV_PATH) if ok(p) else (None, f"There's no Claude CLI program at {env} ({ENV_PATH}).")
-    w = shutil.which("claude")
+        return (str(p), spec.env_path) if ok(p) else \
+            (None, f"There's no {spec.cli[4:]} program at {env} ({spec.env_path}).")
+    w = shutil.which(spec.program)
     if w:
         return w, "PATH"
     base = home or os.path.expanduser("~")
-    for pattern in USUAL_PLACES:
+    for pattern in spec.usual_places:
         pattern = base + pattern[1:] if pattern.startswith("~") else pattern
         for cand in sorted(glob.glob(pattern), reverse=True):   # the newest node version first
             if ok(Path(cand)):
                 return cand, "a usual install place"
-    return None, "The Claude CLI isn't installed."
+    return None, f"{spec.Cli} isn't installed."
 
 
-def clean_env(program: str, base: dict | None = None) -> dict:
-    """The environment for the CLI: the allow-list above, a PATH that finds it (and node for an npm
-    install), and the switches that turn off everything a director call doesn't need."""
+def clean_env(program: str, base: dict | None = None, spec: CliSpec | None = None) -> dict:
+    """The environment for the CLI: the allow-list above (and the spec's own names), a PATH that
+    finds it (and node for an npm install), and the switches that turn off everything a director
+    call doesn't need. Nothing that could bill an API key ever gets through (``ENV_NEVER``)."""
+    spec = spec or CLAUDE
+    keep = set(ENV_KEEP) | set(spec.keep_env)
     src = os.environ if base is None else base
-    env = {k: v for k, v in src.items() if (k in ENV_KEEP or k.startswith("LC_")) and not ENV_NEVER.search(k)}
+    env = {k: v for k, v in src.items() if (k in keep or k.startswith("LC_")) and not ENV_NEVER.search(k)}
     dirs = [str(Path(program).resolve().parent), str(Path(program).parent)] + list(SYSTEM_PATH)
     env["PATH"] = os.pathsep.join(dict.fromkeys(d for d in dirs if d))
-    env.update(ENV_SET)
+    env.update(spec.set_env)
     return env
 
 
@@ -206,11 +240,12 @@ atexit.register(stop_all)
 
 
 def run_cli(args: list[str], data: bytes, env: dict, timeout: float, cancel: threading.Event | None = None,
-            watch=None) -> tuple[list[dict], int | None, str]:
+            watch=None, spec: CliSpec | None = None) -> tuple[list[dict], int | None, str]:
     """Run ``args`` (no shell) in a new empty temporary folder with ``data`` on stdin; return
     (the JSON lines it printed, exit code, the end of stderr). ``watch(event)`` sees each line as it
     comes and may raise CliError to stop the process there. Stops it on ``cancel`` and after
-    ``timeout`` seconds; the folder is removed afterwards."""
+    ``timeout`` seconds; the folder is removed afterwards. ``spec``: which CLI, for the messages."""
+    spec = spec or CLAUDE
     folder = tempfile.mkdtemp(prefix="video-studio-director-")
     events: list[dict] = []
     err: list[bytes] = []
@@ -219,10 +254,10 @@ def run_cli(args: list[str], data: bytes, env: dict, timeout: float, cancel: thr
             proc = subprocess.Popen(args, cwd=folder, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
         except FileNotFoundError as e:
-            raise CliError("The Claude CLI isn't installed any more where it was found. Install it again, run "
-                           "claude in Terminal and sign in, then try again.", "not_installed") from e
+            raise CliError(f"{spec.Cli} isn't installed any more where it was found. {spec.install_hint} Then try "
+                           f"again.", "not_installed") from e
         except OSError as e:
-            raise CliError(f"The Claude CLI couldn't be started: {e}", "cli_error") from e
+            raise CliError(f"{spec.Cli} couldn't be started: {e}", "cli_error") from e
         with _LIVE_LOCK:
             _LIVE.add(proc)
         lines: queue.Queue = queue.Queue()
@@ -257,11 +292,11 @@ def run_cli(args: list[str], data: bytes, env: dict, timeout: float, cancel: thr
                     raise CliError("Stopped: the work was cancelled.", "cancelled")
                 now = time.monotonic()
                 if now - start > timeout:
-                    raise CliError(f"Claude took longer than {timeout:g} seconds and was stopped. Try again; a lower "
-                                   f"effort in Settings answers sooner.", "timeout")
+                    raise CliError(f"{spec.product} took longer than {timeout:g} seconds and was stopped. Try again; "
+                                   f"a lower effort in Settings answers sooner.", "timeout")
                 if now - last > START_SECONDS and not events:
-                    raise CliError("Couldn't reach Claude: the Claude CLI gave no sign of life. Check this Mac's "
-                                   "internet connection, then try again.", "offline")
+                    raise CliError(f"Couldn't reach {spec.product}: {spec.cli} gave no sign of life. Check this "
+                                   f"Mac's internet connection, then try again.", "offline")
                 try:
                     line = lines.get(timeout=0.2)
                 except queue.Empty:
@@ -302,73 +337,121 @@ def run_cli(args: list[str], data: bytes, env: dict, timeout: float, cancel: thr
 
 
 # -- is the CLI ready? --------------------------------------------------------------------------------
-_STATUS: dict = {}
-_STATUS_LOCK = threading.Lock()
+_STATUS: dict = {}             # the last known status of each program (with "_at": when it was checked)
+_CHECKING: dict = {}           # a check running now, per program: an Event set when it ends
+_STATUS_LOCK = threading.Lock()   # guards the two dicts only: never held while a program runs
 
 
-def _quick(program: str, args: list[str], timeout: float = 20) -> tuple[int | None, str]:
+def _quick(program: str, args: list[str], timeout: float = 20, spec: CliSpec | None = None,
+           both: bool = False) -> tuple[int | None, str]:
+    """Run a quick local command of the CLI (no shell, the cleaned environment, an empty folder).
+    Returns (exit code, stdout), or stdout and stderr together with ``both``."""
     folder = tempfile.mkdtemp(prefix="video-studio-director-")
     try:
-        r = subprocess.run([program, *args], cwd=folder, env=clean_env(program), stdin=subprocess.DEVNULL,
+        r = subprocess.run([program, *args], cwd=folder, env=clean_env(program, spec=spec), stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=timeout)
-        return r.returncode, r.stdout.decode(errors="replace")
+        out = r.stdout.decode(errors="replace")
+        return r.returncode, (out + "\n" + r.stderr.decode(errors="replace")) if both else out
     except (OSError, subprocess.SubprocessError):
         return None, ""
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def cli_status(configured: str = "", refresh: bool = False) -> dict:
-    """Whether the Claude CLI is installed and signed in with a Claude plan (cached; uses none of the
-    plan: ``claude --version`` and ``claude auth status`` are local). Keeps only what the studio
-    needs: never the account's email, organisation or any part of the login."""
-    key = (configured or "").strip() + "|" + os.environ.get(ENV_PATH, "")
+def _status_key(configured: str, spec: CliSpec) -> str:
+    return spec.key + "|" + (configured or "").strip() + "|" + os.environ.get(spec.env_path, "")
+
+
+def _public(st: dict) -> dict:
+    return {k: v for k, v in st.items() if k != "_at"}
+
+
+def cli_status(configured: str = "", refresh: bool = False, spec: CliSpec | None = None, wait: bool = False) -> dict:
+    """Whether the CLI (the Claude CLI, or ``spec``'s) is installed and signed in with the person's
+    plan (cached; uses none of the plan: ``claude --version`` and ``claude auth status`` are local).
+    Keeps only what the studio needs: never the account's email, organisation or any part of the login.
+
+    Never holds anything up: one check runs at a time per program, and while it runs everyone else
+    gets the last known status (marked ``checking``), or "checking" when none is known yet. Only a
+    real call passes ``wait`` (it then waits up to CHECK_WAIT seconds for the running check)."""
+    spec = spec or CLAUDE
+    key = _status_key(configured, spec)
     with _STATUS_LOCK:
         cached = _STATUS.get(key)
         if cached and not refresh and time.time() - cached["_at"] < (
                 STATUS_TTL_READY if cached["ready"] else STATUS_TTL_NOT_READY):
-            return {k: v for k, v in cached.items() if k != "_at"}
-        path, how = find_cli(configured)
-        st = {"installed": bool(path), "path": path, "found_by": how if path else None, "version": None,
-              "signed_in": None, "login": None, "plan": None, "ready": False, "checked_at": int(time.time())}
-        if not path:
-            st["message"] = (how + " Install Claude Code, run claude in Terminal and sign in with your Claude "
-                                   "account. If it's installed somewhere unusual, set claude_cli_path in Settings.")
-        else:
-            code, out = _quick(path, ["--version"], 15)
-            m = re.search(r"\d+\.\d+\.\d+", out or "")
-            st["version"] = m.group(0) if m else None
-            code, out = _quick(path, ["auth", "status"])
-            try:
-                info = json.loads(out)
-            except ValueError:
-                info = None
-            if not isinstance(info, dict):
-                st["message"] = ("Couldn't check whether the Claude CLI is signed in (it may be too old: run "
-                                 "claude update in Terminal).")
-            else:
-                method = str(info.get("authMethod") or "none")
-                st["signed_in"] = bool(info.get("loggedIn")) and method != "none"
-                st["login"] = method
-                st["plan"] = info.get("subscriptionType") if isinstance(info.get("subscriptionType"), str) else None
-                if not st["signed_in"]:
-                    st["message"] = ("The Claude CLI is installed but not signed in. Open Terminal, run claude and "
-                                     "sign in with your Claude account, then reload.")
-                elif method != "claude.ai":
-                    st["message"] = ("The Claude CLI is signed in with a login that is billed per use (" + method +
-                                     "), not a Claude plan, so the studio won't use it. Run claude in Terminal, type "
-                                     "/login and sign in with your Claude account.")
-                else:
-                    st["ready"] = True
-                    st["message"] = ("Ready: the Claude CLI is signed in with your Claude plan"
-                                     + (f" ({st['plan']})" if st["plan"] else "") + ".")
-        _STATUS[key] = {**st, "_at": time.time()}
-        return st
+            return _public(cached)
+        running = _CHECKING.get(key)
+        mine = running is None
+        if mine:
+            running = _CHECKING[key] = threading.Event()
+    if not mine:
+        if wait:
+            running.wait(CHECK_WAIT)
+            with _STATUS_LOCK:
+                cached = _STATUS.get(key) or cached
+        if cached:
+            return {**_public(cached), "checking": not running.is_set()}
+        return {"installed": None, "path": None, "found_by": None, "version": None, "signed_in": None,
+                "login": None, "plan": None, "ready": False, "checking": True, "checked_at": None,
+                "message": f"Checking whether {spec.cli} is installed and signed in."}
+    st = None
+    try:
+        st = _check(configured, spec)
+    finally:
+        with _STATUS_LOCK:
+            if st is not None:
+                _STATUS[key] = {**st, "_at": time.time()}
+            _CHECKING.pop(key, None)
+        running.set()
+    return st
 
 
-def note_status(configured: str, ready: bool) -> None:
+def _check(configured: str, spec: CliSpec) -> dict:
+    path, how = find_cli(configured, spec=spec)
+    st = {"installed": bool(path), "path": path, "found_by": how if path else None, "version": None,
+          "signed_in": None, "login": None, "plan": None, "ready": False, "checked_at": int(time.time())}
+    if not path:
+        st["message"] = (how + " " + spec.install_hint + f" If it's installed somewhere unusual, set "
+                                                         f"{spec.setting} in Settings.")
+    else:
+        spec.check(path, st)
+    return st
+
+
+def _check_claude(path: str, st: dict) -> None:
+    code, out = _quick(path, ["--version"], 15)
+    m = re.search(r"\d+\.\d+\.\d+", out or "")
+    st["version"] = m.group(0) if m else None
+    code, out = _quick(path, ["auth", "status"])
+    try:
+        info = json.loads(out)
+    except ValueError:
+        info = None
+    if not isinstance(info, dict):
+        st["message"] = ("Couldn't check whether the Claude CLI is signed in (it may be too old: run "
+                         "claude update in Terminal).")
+        return
+    method = str(info.get("authMethod") or "none")
+    st["signed_in"] = bool(info.get("loggedIn")) and method != "none"
+    st["login"] = method
+    st["plan"] = info.get("subscriptionType") if isinstance(info.get("subscriptionType"), str) else None
+    if not st["signed_in"]:
+        st["message"] = ("The Claude CLI is installed but not signed in. Open Terminal, run claude and "
+                         "sign in with your Claude account, then reload.")
+    elif method != "claude.ai":
+        st["message"] = ("The Claude CLI is signed in with a login that is billed per use (" + method +
+                         "), not a Claude plan, so the studio won't use it. Run claude in Terminal, type "
+                         "/login and sign in with your Claude account.")
+    else:
+        st["ready"] = True
+        st["message"] = ("Ready: the Claude CLI is signed in with your Claude plan"
+                         + (f" ({st['plan']})" if st["plan"] else "") + ".")
+
+
+def note_status(configured: str, ready: bool, spec: CliSpec | None = None) -> None:
     """A real call showed the CLI ready (or not): update the cached status without a new check."""
-    key = (configured or "").strip() + "|" + os.environ.get(ENV_PATH, "")
+    key = _status_key(configured, spec or CLAUDE)
     with _STATUS_LOCK:
         st = _STATUS.get(key)
         if st is not None and bool(ready) != st["ready"]:
@@ -378,6 +461,12 @@ def note_status(configured: str, ready: bool) -> None:
 def forget_status() -> None:
     with _STATUS_LOCK:
         _STATUS.clear()
+
+
+CLAUDE = CliSpec(
+    "claude_cli", "Claude", "the Claude CLI", "claude", ENV_PATH, "claude_cli_path", USUAL_PLACES,
+    "Install Claude Code, run claude in Terminal and sign in with your Claude account.",
+    keep_env=("CLAUDE_CONFIG_DIR",), set_env=ENV_SET, check=_check_claude)
 
 
 # -- checking the answer --------------------------------------------------------------------------------
@@ -420,9 +509,9 @@ def _reset_words(resets_at: float | None) -> str:
     return f"; it resets at {t.strftime('%H:%M')}{day}"
 
 
-def plan_limit_message(resets_at: float | None = None, detail: str = "") -> str:
+def plan_limit_message(resets_at: float | None = None, detail: str = "", product: str = "Claude") -> str:
     when = _reset_words(resets_at)
-    return (f"Your Claude plan's usage limit is reached for now{when}. The director wasn't asked, and the studio "
+    return (f"Your {product} plan's usage limit is reached for now{when}. The director wasn't asked, and the studio "
             f"didn't use the free templates instead. Try again after it resets"
             + (f" ({detail})" if detail and not when else "") + ".")
 
@@ -438,8 +527,9 @@ TOO_OLD = re.compile(r"unknown option|unknown argument|unrecognized option|error
 
 class CliDirector(PromptDirector):
     """A director that runs a CLI program once per call (see the module docstring). Subclasses
-    give ``program()`` and ``_call``; this class has the process handling."""
+    give ``spec`` and ``_call``; this class has the process handling."""
     plan_based = True
+    spec: CliSpec = None        # set by each subclass (CLAUDE, codex_director.CODEX)
 
     def __init__(self, cli_path: str = "", timeout: float = DEFAULT_TIMEOUT):
         super().__init__()
@@ -449,17 +539,33 @@ class CliDirector(PromptDirector):
         self.cancel_event: threading.Event | None = None
 
     def program(self) -> str:
-        raise NotImplementedError
+        path, why = find_cli(self.cli_path, spec=self.spec)
+        if not path:
+            raise CliError(why + " " + self.spec.install_hint + f" Then try again. If it's installed somewhere "
+                                                                f"unusual, set {self.spec.setting} in Settings.",
+                           "not_installed")
+        return path
 
-    def run(self, args: list[str], data: bytes, watch=None):
-        if len(data) > MAX_STDIN:
+    def run(self, args: list[str], data: bytes, watch=None, size: int | None = None):
+        if (len(data) if size is None else size) > MAX_STDIN:
             raise CliError("Too many or too large pictures for one director call (over 9.5 MB). Use fewer "
                            "reference pictures, then try again.", "cli_error")
-        return run_cli(args, data, clean_env(args[0]), self.timeout, self.cancel_event, watch)
+        return run_cli(args, data, clean_env(args[0], spec=self.spec), self.timeout, self.cancel_event, watch,
+                       spec=self.spec)
+
+    def estimate_call(self, action: str, content: list, effort: str | None = None) -> dict:
+        """Tokens for this call (no money: it is covered by the plan)."""
+        eff = FIXED_EFFORT.get(action, effort or self.effort)
+        chars = sum(len(b.get("text", "")) for b in content if b.get("type") == "text")
+        images = sum(b.get("type") == "image" for b in content)
+        measured = self.stats(self.model, action, eff) if self.stats else None
+        inp, out, basis = estimate_tokens(action, eff, images, text_chars=chars, measured=measured)
+        return {"action": action, "input_tokens": inp, "output_tokens": out, "basis": basis, "cost_usd": None}
 
 
 class ClaudeCliDirector(CliDirector):
     name = "claude_cli"
+    spec = CLAUDE
 
     def __init__(self, model: str = DEFAULT_CLI_MODEL, effort: str = "high", cli_path: str = "",
                  timeout: float = DEFAULT_TIMEOUT):
@@ -473,23 +579,6 @@ class ClaudeCliDirector(CliDirector):
     def info(self) -> dict:
         return {"provider": self.name, "model": self.model, "effort": self.effort, "billing": "plan",
                 "priced": False}
-
-    def program(self) -> str:
-        path, why = find_cli(self.cli_path)
-        if not path:
-            raise CliError(why + " Install Claude Code, run claude in Terminal and sign in with your Claude account, "
-                                 "then try again. If it's installed somewhere unusual, set claude_cli_path in Settings.",
-                           "not_installed")
-        return path
-
-    def estimate_call(self, action: str, content: list, effort: str | None = None) -> dict:
-        """Tokens for this call (no money: it is covered by the plan)."""
-        eff = FIXED_EFFORT.get(action, effort or self.effort)
-        chars = sum(len(b.get("text", "")) for b in content if b.get("type") == "text")
-        images = sum(b.get("type") == "image" for b in content)
-        measured = self.stats(self.model, action, eff) if self.stats else None
-        inp, out, basis = estimate_tokens(action, eff, images, text_chars=chars, measured=measured)
-        return {"action": action, "input_tokens": inp, "output_tokens": out, "basis": basis, "cost_usd": None}
 
     def command(self, schema: dict, effort: str) -> list[str]:
         return [self.program(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -512,10 +601,12 @@ class ClaudeCliDirector(CliDirector):
                 seen["init"] = ev
                 source = ev.get("apiKeySource")
                 if source not in (None, "none"):
+                    # Stopped as soon as the CLI says so. Whether it had already sent anything with
+                    # that key is up to the CLI, so the message promises nothing about charges.
                     raise CliError("The Claude CLI was about to use a pay-per-use key instead of your Claude plan, so "
-                                   "the studio stopped it before it asked anything. Nothing was charged. Remove that "
-                                   "key from the CLI's own setup (run claude in Terminal and check /status), then try "
-                                   "again.", "not_signed_in")
+                                   "the studio stopped it as soon as it said so. Remove that key from the CLI's own "
+                                   "setup (run claude in Terminal and check /status), then try again.",
+                                   "not_signed_in")
             elif kind == "system" and sub == "api_retry":
                 if ev.get("error") == "authentication_failed":
                     raise CliError(self._signed_out(), "not_signed_in")
@@ -630,3 +721,4 @@ class ClaudeCliDirector(CliDirector):
                 "output_tokens": n("output_tokens"), "images": sum(b.get("type") == "image" for b in content),
                 # Covered by the plan: no money is spent. The CLI's cost is what it would be at API prices.
                 "cost_usd": 0.0, "priced": True, "plan": True, "api_equivalent_usd": api_equivalent}
+

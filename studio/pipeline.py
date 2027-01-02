@@ -126,8 +126,10 @@ class Studio(BuildMixin):
             return MockComfy()
         return ComfyClient(self.settings.get("comfy_url"))
 
-    def director(self):
-        d = self._director_override if self._director_override is not None else make_director(self.settings.all())
+    def director(self, wait: bool = False):
+        """The director to use now. ``wait``: for a real call (see ``make_director``)."""
+        d = self._director_override if self._director_override is not None else \
+            make_director(self.settings.all(), wait=wait)
         # Paid calls are checked against the monthly budget before they are sent, and counted after.
         # Calls on the Claude plan (the Claude CLI) are never held against the budget.
         if hasattr(d, "budget"):
@@ -209,6 +211,11 @@ class Studio(BuildMixin):
                 f" (the Claude CLI isn't ready: {cli['message']})" if cli and not cli["ready"] and provider == "auto" else "")
         else:
             out["summary"] = str(name)
+        if provider == "auto" and (self.settings.get("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY")):
+            # "auto" never uses an API key; say so, so nobody thinks the key is being used (or charged).
+            out["api_key_unused"] = True
+            out["summary"] += (". An Anthropic API key is set but isn't used: auto never uses it. To use it "
+                               "(billed per use), choose the Claude API director in Settings")
         return out
 
     def health(self, refresh: bool = False) -> dict:
@@ -562,7 +569,7 @@ class Studio(BuildMixin):
         def run():
             director = None
             try:
-                director = self.director()
+                director = self.director(wait=True)
                 if hasattr(director, "cancel_event"):
                     director.cancel_event = stop          # a CLI director stops its process when this is set
                 self._director_live[pid] = {"event": stop, "action": action, "pending_id": pending_id,

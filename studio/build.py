@@ -25,9 +25,9 @@ Shot states: waiting -> image_prompts -> image -> clip_prompts -> clip -> done, 
 ``failed_step`` and ``error``). A failed shot doesn't stop the others; ``retry_build_shot`` tries
 that one again and ``redo_build_shot`` makes any one shot again without touching the rest.
 
-Build statuses: running | paused (by you, by the monthly director limit, by the Claude plan's usage
-limit or another Claude CLI problem such as being signed out, or because the theme is no longer
-approved) | joining (the MP4 is being made) | done | needs_retry (some shots failed) | failed
+Build statuses: running | paused (by you, by the monthly director limit, by the plan's usage limit
+or another CLI director problem such as being signed out, busy servers or a call that took too long,
+or because the theme is no longer approved) | joining (the MP4 is being made) | done | needs_retry (some shots failed) | failed
 (the join failed) | cancelled.
 """
 from __future__ import annotations
@@ -41,7 +41,8 @@ IN_PROGRESS = ("image_prompts", "image", "clip_prompts", "clip")
 DIRECTOR_CALL_SECONDS = 25      # one director call (Claude); the offline director takes about no time
 JOIN_SECONDS = 20               # ffmpeg joining the shots
 # Director failures that pause the build instead of failing the shot (the build carries on after Resume).
-PAUSE_ON = ("not_signed_in", "not_installed", "offline", "too_old")
+PAUSE_ON = ("not_signed_in", "not_installed", "offline", "too_old", "busy", "timeout")
+TIMEOUTS_TO_FAIL = 2            # a shot whose director call timed out this many times in a row fails
 BASE_PICTURES = 4               # approved images the director sees when it writes a shot's prompt
 DEFAULT_DENOISE = 0.7
 
@@ -643,6 +644,7 @@ class BuildMixin:
                 b2, st2, s2 = self._build_live(p2, bid, sid, want, gen)
                 if st2 is None:
                     return            # cancelled, redone or deleted while the director wrote
+                st2["timeouts"] = 0
                 pr = prompts.get(model["id"]) or {}
                 s2["image_prompts"].update(prompts)
                 base = b2.get("base_image_id")
@@ -669,6 +671,7 @@ class BuildMixin:
                 b2, st2, s2 = self._build_live(p2, bid, sid, want, gen)
                 if st2 is None:
                     return
+                st2["timeouts"] = 0
                 pr = prompts.get(model["id"]) or {}
                 s2["video_prompts"].update(prompts)
                 c = new_candidate("video", model["id"], pr.get("prompt", ""), pr.get("negative_prompt", ""),
@@ -702,12 +705,24 @@ class BuildMixin:
                                       f"the director couldn't write this shot. Finished shots are kept. Press Resume "
                                       f"once the limit resets. ({message})")
                 return
+            if reason == "timeout":
+                st2["timeouts"] = st2.get("timeouts", 0) + 1
+                if st2["timeouts"] >= TIMEOUTS_TO_FAIL:
+                    # The same shot timed out twice in a row: it is likely this shot, so fail only it.
+                    st2["timeouts"] = 0
+                    self._build_fail(p2, st2, step, f"{message} (the second time in a row for this shot)")
+                    return
+            else:
+                st2["timeouts"] = 0
             if reason in PAUSE_ON:
-                # Not this shot's fault (signed out, not installed, no connection): every shot would fail
-                # the same way, so pause instead and let the person sort it out.
+                # Not this shot's fault (signed out, not installed, no connection, busy servers, a slow
+                # answer): every shot would likely fail the same way, so pause instead and let the person
+                # sort it out (or just wait a minute) and press Resume.
                 if b2["status"] == "running":
+                    hint = "Press Resume in a minute." if reason in ("busy", "timeout") else \
+                        "Press Resume when that's sorted."
                     self._build_pause(p2, b2, reason, f"Paused at shot {n} of {total}: {message} Finished shots are "
-                                                      f"kept. Press Resume when that's sorted.")
+                                                      f"kept. {hint}")
                 return
             self._build_fail(p2, st2, step, message)
 

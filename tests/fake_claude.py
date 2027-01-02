@@ -5,7 +5,8 @@ comes from ``scenario.json`` next to it (the tests can't use environment variabl
 gives the CLI a cleaned environment). Every run is logged to ``calls.jsonl`` next to it: its
 arguments, environment, working folder (and what was in it) and stdin.
 
-scenario.json: {"mode": ..., "answer": {...}, "auth": {...}, "api_key_source": "none", "ok_calls": 0}
+scenario.json: {"mode": ..., "answer": {...}, "auth": {...}, "api_key_source": "none", "ok_calls": 0,
+                "auth_delay": seconds ``auth status`` takes}
 modes: ok | not_signed_in | plan_limit | offline | sleep | bad_answer | no_structured | too_old |
        api_key | is_error_connection | busy | ok_then_limit (the first ``ok_calls`` calls are ok)
 """
@@ -62,6 +63,7 @@ def main() -> int:
         return 0
     if args[:2] == ["auth", "status"]:
         log({"argv": args, "env": dict(os.environ), "cwd": os.getcwd()})
+        time.sleep(sc.get("auth_delay", 0))       # a slow or hung CLI
         auth = sc.get("auth") or {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max",
                                   "email": "person@example.com", "orgName": "Secret Org"}
         print(json.dumps(auth, indent=2))

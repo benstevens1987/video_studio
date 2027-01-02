@@ -218,7 +218,13 @@ def _noun(brief: dict) -> str:
 
 
 class DirectorError(RuntimeError):
-    pass
+    """A director call that failed. ``reason`` (optional) tells the studio what kind of failure it
+    is: the whole-video build pauses on some (busy, timeout, offline...; see build.PAUSE_ON)."""
+
+    def __init__(self, message: str = "", reason: str | None = None):
+        super().__init__(message)
+        if reason is not None:
+            self.reason = reason
 
 
 def brief_text(brief: dict, references: list[dict] | None = None) -> str:
@@ -625,11 +631,15 @@ class ClaudeDirector(PromptDirector):
             except a.AuthenticationError as e:
                 raise DirectorError("Anthropic API key was rejected. Check it in Settings.") from e
             except a.RateLimitError as e:
-                raise DirectorError("The director is rate limited right now; try again in a minute.") from e
+                raise DirectorError("The director is rate limited right now; try again in a minute.", "busy") from e
             except a.APIStatusError as e:
-                raise DirectorError(f"Director API error ({e.status_code}): {getattr(e, 'message', e)}") from e
+                busy = e.status_code == 529 or e.status_code >= 500    # overloaded, or a server error
+                raise DirectorError(f"Director API error ({e.status_code}): {getattr(e, 'message', e)}",
+                                    "busy" if busy else None) from e
+            except a.APITimeoutError as e:
+                raise DirectorError("The Anthropic API took too long to answer. Try again.", "timeout") from e
             except a.APIConnectionError as e:
-                raise DirectorError("Couldn't reach the Anthropic API. Check your internet connection.") from e
+                raise DirectorError("Couldn't reach the Anthropic API. Check your internet connection.", "offline") from e
             u = resp.usage
             plain = u.input_tokens or 0
             cread = getattr(u, "cache_read_input_tokens", 0) or 0
@@ -1041,7 +1051,7 @@ def offline_theme(director, brief, concept, hero, shots, image_models, video_mod
             "shots": plan, "note": note}
 
 
-def make_director(settings: dict) -> BaseDirector:
+def make_director(settings: dict, wait: bool = False) -> BaseDirector:
     """Pick the director from settings (``director_provider``):
 
     * ``claude_cli``: the installed Claude CLI on the person's Claude plan (no API key). If it isn't
@@ -1050,6 +1060,9 @@ def make_director(settings: dict) -> BaseDirector:
     * ``offline``: the free templates.
     * ``auto`` (the default): the Claude CLI when it is installed and signed in with a Claude plan,
       otherwise the offline templates. Never the API key: that is used only when chosen.
+
+    ``wait``: for a real call, wait for a status check of the CLI that is running right now (see
+    ``cli_director.cli_status``) instead of taking "still checking" as "not ready".
     """
     from . import cli_director as cli      # cli_director imports this module
     provider = settings.get("director_provider", "auto")
@@ -1058,7 +1071,7 @@ def make_director(settings: dict) -> BaseDirector:
                               settings.get("director_effort") or "high", settings.get("anthropic_api_key") or None)
     if provider in ("claude_cli", "auto"):
         path = settings.get("claude_cli_path") or ""
-        if provider == "claude_cli" or cli.cli_status(path)["ready"]:
+        if provider == "claude_cli" or cli.cli_status(path, wait=wait)["ready"]:
             return cli.ClaudeCliDirector(settings.get("director_cli_model") or cli.DEFAULT_CLI_MODEL,
                                          settings.get("director_effort") or "high", path,
                                          settings.get("director_cli_timeout_seconds") or cli.DEFAULT_TIMEOUT)
