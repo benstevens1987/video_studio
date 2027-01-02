@@ -247,8 +247,34 @@ def new_candidate(kind: str, model_id: str, prompt: str, negative: str = "", see
         "status": "queued", "progress": 0.0, "stage": "queued", "error": None,
         "file": None, "media_type": None, "width": None, "height": None, "duration": None,
         "created_at": now(), "started_at": None, "finished_at": None, "elapsed_seconds": None,
-        "review": None, "favorite": False, "source": "generated", "parent_id": None, **extra,
+        "review": None, "favorite": False, "approval": None, "source": "generated", "parent_id": None, **extra,
     }
+
+
+APPROVALS = (None, "approved", "rejected")
+
+
+def is_rejected(c: dict) -> bool:
+    return (c or {}).get("approval") == "rejected"
+
+
+def upgrade_project(p: dict) -> dict:
+    """Fill fields added after a project was saved, so older projects still open.
+
+    Approvals used to live only in ``favorite``; ``approval`` now says approved / rejected / neither,
+    and ``favorite`` is kept equal to "approved" for older screens. ``pending`` (director work waiting
+    its turn) and ``clip_rounds`` (example-clip rounds) are new lists."""
+    upgrade_brief(p.setdefault("brief", {}))
+    for s in p.get("shots", []):
+        for c in s.get("images", []) + s.get("videos", []):
+            a = c.get("approval")
+            if a not in ("approved", "rejected"):
+                a = "approved" if c.get("favorite") else None
+            c["approval"] = a
+            c["favorite"] = a == "approved"
+    p.setdefault("pending", [])
+    p.setdefault("clip_rounds", [])
+    return p
 
 
 def new_shot(index: int, description: str = "", camera: str = "") -> dict:
@@ -267,6 +293,12 @@ def shot_stage(shot: dict) -> str:
         if any(v["status"] == "done" for v in vids):
             return "pick_video"
         return "videos_needed"
+    # Example clips made from approved images (clip rounds) don't need a chosen image first.
+    live = [v for v in vids if not is_rejected(v)]
+    if any(v["status"] in ACTIVE for v in live):
+        return "generating_videos"
+    if any(v["status"] == "done" for v in live):
+        return "pick_video"
     if any(i["status"] in ACTIVE for i in imgs):
         return "generating_images"
     if any(i["status"] == "done" for i in imgs):
@@ -304,7 +336,12 @@ def project_failure(p: dict) -> dict | None:
         failed = _all_stopped([v for v in shot.get("videos", []) if v.get("source_image_id") == shot["chosen_image_id"]])
         if failed:
             return {"step": "clips", "error": failed.get("error") or ""}
-    if shot and not shot.get("chosen_image_id"):
+    if shot and not shot.get("chosen_image_id") and not shot.get("chosen_video_id") and not p.get("pending"):
+        live = [v for v in shot.get("videos", []) if not is_rejected(v) and v.get("status") != "cancelled"]
+        failed = _all_stopped(live)
+        if failed:
+            return {"step": "clips", "error": failed.get("error") or ""}
+    if shot and not shot.get("chosen_image_id") and not [v for v in shot.get("videos", []) if v.get("status") != "cancelled"]:
         failed = _all_stopped(shot.get("images", []))
         if failed:
             return {"step": "images", "error": failed.get("error") or ""}
@@ -312,6 +349,49 @@ def project_failure(p: dict) -> dict | None:
     if err and err.get("action") in ("concepts", "image_prompts") and (not shot or (not shot.get("images") and not shot.get("image_prompts"))):
         return {"step": "images", "error": err.get("message") or ""}
     return None
+
+
+def round_state(p: dict, r: dict) -> dict:
+    """Progress of one example-clip round (computed, never stored)."""
+    shot = next((s for s in p.get("shots", []) if s["id"] == r.get("shot_id")), None) or {}
+    ids = set(r.get("candidate_ids") or [])
+    clips = [v for v in shot.get("videos", []) if v["id"] in ids]
+    waiting = [x["image_id"] for x in p.get("pending", []) if x.get("t") == "clips" and x.get("round_id") == r["id"]]
+    count = {k: sum(v["status"] == k for v in clips) for k in ("queued", "running", "done", "failed", "cancelled")}
+    failures = r.get("failures") or {}
+    failed_images = [{"image_id": i, **failures[i]} for i in r.get("image_ids", []) if i in failures]
+    if r.get("status") == "cancelled":
+        status = "cancelled"
+    elif waiting:
+        status = "planning"
+    elif count["queued"] or count["running"]:
+        status = "making"
+    elif not clips and failed_images and len(failed_images) == len(r.get("image_ids", [])):
+        status = "failed"  # the director failed for every image: no clips were made
+    else:
+        status = "done"
+    return {"status": status, "images_waiting": waiting, "failed_images": failed_images, "clips": count,
+            "clips_made": len(clips), "clips_left": count["queued"] + count["running"]}
+
+
+def exploration_view(p: dict) -> dict:
+    """The exploration round on the hero (first) shot: approved images and clips, director work
+    waiting its turn and the example-clip rounds. Computed for GET /api/projects/{id}."""
+    shot = (p.get("shots") or [None])[0]
+    if not shot:
+        return {"shot_id": None, "approved_image_ids": [], "approved_clip_ids": [], "rejected_ids": [],
+                "pending": list(p.get("pending", [])), "clips_waiting": 0, "clip_rounds": []}
+    cands = shot["images"] + shot["videos"]
+    rounds = [{**copy.deepcopy(r), **round_state(p, r)} for r in p.get("clip_rounds", [])]
+    return {
+        "shot_id": shot["id"],
+        "approved_image_ids": [c["id"] for c in shot["images"] if c.get("approval") == "approved" and c["status"] == "done"],
+        "approved_clip_ids": [c["id"] for c in shot["videos"] if c.get("approval") == "approved" and c["status"] == "done"],
+        "rejected_ids": [c["id"] for c in cands if is_rejected(c)],
+        "pending": copy.deepcopy(p.get("pending", [])),
+        "clips_waiting": sum(1 for x in p.get("pending", []) if x.get("t") == "clips"),
+        "clip_rounds": rounds,
+    }
 
 
 def find_candidate(p: dict, cid: str):
@@ -334,7 +414,7 @@ class ProjectStore:
         for f in sorted(self.root.glob("*/project.json")):
             try:
                 p = json.loads(f.read_text())
-                upgrade_brief(p.setdefault("brief", {}))
+                upgrade_project(p)
                 self._projects[p["id"]] = p
             except (ValueError, KeyError):
                 continue
@@ -418,6 +498,7 @@ class ProjectStore:
                 c["file_url"] = f"/projects/{p['id']}/assets/{c['file']}" if c.get("file") else None
         for e in v.get("exports", []):
             e["file_url"] = f"/projects/{p['id']}/assets/{e['file']}" if e.get("file") else None
+        v["exploration"] = exploration_view(p)
         return v
 
     # -- mutations ---------------------------------------------------------
@@ -427,7 +508,7 @@ class ProjectStore:
                    or ("Untitled ad" if is_advert(brief) else "Untitled video")).strip()[:120]
         p = {"id": new_id(), "name": name, "created_at": now(), "updated_at": now(), "version": 0,
              "brief": brief, "concepts": [], "concept_id": None, "shots": [], "copy": None, "exports": [],
-             "busy": None, "last_error": None, "activity": [],
+             "busy": None, "last_error": None, "activity": [], "pending": [], "clip_rounds": [],
              "director_usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "calls": 0},
              "options": {"image_models": data.get("image_models"), "video_models": data.get("video_models")}}
         with self.lock:

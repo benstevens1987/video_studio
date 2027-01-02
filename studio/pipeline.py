@@ -24,12 +24,25 @@ from . import local_comfy, media, workflows
 from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
 from .director import DirectorError, OfflineDirector, make_director, normalise_prompts
 from .models import ModelRegistry
-from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, ProjectStore, find_candidate, new_candidate, new_id,
-                       new_shot, now, wants_end_card)
+from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, ProjectStore, find_candidate, is_rejected,
+                       new_candidate, new_id, new_shot, now, wants_end_card)
 from .references import ReferenceStore
 from .settings import Settings
 
 MOTION_BUCKETS = {"low": 60, "medium": 127, "high": 200}
+# Other takes of the same clip when a video model is used more than once for an image (e.g. only
+# LTX-Video 2B installed): the first take follows the director; each later one asks for different
+# movement. ``intensity`` also sets SVD's motion bucket.
+MOTION_VARIANTS = (
+    {"id": "calm", "intensity": "low",
+     "text": "Keep the movement calm and slow: a gentle camera push-in and only subtle motion."},
+    {"id": "lively", "intensity": "high",
+     "text": "Make the movement livelier: a faster camera move and more motion in the scene."},
+    {"id": "steady", "intensity": "medium",
+     "text": "Use one smooth, steady camera move at a natural pace: a slow arc around the subject."},
+)
+MAX_CLIPS_PER_IMAGE = 4
+MAX_CHANGE_TEXT = 500
 EXT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
              ".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime"}
 
@@ -88,6 +101,9 @@ class Studio:
         if start_worker:
             self._worker = threading.Thread(target=self._work_loop, daemon=True, name="gpu-worker")
             self._worker.start()
+        # Director work that was waiting its turn (clip rounds, change requests) carries on.
+        for pid in [pid for pid, p in list(self.projects._projects.items()) if p.get("pending")]:
+            self._advance(pid)
 
     # -- plumbing ------------------------------------------------------------
     @property
@@ -116,6 +132,9 @@ class Studio:
                 changed = False
                 if p.get("busy"):
                     p["busy"], changed = None, True
+                for item in p.get("pending", []):
+                    if item.get("running"):  # its director call was cut off: run it again
+                        item["running"], changed = False, True
                 for s in p["shots"]:
                     for c in s["images"] + s["videos"]:
                         if c["status"] in ACTIVE:
@@ -439,14 +458,23 @@ class Studio:
         du["calls"] += 1
         self.settings.add_usage(u.get("cost_usd", 0.0))
 
-    def _run_director(self, pid: str, action: str, message: str, work, done) -> None:
-        """Run ``work(director, project_snapshot)`` in a thread, then ``done(project, result)`` under lock."""
+    def _run_director(self, pid: str, action: str, message: str, work, done, pending_id: str | None = None,
+                      error_extra: dict | None = None, on_error=None) -> None:
+        """Run ``work(director, project_snapshot)`` in a thread, then ``done(project, result)`` under lock.
+
+        ``pending_id``: the ``p["pending"]`` item this call runs; it is removed when the call ends,
+        and the next waiting item starts (see ``_advance``). ``on_error(project, message)`` runs under
+        lock when the call fails, to record the failure somewhere that outlives ``last_error``."""
         def start(p):
             if p.get("busy"):
                 raise ProjectError(f"The director is busy ({p['busy']['message']}). Try again in a moment.")
             p["busy"] = {"action": action, "message": message, "started_at": now()}
             p["last_error"] = None
         self.projects.mutate(pid, start, persist=False)
+
+        def drop_pending(p):
+            if pending_id:
+                p["pending"] = [x for x in p.get("pending", []) if x.get("id") != pending_id]
 
         def run():
             director = None
@@ -458,6 +486,7 @@ class Studio:
                 def finish(p):
                     p["busy"] = None
                     self._record_usage(p, director)
+                    drop_pending(p)
                     done(p, result)
                 self.projects.mutate(pid, finish)
             except KeyError:
@@ -470,13 +499,22 @@ class Studio:
                     p["busy"] = None
                     if director is not None:
                         self._record_usage(p, director)
-                    p["last_error"] = {"action": action, "message": str(e), "at": now()}
+                    drop_pending(p)
+                    p["last_error"] = {"action": action, "message": str(e), "at": now(), **(error_extra or {})}
+                    if on_error:
+                        on_error(p, str(e))
                     self.projects.log(p, f"Director error ({action}): {e}")
                 try:
                     self.projects.mutate(pid, fail)
                 except KeyError:
                     pass
-        threading.Thread(target=run, daemon=True, name=f"director-{action}").start()
+
+        def run_then_advance():
+            try:
+                run()
+            finally:
+                self._advance(pid)  # the director is free again: start the next waiting item
+        threading.Thread(target=run_then_advance, daemon=True, name=f"director-{action}").start()
 
     # -- concepts ------------------------------------------------------------
     def clip_seconds(self) -> float:
@@ -714,17 +752,94 @@ class Studio:
         return self.projects.get(pid)
 
     def favorite(self, pid: str, cid: str, value: bool = True) -> dict:
+        """Older route: same as approve, but a clip's approval doesn't change the picked clip."""
         def fn(p):
             _, c = find_candidate(p, cid)
             if not c:
                 raise ProjectError("Unknown candidate.")
             c["favorite"] = bool(value)
+            c["approval"] = "approved" if value else (None if c.get("approval") == "approved" else c.get("approval"))
         self.projects.mutate(pid, fn)
         return self.projects.get(pid)
 
-    def regenerate(self, pid: str, cid: str, payload: dict | None = None) -> dict:
+    # -- approvals (images and clips) --------------------------------------------
+    @staticmethod
+    def _choose_clip(s: dict, v: dict) -> None:
+        """Make ``v`` the shot's picked clip and its (still usable) image the picked image."""
+        s["chosen_video_id"] = v["id"]
+        src = next((c for c in s["images"] if c["id"] == v.get("source_image_id")), None)
+        if src and src["status"] == "done" and not is_rejected(src):
+            s["chosen_image_id"] = src["id"]
+
+    def _unchoose_clip(self, s: dict, cid: str) -> None:
+        """``cid`` is no longer approved: if it was the picked clip, pick the newest other approved one."""
+        if s.get("chosen_video_id") != cid:
+            return
+        s["chosen_video_id"] = None
+        others = [v for v in s["videos"] if v["id"] != cid and v.get("approval") == "approved" and v["status"] == "done"]
+        if others:
+            self._choose_clip(s, others[-1])
+
+    def approve(self, pid: str, cid: str, approved: bool = True) -> dict:
+        """Approve (or un-approve) an image or clip. Several can be approved. Approving a clip also
+        makes it the shot's picked clip; un-approving the picked clip picks the newest other approved one."""
+        def fn(p):
+            s, c = find_candidate(p, cid)
+            if not c:
+                raise ProjectError("Unknown candidate.")
+            if approved and c["status"] != "done":
+                raise ProjectError("That one hasn't finished yet.")
+            if not approved and is_rejected(c):
+                return  # un-approving a rejected one leaves it rejected
+            c["approval"] = "approved" if approved else None
+            c["favorite"] = bool(approved)
+            if c["kind"] == "video":
+                if approved:
+                    self._choose_clip(s, c)
+                else:
+                    self._unchoose_clip(s, cid)
+            what = "clip" if c["kind"] == "video" else "image"
+            self.projects.log(p, f"{'Approved' if approved else 'Un-approved'} the {self._model_label(c)} {what}.")
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def reject(self, pid: str, cid: str, rejected: bool = True) -> dict:
+        """Reject an image or clip (kept on disk, left out of new rounds), or undo that. Queued or
+        running work is cancelled. A rejected image gets no more clips; its finished clips are kept."""
+        def fn(p):
+            s, c = find_candidate(p, cid)
+            if not c:
+                raise ProjectError("Unknown candidate.")
+            if not rejected:
+                if c.get("approval") == "rejected":
+                    c["approval"] = None
+                return
+            if c["status"] in ACTIVE:
+                self._cancel_candidate(p, c)
+            c["approval"], c["favorite"] = "rejected", False
+            if c["kind"] == "image":
+                if s.get("chosen_image_id") == cid:
+                    s["chosen_image_id"] = None
+                p["pending"] = [x for x in p.get("pending", [])
+                                if x.get("running") or not (x.get("t") == "clips" and x.get("image_id") == cid)]
+            else:
+                self._unchoose_clip(s, cid)
+            p["pending"] = [x for x in p.get("pending", [])
+                            if x.get("running") or not (x.get("t") == "changes" and x.get("candidate_id") == cid)]
+            what = "clip" if c["kind"] == "video" else "image"
+            self.projects.log(p, f"Rejected the {self._model_label(c)} {what}.")
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def _model_label(self, c: dict) -> str:
+        if c.get("model_id") == "upload":
+            return "uploaded"
+        return (self.registry.get(c.get("model_id")) or {}).get("name") or str(c.get("model_id"))
+
+    def regenerate(self, pid: str, cid: str, payload: dict | None = None, pending_id: str | None = None) -> dict:
         """Re-run a candidate. Optional: new prompt/negative/seed, or ``feedback`` for the director."""
         payload = payload or {}
+        asked_at = time.time()
         p0 = self.projects.get(pid)
         if p0 is None:
             raise KeyError(pid)
@@ -738,6 +853,8 @@ class Studio:
             s, c = find_candidate(p, cid)
             if not c:
                 raise ProjectError("Unknown candidate.")
+            if c["kind"] == "video" and p.get("clips_cancelled_ts", 0) > asked_at:
+                return  # "Cancel clips" was pressed while the director reworked this prompt
             new = []
             for i in range(count):
                 seed = c["seed"] if keep_seed and i == 0 else (
@@ -764,7 +881,8 @@ class Studio:
                                str(payload["feedback"]), img)
                 return {"prompt": res.get("prompt") or c["prompt"], "negative_prompt": res.get("negative_prompt", ""),
                         "note": res.get("note")}
-            self._run_director(pid, "refine", "Reworking the prompt from your feedback", work, enqueue)
+            self._run_director(pid, "refine", "Reworking the prompt from your feedback", work, enqueue,
+                               pending_id=pending_id, error_extra={"candidate_id": cid})
             return self.projects.get(pid)
 
         pr = {"prompt": payload.get("prompt", c0["prompt"]),
@@ -818,6 +936,8 @@ class Studio:
                 if c["status"] in ACTIVE:
                     raise ProjectError("It's generating right now; cancel it first.")
             s[c["kind"] + "s"].remove(c)
+            p["pending"] = [x for x in p.get("pending", []) if x.get("running")
+                            or (x.get("candidate_id") != cid and x.get("image_id") != cid)]
             if s["chosen_image_id"] == cid:
                 s["chosen_image_id"] = s["chosen_video_id"] = None
             if s["chosen_video_id"] == cid:
@@ -879,6 +999,321 @@ class Studio:
             return prompts
         self._run_director(pid, "video_prompts", "Directing the motion for each video model", work, enqueue)
         return self.projects.get(pid)
+
+    # -- exploration round -----------------------------------------------------------
+    def explore(self, pid: str, payload: dict | None = None) -> dict:
+        """Start the exploration round: images of the idea from several image models, on the hero
+        (first) shot, before the full shot list. With no concept yet, the description becomes a
+        one-shot concept of its own; with several concepts, one must be chosen first."""
+        payload = payload or {}
+        p = self.projects.get(pid)
+        if p is None:
+            raise KeyError(pid)
+        if not p.get("concept_id"):
+            if len(p["concepts"]) > 1:
+                raise ProjectError("This video has more than one concept. Choose the one to explore first.")
+            if not p["concepts"]:
+                desc = p["brief"].get("description") or p["brief"].get("product") or p["name"]
+                p = self.add_custom_concept(pid, {"title": p["name"], "logline": desc,
+                                                  "shots": [{"description": desc, "camera": ""}]})
+            p = self.select_concept(pid, p["concepts"][-1]["id"])
+        if not p["shots"]:
+            p = self.select_concept(pid, p["concept_id"])
+        shot = p["shots"][0]
+        body = {k: payload[k] for k in ("models", "variations", "prompts", "reuse_prompts") if payload.get(k)}
+        return self.start_images(pid, shot["id"], body)
+
+    # -- example clips from approved images -----------------------------------------
+    def _hero(self, p: dict) -> dict:
+        if not p.get("shots"):
+            raise ProjectError("This video has no images yet.")
+        return p["shots"][0]
+
+    @staticmethod
+    def _clip_slots(image_ids: list[str], models: list[dict], per_image: int) -> list[dict]:
+        """Which model makes each clip. Models take turns across the whole round, so clips spread over
+        every video model; ``take`` counts how often a model was already used for the same image."""
+        slots, turn = [], 0
+        for image_id in image_ids:
+            used: dict[str, int] = {}
+            for _ in range(per_image):
+                m = models[turn % len(models)]
+                turn += 1
+                slots.append({"image_id": image_id, "model_id": m["id"], "take": used.get(m["id"], 0)})
+                used[m["id"]] = used.get(m["id"], 0) + 1
+        return slots
+
+    @staticmethod
+    def _motion_take(model: dict, prompt: str, intensity: str, take: int) -> tuple[str, str, str]:
+        """``(prompt, motion_intensity, motion_variant)`` for this take of a clip. Take 0 follows the
+        director; later takes ask for different movement than the director chose."""
+        if take <= 0:
+            return prompt, intensity, "directed"
+        options = [v for v in MOTION_VARIANTS if v["intensity"] != intensity] or list(MOTION_VARIANTS)
+        v = options[(take - 1) % len(options)]
+        if model.get("prompt_style") != "none":
+            prompt = f"{prompt.rstrip().rstrip('.')}. {v['text']}" if prompt.strip() else v["text"]
+        return prompt, v["intensity"], v["id"]
+
+    def _images_needing_clips(self, p: dict) -> list[str]:
+        """Approved, finished images of the hero shot without a clip (finished or on its way) and not
+        already waiting for one. An image whose clips all failed or were cancelled gets new ones."""
+        s = self._hero(p)
+        waiting = {x.get("image_id") for x in p.get("pending", []) if x.get("t") == "clips"}
+        out = []
+        for c in s["images"]:
+            if c.get("approval") != "approved" or c["status"] != "done" or c["id"] in waiting:
+                continue
+            made = [v for v in s["videos"] if v.get("source_image_id") == c["id"]
+                    and v["status"] not in ("failed", "cancelled") and not is_rejected(v)]
+            if not made:
+                out.append(c["id"])
+        return out
+
+    def _images_in_progress(self, p: dict) -> set[str]:
+        """Images with clip work on its way: waiting for (or in) their director turn, or with clips
+        from a round still queued or running. Asking for clips from these again would duplicate them."""
+        busy = {x.get("image_id") for x in p.get("pending", []) if x.get("t") == "clips"}
+        for s in p.get("shots", []):
+            busy |= {v.get("source_image_id") for v in s.get("videos", [])
+                     if v.get("round_id") and v["status"] in ACTIVE}
+        busy.discard(None)
+        return busy
+
+    def clip_plan(self, pid: str, payload: dict | None = None) -> dict:
+        """How many example clips a round would make, with which models, and how long it should take
+        (jobs run one at a time on the Mac, after whatever is already queued). Changes nothing."""
+        payload = payload or {}
+        p = self.projects.get(pid)
+        if p is None:
+            raise KeyError(pid)
+        s = self._hero(p)
+        ids = payload.get("image_ids")
+        if isinstance(ids, str):
+            ids = [i for i in ids.split(",") if i]
+        if ids:
+            if not isinstance(ids, list):
+                raise ProjectError("image_ids must be a list.")
+            for iid in ids:
+                c = next((c for c in s["images"] if c["id"] == iid), None)
+                if not c or c["status"] != "done":
+                    raise ProjectError("Pick finished images for the clips.")
+                if is_rejected(c):
+                    raise ProjectError("That image was rejected; approve it again to make clips from it.")
+            ids = list(dict.fromkeys(ids))
+            busy = self._images_in_progress(p)
+            skipped = [i for i in ids if i in busy]
+            ids = [i for i in ids if i not in busy]
+        else:
+            ids, skipped = self._images_needing_clips(p), []
+        models = self._resolve_models("video", payload.get("models") or (p.get("options") or {}).get("video_models"))
+        try:
+            per = int(payload.get("clips_per_image") or self.settings.get("clips_per_image", 2))
+        except (TypeError, ValueError):
+            raise ProjectError("clips_per_image must be a number.")
+        per = max(1, min(MAX_CLIPS_PER_IMAGE, per))
+        slots = self._clip_slots(ids, models, per)
+        work = sum(self.eta_seconds(x["model_id"]) for x in slots)
+        ahead = self.queue()["total_eta_seconds"]
+        by_model = {m["id"]: sum(x["model_id"] == m["id"] for x in slots) for m in models}
+        return {"shot_id": s["id"], "image_ids": ids, "skipped_image_ids": skipped,
+                "clips_per_image": per, "clip_count": len(slots),
+                "clip_seconds": self.clip_seconds(),
+                "models": [{"id": m["id"], "name": m["name"], "clips": by_model[m["id"]],
+                            "eta_seconds": round(self.eta_seconds(m["id"]))} for m in models],
+                "estimate_seconds": round(work), "queue_ahead_seconds": round(ahead),
+                "finishes_in_seconds": round(work + ahead), "one_at_a_time": True, "slots": slots}
+
+    def start_clips(self, pid: str, payload: dict | None = None) -> dict:
+        """Start an example-clip round from approved images (default: those without clips yet). The
+        server keeps the round going: the director writes each image's motion prompts in turn (when it
+        is free), then the clips join the GPU queue. Works with the page closed and after a restart."""
+        plan = self.clip_plan(pid, payload)
+        if not plan["image_ids"]:
+            if plan["skipped_image_ids"]:
+                return self.projects.get(pid)  # already on their way (second click, second tab, retry)
+            raise ProjectError("Approve at least one image without clips first.")
+
+        def fn(p):
+            # Another request may have started clips for some of these since the plan was made.
+            busy = self._images_in_progress(p)
+            if any(i in busy for i in plan["image_ids"]):
+                plan["image_ids"] = [i for i in plan["image_ids"] if i not in busy]
+                plan["slots"] = [x for x in plan["slots"] if x["image_id"] not in busy]
+                plan["clip_count"] = len(plan["slots"])
+                plan["estimate_seconds"] = round(sum(self.eta_seconds(x["model_id"]) for x in plan["slots"]))
+                plan["finishes_in_seconds"] = plan["estimate_seconds"] + plan["queue_ahead_seconds"]
+            if not plan["image_ids"]:
+                return
+            # Asking again for an image whose director call failed clears that failure on older rounds.
+            for old in p.get("clip_rounds", []):
+                for iid in plan["image_ids"]:
+                    (old.get("failures") or {}).pop(iid, None)
+            r = {"id": new_id(), "shot_id": plan["shot_id"], "created_at": now(), "status": "active",
+                 "image_ids": plan["image_ids"], "clips_per_image": plan["clips_per_image"],
+                 "model_ids": [m["id"] for m in plan["models"]], "slots": plan["slots"],
+                 "clip_count": plan["clip_count"], "estimate_seconds": plan["estimate_seconds"],
+                 "finishes_in_seconds": plan["finishes_in_seconds"], "candidate_ids": [], "failures": {}}
+            p.setdefault("clip_rounds", []).append(r)
+            for iid in plan["image_ids"]:
+                p.setdefault("pending", []).append({"id": new_id(), "t": "clips", "image_id": iid, "round_id": r["id"],
+                                                    "created_at": now(), "running": False})
+            self.projects.log(p, f"Planned {plan['clip_count']} example clips from {len(plan['image_ids'])} approved "
+                                 f"images (about {round(plan['estimate_seconds'] / 60)} min of work).")
+        self.projects.mutate(pid, fn)
+        self._advance(pid)
+        return self.projects.get(pid)
+
+    def request_changes(self, pid: str, cid: str, text: str) -> dict:
+        """Ask for a change in words. Waits its turn for the director, then makes a new take."""
+        text = str(text or "").strip()
+        if not text:
+            raise ProjectError("Describe the change in a few words.")
+
+        def fn(p):
+            _, c = find_candidate(p, cid)
+            if not c:
+                raise ProjectError("Unknown candidate.")
+            if c.get("source") == "upload":
+                raise ProjectError("Your own photo can't be changed here.")
+            if is_rejected(c):
+                raise ProjectError("That one was rejected. Undo the rejection first to ask for changes.")
+            if c["status"] in ACTIVE:
+                raise ProjectError("Wait for it to finish first.")
+            p.setdefault("pending", []).append({"id": new_id(), "t": "changes", "candidate_id": cid,
+                                                "text": text[:MAX_CHANGE_TEXT], "created_at": now(), "running": False})
+        self.projects.mutate(pid, fn)
+        self._advance(pid)
+        return self.projects.get(pid)
+
+    def cancel_clips(self, pid: str) -> dict:
+        """Stop the example clips: drop clip work still waiting for the director, cancel queued and
+        running clips, and drop clips that a director call already under way would add. Finished
+        clips are kept."""
+        def fn(p):
+            s = self._hero(p)
+            vids = {v["id"] for v in s["videos"]}
+            p["pending"] = [x for x in p.get("pending", [])
+                            if not (x.get("t") == "clips" or (x.get("t") == "changes" and x.get("candidate_id") in vids))]
+            for r in p.get("clip_rounds", []):
+                if r.get("status") == "active":
+                    r["status"] = "cancelled"
+            p["clips_cancelled_ts"] = time.time()
+            for v in s["videos"]:
+                if v["status"] in ACTIVE:
+                    self._cancel_candidate(p, v)
+            self.projects.log(p, "Cancelled the example clips still on their way.")
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def _advance(self, pid: str) -> None:
+        """Start the next director item waiting in ``p["pending"]`` if the director is free."""
+        while True:
+            with self.projects.lock:
+                try:
+                    p = self.projects.raw(pid)
+                except KeyError:
+                    return
+                if p.get("busy") or not p.get("pending") or any(x.get("running") for x in p["pending"]):
+                    return
+                item = p["pending"][0]
+                try:
+                    if item["t"] == "clips":
+                        started = self._start_round_image(p, item)
+                    elif item["t"] == "changes":
+                        started = self._start_change(p, item)
+                    else:
+                        started = False
+                except ProjectError as e:
+                    started = False
+                    self.projects.log(p, f"Skipped a waiting request: {e}")
+                if started:
+                    return
+                # Nothing to do for it any more (image or clip gone, round cancelled): drop it.
+                if item in p["pending"]:
+                    p["pending"].remove(item)
+                self.projects._save(p)
+
+    def _mark_running(self, p: dict, item: dict) -> None:
+        item["running"] = True
+        item["started_at"] = now()
+
+    def _start_round_image(self, p: dict, item: dict) -> bool:
+        """Director writes motion prompts against one approved image; then its clips are queued."""
+        pid, image_id = p["id"], item["image_id"]
+        r = next((r for r in p.get("clip_rounds", []) if r["id"] == item.get("round_id")), None)
+        if not r or r.get("status") == "cancelled":
+            return False
+        s = next((s for s in p["shots"] if s["id"] == r["shot_id"]), None)
+        img = next((c for c in (s or {}).get("images", []) if c["id"] == image_id), None)
+        if not img or img["status"] != "done" or is_rejected(img):
+            return False
+        slots = [x for x in r["slots"] if x["image_id"] == image_id]
+        models = [m for m in (self.registry.get(mid) for mid in dict.fromkeys(x["model_id"] for x in slots)) if m]
+        if not models:
+            return False
+        sid, round_id = s["id"], r["id"]
+        n = r["image_ids"].index(image_id) + 1 if image_id in r["image_ids"] else 1
+
+        def work(d, snap):
+            shot = self._shot(snap, sid)
+            _, still_c = find_candidate(snap, image_id)
+            still = self._asset_for_vision(pid, still_c) if still_c else None
+            res = d.video_prompts(snap["brief"], self._references(snap["brief"]), self._concept(snap), shot, models,
+                                  still, clip_seconds=self.clip_seconds())
+            return normalise_prompts(res, models)
+
+        def done(p2, prompts):
+            rr = next((x for x in p2.get("clip_rounds", []) if x["id"] == round_id), None)
+            if not rr or rr.get("status") == "cancelled":
+                return
+            shot = self._shot(p2, sid)
+            _, still_c = find_candidate(p2, image_id)
+            if not still_c or is_rejected(still_c):
+                return
+            (rr.get("failures") or {}).pop(image_id, None)
+            shot["video_prompts"].update(prompts)
+            new = []
+            for slot in slots:
+                m = self.registry.get(slot["model_id"])
+                pr = prompts.get(m["id"]) or {}
+                prompt, intensity, variant = self._motion_take(m, pr.get("prompt", ""),
+                                                               pr.get("motion_intensity") or "medium", slot["take"])
+                c = new_candidate("video", m["id"], prompt, pr.get("negative_prompt", ""), source_image_id=image_id,
+                                  motion_intensity=intensity, motion_variant=variant, round_id=round_id)
+                shot["videos"].append(c)
+                new.append(c["id"])
+            rr.setdefault("candidate_ids", []).extend(new)
+            self.projects.log(p2, f"Queued {len(new)} example clips from approved image {n} of {len(rr['image_ids'])}.")
+            self._enqueue(pid, new)
+
+        def failed(p2, message):
+            rr = next((x for x in p2.get("clip_rounds", []) if x["id"] == round_id), None)
+            if rr is not None:
+                rr.setdefault("failures", {})[image_id] = {"message": message, "at": now()}
+
+        self._mark_running(p, item)
+        total = len(r["image_ids"])
+        msg = "Directing the motion for the example clips" + (f" (image {n} of {total})" if total > 1 else "")
+        try:
+            self._run_director(pid, "video_prompts", msg, work, done, pending_id=item["id"],
+                               error_extra={"image_id": image_id, "round_id": round_id}, on_error=failed)
+        except ProjectError:
+            item["running"] = False
+            raise
+        return True
+
+    def _start_change(self, p: dict, item: dict) -> bool:
+        _, c = find_candidate(p, item["candidate_id"])
+        if not c or is_rejected(c) or c.get("source") == "upload":
+            return False
+        self._mark_running(p, item)
+        try:
+            self.regenerate(p["id"], c["id"], {"feedback": item["text"]}, pending_id=item["id"])
+        except ProjectError:
+            item["running"] = False
+            raise
+        return True
 
     # -- copy & export -------------------------------------------------------------
     def ad_copy(self, pid: str) -> dict:
