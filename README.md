@@ -209,6 +209,10 @@ claude                                      # once: sign in to Claude Code with 
 | Image | DreamShaper XL Lightning | fast, stylised | ~40 s |
 | Image | FLUX.1 schnell Q8 (GGUF) | best prompt-following, renders text | ~3 min |
 | Image | FLUX.1 dev Q8 (GGUF) | finest detail (non-commercial licence: check terms) | ~11 min |
+| Image | Z-Image Turbo (bf16 file, run in fp16) | best quick model for people, hands and things they hold or eat | ~2–3 min (not timed yet) |
+| Image | FLUX.2 klein 4B distilled | quick, follows the prompt closely; can use the approved picture as a reference | ~1–2 min (not timed yet) |
+| Image | Qwen-Image 2512 Q8 (GGUF) + 8-step Lightning LoRA (stronger, slow) | the strongest at people, hands, eating and text | ~10–30 min (not timed yet) |
+| Image | Animagine XL 4.0 (SDXL, off by default) | anime and illustration | ~2 min (not timed yet) |
 | Video | LTX-Video 2B distilled | smooth camera moves | ~6.5 min per 3 s clip (measured: 6 min 24 s at 768×448) |
 | Video | LTX-Video 2B full | more detail | ~20 min |
 | Video | Wan 2.2 TI2V 5B | most realistic motion that fits comfortably | ~25 min |
@@ -219,6 +223,28 @@ claude                                      # once: sign in to Claude Code with 
 The two measured times come from a real run on an M1 Max, one job at a time; the others are scaled
 from them and still rough. As soon as a model has run on your Mac, its own average is used instead.
 
+- **Image models: quick ones first (task 06c).** An image model is *quick* when one picture takes under
+  `heavy_image_seconds` (Settings, default 180 s = 3 min), measured on this Mac once it has run
+  (`data/model_stats.json`), else from its starting estimate (shown as "not timed on this Mac yet"). Before a
+  video's first images you tick the models (remembered for the next video); only the quick ticked ones run
+  first. When no picture is approved, "Try the stronger model" (Qwen-Image 2512) is offered with its time; it
+  never starts by itself and keeps the earlier pictures. When the director's review finds no picture good
+  enough (best score under `review_good_enough`, default 7), the screen says the main flaw and offers "Try
+  again with these fixes". For ideas with people eating, drinking or holding things, the older SDXL models
+  aren't ticked once a better model is installed.
+- **Time every image model on this Mac:** `.venv/bin/python scripts/real_test.py --time-images` makes one
+  picture per installed image model (the burger idea by default, `--prompt` to change it, `--models a,b` to
+  pick), saves the times for the app and writes a side-by-side `compare.html`.
+- **Image model licences** (all allow commercial use, none is gated):
+  Z-Image Turbo [Apache 2.0](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo);
+  FLUX.2 klein 4B [Apache 2.0](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B);
+  Qwen-Image 2512 [Apache 2.0](https://huggingface.co/Qwen/Qwen-Image-2512);
+  Animagine XL 4.0 [CreativeML OpenRAIL++-M](https://huggingface.co/cagliostrolab/animagine-xl-4.0) (use
+  restrictions apply). Left out: FLUX.3 klein (commercial use only under conditions, gated, no fp16 path in
+  ComfyUI) and Qwen-Image 2.1 (research licence).
+- **Downloads:** `python3 scripts/download_models.py --models z_image_turbo,flux2_klein_4b` lists each file
+  and its size, the total (shared files counted once: 28.8 GB for these two) and the free disk space, and asks
+  before starting (`--yes` to skip the question). It stops if the disk is too full.
 - **No fp8 weights anywhere.** The MPS backend can't run float8, so everything is fp16/bf16,
   GGUF-quantised (FLUX and Wan 14B through the ComfyUI-GGUF node) or ComfyUI's int8-convrot (LTX 2.5).
 - **Quick before heavy** (`studio/tiers.py`, shared by images and clips). Quick models make the example clips;
