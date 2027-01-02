@@ -1910,7 +1910,8 @@
     make.onclick = makeImages;
     async function sendOffer(kind) {
       try {
-        state.project = await api("POST", `/api/projects/${pid}/images/${kind}`, { comment: offerComment });
+        const path = kind === "fixes" ? `/api/projects/${pid}/images/fixes` : `/api/projects/${pid}/images/stronger`;
+        state.project = await api("POST", path, { comment: offerComment });
         offerComment = ""; imgPlanKey = null; update();
       } catch (e) { toastError(e); }
     }
