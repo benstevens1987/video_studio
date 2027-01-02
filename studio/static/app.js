@@ -2160,6 +2160,7 @@
     $(".long", btn).textContent = b.long;
     $(".short", btn).textContent = b.short;
     btn.setAttribute("aria-label", b.state === "ready" ? `${b.long} plans your videos. Connect your AI` : "Connect your AI");
+    btn.title = b.state === "ready" ? `${b.long} plans your videos` : "Connect your AI";
   }
   $("#ai-btn").addEventListener("click", () => AiPanel.open());
   $("#ai-dialog-close").addEventListener("click", () => $("#ai-dialog").close());

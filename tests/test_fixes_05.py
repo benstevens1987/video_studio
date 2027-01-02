@@ -133,7 +133,7 @@ class ExportFixTests(unittest.TestCase):
     def test_end_card_uses_the_constant(self):
         with mock.patch.object(media, "END_CARD_SECONDS", 4.0):
             cmds = self.cmds(end_card={"headline": "Hi"}, lengths={".gif": 3.0})
-        cmd = cmds[0]
+        cmd = next(c for c in cmds if "-filter_complex" in c)   # (the first asks ffmpeg for its filters)
         lavfi = cmd.index("lavfi")
         self.assertEqual(cmd[lavfi + 2], "4", "the end card's length comes from END_CARD_SECONDS")
         self.assertEqual(cmd[cmd.index("-t", lavfi + 3) + 1], "10.000", "3 + 3 + the 4 s end card")

@@ -62,7 +62,7 @@ class FakeExport:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, clips, out, w, h, end_card=None, music=None, fps=24, shot_seconds=None):
+    def __call__(self, clips, out, w, h, end_card=None, music=None, fps=24, shot_seconds=None, notes=None):
         self.calls.append({"clips": [c.name for c in clips], "shot_seconds": shot_seconds, "music": music,
                            "end_card": end_card})
         out.write_bytes(b"fake mp4")

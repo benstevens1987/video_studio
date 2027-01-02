@@ -493,6 +493,14 @@ e.g. a music video). Only show it by default when `brief.ad_copy` is true. Note:
  "music_reference_id": "… | null", "duration": 30.0,   // seconds of the MP4 (null when ffprobe is missing)
  "build_id": "… | null"}       // set when the whole-video build made it
 ```
+`note` says plainly what differs from the usual export. With an ffmpeg that has no `drawtext` filter (some
+builds can't write text; checked with `ffmpeg -filters`), the end card is drawn by the studio itself as a
+picture, the same colour with the words in white in a built-in block font (capitals, digits and common
+punctuation; accents are dropped), so the finished video is still made, and `note` says so: "This Mac's
+ffmpeg can't write text (it has no drawtext filter), so the studio drew the end card's words itself in a
+simple block font…". Words in a script that font doesn't have (or emoji) are left off the card, and the note
+says which ("the headline had letters that font can't draw, so it was left off"). Show `note` with the
+finished video. With `drawtext`, the end card is made as before.
 
 ### Model (from `/api/models`)
 ```jsonc

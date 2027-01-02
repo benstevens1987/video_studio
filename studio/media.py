@@ -7,6 +7,7 @@ exports fall back to the raw chosen clips.
 from __future__ import annotations
 
 import colorsys
+import re
 import shutil
 import struct
 import subprocess
@@ -221,12 +222,31 @@ def _font() -> str | None:
     return next((f for f in FONT_CANDIDATES if Path(f).exists()), None)
 
 
+_FILTERS: dict = {}
+
+
+def has_filter(ff: str, name: str) -> bool:
+    """Does this ffmpeg have the filter ``name``? (``ffmpeg -filters``, asked once per program.)
+    Some builds have no ``drawtext`` (it needs libfreetype), so the end card's words are drawn
+    another way there (``lettering.end_card_png``)."""
+    if ff not in _FILTERS:
+        try:
+            r = subprocess.run([ff, "-hide_banner", "-filters"], capture_output=True, timeout=30)
+            text = r.stdout.decode(errors="replace")
+        except (OSError, subprocess.SubprocessError):
+            text = ""
+        _FILTERS[ff] = {m.group(1) for m in re.finditer(r"^\s*[T.][S.][C.]\s+(\w+)\s", text, re.M)} if text else None
+    found = _FILTERS[ff]
+    return True if found is None else name in found     # couldn't ask: try drawtext as before
+
+
 def _esc(text: str) -> str:
     return text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "’").replace("%", "\\%")
 
 
 def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_card: dict | None = None,
-              music: Path | None = None, fps: int = 24, shot_seconds: float | None = None) -> Path:
+              music: Path | None = None, fps: int = 24, shot_seconds: float | None = None,
+              notes: list | None = None) -> Path:
     """Concatenate ``clips`` (scaled/padded to one size) and optionally append an end card
     (``END_CARD_SECONDS`` long) with headline + call to action. Requires ffmpeg.
 
@@ -235,7 +255,11 @@ def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_ca
     ``music``: laid under the whole video. The video sets the length: music that is shorter is
     followed by silence (it never cuts the video short), music that is longer is cut at the end.
     When a clip's length can't be read, the video is joined first and the music is fitted to the
-    length of the joined file."""
+    length of the joined file.
+
+    With an ffmpeg that has no ``drawtext`` filter, the end card is drawn as a picture instead
+    (``lettering.end_card_png``: the same colour, the words in a built-in block font) so the video is
+    still made; words it can't draw are left off. ``notes`` gets a plain sentence for each of those."""
     ff = which("ffmpeg")
     if not ff:
         raise RuntimeError("ffmpeg is not installed (brew install ffmpeg).")
@@ -250,20 +274,40 @@ def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_ca
         inputs += ["-i", str(clip)]
         filters.append(f"[{i}:v]{norm}[v{i}]")
         labels.append(f"[v{i}]")
+    card_file = None
     if end_card:
         n = len(clips)
         color = (end_card.get("color") or "#111111").lstrip("#")
-        inputs += ["-f", "lavfi", "-t", f"{END_CARD_SECONDS:g}", "-i", f"color=c=0x{color}:s={width}x{height}:r={fps}"]
-        font = _font()
-        parts = [f"[{n}:v]format=yuv420p,setsar=1"]
-        fontarg = f"fontfile='{font}':" if font else ""
-        size = max(24, height // 14)
-        for text, y, scale in ((end_card.get("headline"), "(h/2)-th", 1.0),
-                               (end_card.get("cta"), "(h/2)+th*0.6", 0.6)):
-            if text:
-                parts.append(f"drawtext={fontarg}text='{_esc(text)}':fontcolor=white:fontsize={int(size * scale)}:"
-                             f"x=(w-tw)/2:y={y}")
-        filters.append(",".join(parts) + f"[v{n}]")
+        words = [t for t in (end_card.get("headline"), end_card.get("cta")) if t]
+        if words and not has_filter(ff, "drawtext"):
+            # This ffmpeg can't write text: the card is drawn here, as a picture shown for its length.
+            from .lettering import end_card_png
+            png, drawn = end_card_png(width, height, "#" + color, end_card.get("headline"), end_card.get("cta"))
+            fd, name = tempfile.mkstemp(prefix="video-studio-end-card-", suffix=".png")
+            with open(fd, "wb") as f:
+                f.write(png)
+            card_file = Path(name)
+            inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{END_CARD_SECONDS:g}", "-i", str(card_file)]
+            filters.append(f"[{n}:v]scale={width}:{height},fps={fps},format=yuv420p,setsar=1[v{n}]")
+            if notes is not None:
+                left = [{"headline": "headline", "cta": "call to action"}[k] for k in drawn["left_off"]]
+                notes.append("This Mac's ffmpeg can't write text (it has no drawtext filter), so the studio drew the "
+                             "end card's words itself in a simple block font"
+                             + (f"; the {' and the '.join(left)} had letters that font can't draw, so "
+                                f"{'they were' if len(left) > 1 else 'it was'} left off" if left else "")
+                             + ". For the usual lettering, install an ffmpeg with drawtext (brew install ffmpeg).")
+        else:
+            inputs += ["-f", "lavfi", "-t", f"{END_CARD_SECONDS:g}", "-i", f"color=c=0x{color}:s={width}x{height}:r={fps}"]
+            font = _font()
+            parts = [f"[{n}:v]format=yuv420p,setsar=1"]
+            fontarg = f"fontfile='{font}':" if font else ""
+            size = max(24, height // 14)
+            for text, y, scale in ((end_card.get("headline"), "(h/2)-th", 1.0),
+                                   (end_card.get("cta"), "(h/2)+th*0.6", 0.6)):
+                if text:
+                    parts.append(f"drawtext={fontarg}text='{_esc(text)}':fontcolor=white:fontsize={int(size * scale)}:"
+                                 f"x=(w-tw)/2:y={y}")
+            filters.append(",".join(parts) + f"[v{n}]")
         labels.append(f"[v{n}]")
     filters.append("".join(labels) + f"concat=n={len(labels)}:v=1:a=0[outv]")
     music = music if music and music.exists() else None
@@ -284,7 +328,11 @@ def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_ca
         maps += ["-map", "[outa]", "-c:a", "aac", "-t", t]
     cmd += ["-filter_complex", ";".join(filters), *maps, "-c:v", "libx264", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", str(video_out)]
-    _ffmpeg(cmd)
+    try:
+        _ffmpeg(cmd)
+    finally:
+        if card_file is not None:
+            card_file.unlink(missing_ok=True)
     if video_out != out_path:
         try:
             length = duration_seconds(video_out) or _ffmpeg_length(ff, video_out)
@@ -307,7 +355,6 @@ def _ffmpeg(cmd: list[str]) -> None:
 
 def _ffmpeg_length(ff: str, path: Path) -> float | None:
     """A file's length from ffmpeg's own report ("Duration: 00:00:12.00"), for when ffprobe can't say."""
-    import re
     try:
         r = subprocess.run([ff, "-hide_banner", "-i", str(path)], capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):

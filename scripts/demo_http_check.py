@@ -78,15 +78,18 @@ def finish_video(cl, pid, name):
     assert s == 200, (name, "theme approve", s, p)
     s, plan = cl.call("GET", f"/api/projects/{pid}/build/plan")
     assert s == 200, (name, "build plan", plan)
-    # This machine's ffmpeg has no drawtext filter (the Mac's does): the end card's words can't be drawn here.
+    # An ffmpeg without the drawtext filter still makes the video: the studio draws the end card itself
+    # and the export's note says so (task 06b).
     have_drawtext = b"drawtext" in subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True).stdout
-    s, p = cl.call("POST", f"/api/projects/{pid}/build", {} if have_drawtext else {"end_card": False})
+    s, p = cl.call("POST", f"/api/projects/{pid}/build", {})
     assert s == 202, (name, "build", s, p)
     p = wait(cl, pid, lambda p: p["build"] and p["build"]["status"] not in ("running", "joining"), timeout=400,
              what=f"{name} build")
     assert p["build"]["status"] == "done", (name, p["build"])
     ex = [e for e in p["exports"] if e.get("file_url")]
     assert ex, (name, "no export")
+    if not have_drawtext and ex[-1].get("end_card"):
+        assert "drawtext" in (ex[-1].get("note") or ""), (name, "the export should say the card was drawn", ex[-1])
     s, data = cl.call("GET", ex[-1]["file_url"])
     assert s == 200 and len(data) > 1000, (name, "mp4", s)
     out = os.path.join(tmp, f"{name}.mp4")

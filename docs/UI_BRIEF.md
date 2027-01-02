@@ -398,7 +398,7 @@ install status, missing files with sizes, and a copyable install command. "Refre
 running the Wan 14B model.
 
 ### 7. Settings (`#/settings`)
-Sections: **ComfyUI** (URL with "Test connection" using `/api/health`, device and memory info,
+Sections: **Connect your AI** (the panel of §8, in place), **ComfyUI** (URL with "Test connection" using `/api/health`, device and memory info,
 **Demo mode** toggle explaining placeholder outputs), **Director** (provider, with the labels in
 `presets.director_provider_labels`: Auto (Claude on your plan when signed in, else ChatGPT on your plan when
 signed in, else offline; Claude first when both are) / Claude on your plan (`claude_cli`) / ChatGPT on your plan
@@ -417,6 +417,48 @@ Claude effort select is shared by both Claude directors; ChatGPT has its own. An
 use Claude or ChatGPT), **Generation defaults** (clip length,
 variations, concepts count, auto-review toggle, free memory between stages
 toggle), **Appearance** (theme). Save each setting optimistically with a subtle "Saved" tick.
+
+### 8. Connect your AI (task 06b; a panel, shown in a dialog now and on Settings in task 10)
+Signing in to Claude or ChatGPT from the app, instead of Terminal. Routes: `GET /api/ai`,
+`POST /api/ai/sign-in`, `POST /api/ai/sign-in/cancel`, `POST /api/ai/terminal` (API.md "Connect your AI");
+the director choice is `PATCH /api/settings {director_provider}`. Design by ChatGPT on the task 07 look;
+built in `studio/static` as `AiPanel` (app.js) and `.ai-*` (styles.css).
+- **Opened from** the top bar button (every screen, so the start screen too): a yellow dot and "Connect your AI"
+  until an AI that plans the videos is ready, then a mint dot and "Claude · Pro" / "ChatGPT" (the plan when the
+  program gives it). Between 761 and 1023 px it is the dot and "AI" (the full words are its label and tooltip),
+  so the top bar keeps one row; on a phone "Connect AI" or the AI's name. And from every director notice that says the director isn't
+  installed, is signed out or can't be reached (`last_error.reason` `not_installed`, `not_signed_in`, `offline`,
+  or those words in the message): a "Connect your AI" button next to "Try again", which opens the panel on that
+  AI's card.
+- **Container**: a centred dialog 600 px wide (max 90 % of the height, the body scrolls, Esc or × closes); full
+  screen on a phone (≤ 600 px), with safe-area padding. The panel (`AiPanel.panel()`) doesn't depend on the
+  dialog: task 10 puts the same panel on the Settings screen.
+- **Who plans your videos?** A three-way choice: Auto (Claude first, then ChatGPT) / Claude / ChatGPT, yellow
+  outline and check on the chosen one, saved at once. A line under it says who plans now ("Claude plans your
+  videos. Videos you've started keep the AI they began with.") or what's wrong ("No AI is connected yet, so the
+  free templates plan your videos. Sign in below."). With the API director or the templates chosen in Settings,
+  none is ticked and the line says so.
+- **A card each for Claude and ChatGPT** (names in plain text, no logos; the program name, "Claude Code" /
+  "Codex", under it) with a chip on the right: Checking (spinner) · Not installed · Signed out (yellow) ·
+  Signing in (spinner) · Ready (mint check) · Can't use this login (coral: signed in with a pay-per-use key).
+  - Not installed: "Install Claude Code to use Claude: run this command in Terminal.", the official command
+    (`program.install.command`) with Copy, "Installation guide" (the official page, a new tab), "Watching for the
+    install…" (the panel checks every 2 s and the card changes by itself), and the other official way. The studio
+    never downloads or runs an installer.
+  - Signed out: "Sign in through your browser with your Claude account." and **Sign in** (solid yellow only on
+    the first AI not ready when none is ready; otherwise an outline button).
+  - Signing in: "Finish signing in in your browser." and that the card turns ready by itself; Cancel. Below,
+    "Browser showing a code, or no page opened?" with **Open Terminal** (on a Mac; elsewhere the command to run):
+    a code is pasted into Terminal, never into the studio. After Open Terminal the card says it is waiting for
+    Terminal and turns ready by itself.
+  - Ready: "Connected with your Pro plan." (or "with your plan").
+  - A sign-in that failed or timed out says so on the card (coral) with the Terminal help; a cancelled one says
+    "Sign-in cancelled. Nothing was changed."
+- **Footer**: "This uses your own Claude or ChatGPT plan. No API key is needed. Video Studio never sees your email,
+  password, sign-in codes or tokens: you sign in on the company's own page." and "How to sign out":
+  `claude auth logout` / `codex logout` in Terminal (signing out stays in the official programs).
+- The top bar keeps one row at every width (it tightens a little under 1024 px and 420 px). Toasts show inside
+  the dialog while it is open.
 
 ## Interaction details that matter
 - Optimistic UI where safe (favourite, select), but re-sync from the server response.

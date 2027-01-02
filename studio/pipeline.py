@@ -2671,8 +2671,9 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                     out.write_bytes(clips[0].read_bytes())
                     note = "ffmpeg not installed: exported the chosen clip without an end card."
                 else:
-                    media.export_ad(clips, out, w, h, end_card, music, shot_seconds=shot_seconds)
-                    note = None
+                    notes: list[str] = []
+                    media.export_ad(clips, out, w, h, end_card, music, shot_seconds=shot_seconds, notes=notes)
+                    note = " ".join(notes) or None
                 result = {"status": "done", "file": name, "note": note, "duration": media.duration_seconds(out)}
             except Exception as e:  # noqa: BLE001
                 result = {"status": "failed", "error": str(e)}

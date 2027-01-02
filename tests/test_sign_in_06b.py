@@ -275,6 +275,14 @@ class TerminalTests(Base):
         st = wait_until(lambda: (lambda x: x if x["state"] == "ready" else None)(self.s.program_status("claude")))
         self.assertFalse(st["terminal_watch"])
 
+    def test_signing_in_in_the_app_again_replaces_the_terminal_watch(self):
+        with mock.patch.object(ai_connect, "can_open_terminal", lambda: True):
+            self.assertTrue(self.s.open_terminal("chatgpt", opener=lambda p: None)["terminal_watch"])
+        self.codex.set("ok", login="none", sign_in={"mode": "hang"})
+        self.s.start("chatgpt")
+        st = self.s.cancel("chatgpt")
+        self.assertEqual((st["signin"]["status"], st["terminal_watch"]), ("cancelled", False))
+
     def test_a_path_with_spaces_is_quoted(self):
         odd = Path(self.codex.dir, "my tools; echo")
         odd.mkdir()

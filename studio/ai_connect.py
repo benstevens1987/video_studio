@@ -197,6 +197,7 @@ class SignIns:
                                           "_cancel": threading.Event()}
         if busy:
             return self.program_status(name)
+        self._terminal.pop(name, None)          # this sign-in replaces one started in Terminal
         try:
             proc, folder = self._launch(name, run)
         except BaseException:

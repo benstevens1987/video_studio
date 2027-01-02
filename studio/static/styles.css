@@ -550,12 +550,15 @@ main { max-width: 1440px; margin: 0 auto; padding: 32px 32px 48px; outline: none
   .mainnav { padding-left: 16px; gap: 4px; }
   .mainnav a { padding-left: 10px; padding-right: 10px; }
   .conn { padding: 0 6px; }
+  .mainnav a { white-space: nowrap; }
   .ai-btn .long { display: none; }
-  .ai-btn .short { display: inline; }
+  .ai-btn::after { content: "AI"; }        /* tablet: the dot says ready or not; the full name is its label */
 }
 @media (max-width: 760px) {
   .topbar-end { gap: 4px; }
   .ai-btn { padding: 6px 10px; }
+  .ai-btn::after { content: none; }
+  .ai-btn .short { display: inline; }
   .mainnav a { padding: 14px 4px; }
 }
 @media (max-width: 420px) {
