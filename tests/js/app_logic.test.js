@@ -424,3 +424,32 @@ test("06d: a long job says its stage and when it runs past its estimate", () => 
   assert.equal(L.clipNote(clip("v", "a", { quality: "preview", motion_summary: "Walks past the camera" })),
     "Preview (first stage only) · Walks past the camera");
 });
+
+// Review of pull request 13 -------------------------------------------------------------------------
+test("PR13-3: 'Make it full quality' isn't offered once a finished full-quality version exists", () => {
+  const prev = clip("p1", "a", { quality: "preview", model_id: "ltx25_22b" });
+  const full = (extra) => clip("f1", "a", { quality: "full", quality_of: "p1", parent_id: "p1", model_id: "ltx25_22b", ...extra });
+  const withVids = (...v) => project({ images: [img("a")], videos: [prev, ...v] });
+  assert.deepEqual(L.fullQualityOffer(withVids(), prev), { pending: false });
+  assert.deepEqual(L.fullQualityOffer(withVids(full({ status: "running" })), prev), { pending: true });
+  assert.equal(L.fullQualityOffer(withVids(full()), prev), null, "a finished one exists");
+  assert.deepEqual(L.fullQualityOffer(withVids(full({ approval: "rejected" })), prev), { pending: false }, "unless it was rejected");
+  assert.deepEqual(L.fullQualityOffer(withVids(full({ status: "failed" })), prev), { pending: false });
+  assert.equal(L.fullQualityOffer(withVids(), clip("x", "a", { quality: "full" })), null, "only on a preview");
+});
+
+test("PR13-3: a full-quality version has its own note", () => {
+  const full = clip("f1", "a", { quality: "full", quality_of: "p1", parent_id: "p1" });
+  assert.equal(L.clipTakeNote(full), "Full quality");
+  assert.equal(L.clipNote(full), "Full quality");
+  assert.equal(L.clipTakeNote(clip("c2", "a", { parent_id: "p1" })), "New take from your change");
+});
+
+test("PR13-6: the time fallback uses the clip's quality", () => {
+  const m = { avg_seconds: 2400, quality_seconds: { full: 2400, preview: 720 } };
+  assert.equal(L.clipEta(m, "preview"), 720);
+  assert.equal(L.clipEta(m, "full"), 2400);
+  assert.equal(L.clipEta(m, null), 2400);
+  assert.equal(L.clipEta({ est_seconds: 90 }, "preview"), 90, "a model without qualities");
+  assert.equal(L.clipEta(null), 60);
+});

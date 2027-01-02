@@ -69,6 +69,9 @@ def plan_shot_count(brief: dict, clip_seconds: float) -> int:
     return max(1, min(MAX_SHOTS, round(total / max(0.5, float(clip_seconds or 3.0)))))
 
 
+OVER_ESTIMATE_SHARE = 0.1   # of its estimate, counted towards the queue's total for a job past its estimate
+
+
 def remaining_seconds(eta: float, progress: float | None, elapsed: float | None) -> tuple[float, bool]:
     """``(seconds left, over the estimate)`` for a job that should take ``eta`` seconds. The progress
     bar alone can't be trusted for long jobs: a decode that runs for 40 minutes sends no progress, so the
@@ -471,6 +474,9 @@ class Studio(BuildMixin):
                 st = self._model_status(m, inst)
                 items.append({**m, **st, "avg_seconds": self.eta_seconds(m["id"]),
                               "timed": self._stats_for(m["id"]) is not None})
+                if m.get("qualities"):
+                    # One clip's time per quality (a preview takes about a third of full quality).
+                    items[-1]["quality_seconds"] = {q: round(self.eta_seconds(m["id"], q)) for q in m["qualities"]}
                 if st["installed"]:
                     installed_ids.append(m["id"])
                 elif st["installed"] is False:
@@ -1244,6 +1250,10 @@ class Studio(BuildMixin):
             model0 = self.registry.get(c0["model_id"]) or {}
             if not model0.get("qualities") or quality not in model0["qualities"]:
                 raise ProjectError(f"{model0.get('name', c0['model_id'])} has no {quality} quality.")
+            if quality != c0.get("quality") and any(
+                    v.get("quality_of") == cid and v.get("quality") == quality and v["status"] == "done"
+                    and not is_rejected(v) for v in s0.get("videos", [])):
+                raise ProjectError(f"This take already has a finished {quality}-quality version.")
 
         def enqueue(p, pr):
             s, c = find_candidate(p, cid)
@@ -1537,7 +1547,9 @@ class Studio(BuildMixin):
 
     def _round_quality(self, models: list[dict], payload: dict) -> str | None:
         """The quality of a round's clips of a model with qualities (LTX 2.5): the one asked for, else its
-        example quality (the preview: enough to judge the movement, in about a third of the time)."""
+        example quality (the preview: enough to judge the movement, in about a third of the time).
+        Assumes a round has at most one model with qualities (only LTX 2.5 has them): the first one's
+        quality is the round's. A second such model would need a quality per model."""
         q = payload.get("quality")
         if q is not None and q not in workflows.QUALITIES:
             raise ProjectError(f"quality must be one of: {', '.join(workflows.QUALITIES)}.")
@@ -1567,20 +1579,23 @@ class Studio(BuildMixin):
                 if is_rejected(c):
                     raise ProjectError("That image was rejected; approve it again to make clips from it.")
             ids = list(dict.fromkeys(ids))
-            busy = self._images_in_progress(p)
-            skipped = [i for i in ids if i in busy]
-            ids = [i for i in ids if i not in busy]
-        else:
-            ids, skipped = None, []
         models = self._round_video_models(p, payload)
         heavy = {m["id"] for m in models if tiers.is_heavy(m)}
-        if ids is None:
+        skipped = []
+        if not ids:
             ids = self._images_needing_clips(p, heavy or None)
-        elif heavy:
-            # Already on their way from the stronger model; LTX-Video 2B clips of the same image don't count.
-            busy = self._images_in_progress(p, heavy)
+        else:
+            # Already on their way. For a round of the stronger model only its own work counts: an image
+            # busy with LTX-Video 2B clips can still get its LTX 2.5 clip.
+            busy = self._images_in_progress(p, heavy or None)
             skipped = [i for i in ids if i in busy]
             ids = [i for i in ids if i not in busy]
+            if heavy:
+                # A finished clip of the stronger model is enough (each takes about an hour): "Try the
+                # stronger model" doesn't make it again. One that failed, was cancelled or rejected doesn't count.
+                have = {v.get("source_image_id") for v in s["videos"] if v.get("model_id") in heavy
+                        and v["status"] not in ("failed", "cancelled") and not is_rejected(v)}
+                ids = [i for i in ids if i not in have]
         quality = self._round_quality(models, payload)
         try:
             # The stronger model makes one clip per image unless asked for more (each takes about an hour).
@@ -2503,7 +2518,10 @@ class Studio(BuildMixin):
                 running = c["status"] == "running" and c.get("started_ts")
                 elapsed = max(0.0, time.time() - c["started_ts"]) if running else None
                 remaining, over = remaining_seconds(eta, c.get("progress"), elapsed)
-                total += remaining
+                # Past its estimate its own time left is unknown, but it isn't done: the jobs after it still
+                # wait for what its bar shows left (at least a tenth of its estimate).
+                total += remaining if not over else max(eta * (1 - min(1.0, float(c.get("progress") or 0))),
+                                                        eta * OVER_ESTIMATE_SHARE)
                 m = self.registry.get(c["model_id"]) or {"name": c["model_id"]}
                 out.append({"project_id": pid, "project_name": p["name"], "shot_id": s["id"], "shot_index": s["index"],
                             "candidate_id": cid, "kind": c["kind"], "model_id": c["model_id"], "model_name": m["name"],
@@ -2664,14 +2682,15 @@ class Studio(BuildMixin):
                                               brief["aspect_ratio"], start, seconds, overrides, nodes=nodes,
                                               quality=quality)
                 try:
-                    outputs = backend.run(graph, progress, cancelled)
-                except ComfyValidationError as e:
-                    if "SaveVideo" not in str(e) and "codec" not in str(e):
-                        raise
-                    graph = workflows.build_video(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
-                                                  brief["aspect_ratio"], start, seconds, overrides, legacy_save=True,
-                                                  nodes=nodes, quality=quality)
-                    outputs = backend.run(graph, progress, cancelled)
+                    try:
+                        outputs = backend.run(graph, progress, cancelled)
+                    except ComfyValidationError as e:
+                        if "SaveVideo" not in str(e) and "codec" not in str(e):
+                            raise
+                        graph = workflows.build_video(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
+                                                      brief["aspect_ratio"], start, seconds, overrides,
+                                                      legacy_save=True, nodes=nodes, quality=quality)
+                        outputs = backend.run(graph, progress, cancelled)   # its out of memory is plain too
                 except ComfyError as e:
                     if any(w in str(e).lower() for w in OOM_WORDS):
                         raise ComfyError(out_of_memory_message(model, seconds)) from e
@@ -2790,6 +2809,8 @@ class Studio(BuildMixin):
                 if o["id"] == cid or o["status"] != "done" or not o.get("file") or o.get("build_id") or \
                         o.get("source_image_id") != c.get("source_image_id") or is_rejected(o):
                     continue
+                if c.get("quality_of") == o["id"] or o.get("quality_of") == cid:
+                    continue   # a full-quality version is meant to look like its own preview
                 other = self._samples(pid, o["id"], self.projects.asset_path(pid, o["file"]))
                 if other and motion.compare(samples, other) < limits["alike_below"]:
                     alike.append(o["id"])

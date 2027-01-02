@@ -203,7 +203,11 @@ class TemplateTests(unittest.TestCase):
                             self.assertLess(int(v[0]), int(nid), "nodes come after what they use")
                 for _, n in of(g, "EmptyLTXVLatentVideo"):
                     self.assertEqual((n["inputs"]["width"] % 32, n["inputs"]["height"] % 32), (0, 0), aspect)
-                self.assertTrue(all("phase" in n.get("_meta", {}) for n in g.values()), "every node has a phase")
+                first = next(iter(workflows.LTX25_PHASES[quality]))
+                later = {n["class_type"] for n in g.values() if n.get("_meta", {}).get("phase") not in (None, first)}
+                self.assertEqual(later, {"SamplerCustomAdvanced", "LTXVSeparateAVLatent", "VAEDecodeTiled",
+                                         "CreateVideo", "SaveVideo"} | ({"LTXVLatentUpsampler"} if quality == "full" else set()),
+                                 "only the nodes doing the work carry the later phases")
 
     def test_preview_stops_after_the_first_stage(self):
         g = build("preview")
@@ -501,10 +505,13 @@ class FakeClock:
 
 class FakeComfyApi:
     """Answers ComfyClient._req like ComfyUI would for one long job. ``finish_at``: seconds after the
-    start when the history says done; ``down``: (from, to) seconds when it doesn't answer at all."""
+    start when the history says done; ``down``: (from, to) seconds when it doesn't answer at all;
+    ``restarted``: ComfyUI came back from the gap without the job (in neither its queue nor its history);
+    ``history_lag``: seconds after finishing during which the job is in neither (it just left the queue)."""
 
-    def __init__(self, clock, finish_at=None, down=None):
+    def __init__(self, clock, finish_at=None, down=None, restarted=False, history_lag=0.0):
         self.clock, self.finish_at, self.down = clock, finish_at, down
+        self.restarted, self.history_lag = restarted, history_lag
         self.start = clock.now
         self.seen = []
 
@@ -513,10 +520,20 @@ class FakeComfyApi:
         t = self.clock.now - self.start
         if path == "/prompt":
             return {"prompt_id": "job1"}
-        if path.startswith("/history"):
-            if self.down and self.down[0] <= t < self.down[1]:
+        down = self.down and self.down[0] <= t < self.down[1]
+        lost = self.restarted and self.down and t >= self.down[1]
+        if path == "/queue" and method == "GET":
+            if down:
                 raise ComfyError("Can't reach ComfyUI at http://127.0.0.1:8188 (timed out). Is it running?")
-            if self.finish_at is not None and t >= self.finish_at:
+            if lost or (self.finish_at is not None and t >= self.finish_at):
+                return {"queue_running": [], "queue_pending": []}
+            return {"queue_running": [[0, "job1", {}, {}, []]], "queue_pending": []}
+        if path.startswith("/history"):
+            if down:
+                raise ComfyError("Can't reach ComfyUI at http://127.0.0.1:8188 (timed out). Is it running?")
+            if lost:
+                return {}
+            if self.finish_at is not None and t >= self.finish_at + self.history_lag:
                 return {"job1": {"status": {"status_str": "success", "completed": True},
                                  "outputs": {"9": {"videos": [{"filename": "clip.mp4", "type": "output"}]}}}}
             return {}

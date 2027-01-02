@@ -320,6 +320,7 @@
     // Older clips only have an intensity ("Low motion"); a new take says why it was made.
     function clipTakeNote(c) {
       if (!c) return "";
+      if (c.quality_of) return "Full quality";   // the same take as its preview, with both stages
       if (c.parent_id) return c.more_movement ? "New take with more movement" : "New take from your change";
       if (c.motion_summary) return c.motion_summary;
       return c.motion_intensity ? `${c.motion_intensity[0].toUpperCase()}${c.motion_intensity.slice(1)} motion` : "";
@@ -335,6 +336,14 @@
       if (alike) bits.push("Looks like another take");
       return { text: bits.join(" · "), more: !!m.barely_moves,
         title: `Measured movement ${m.movement} of 255` + (m.barely_moves ? ` (under ${m.still_below})` : "") };
+    }
+    // "Make it full quality" on a preview: null when it isn't offered (not a preview, or a finished
+    // full-quality version of this take exists and wasn't rejected), else whether one is on its way.
+    function fullQualityOffer(p, c) {
+      if (!c || c.quality !== "preview") return null;
+      const versions = ((firstShot(p) || {}).videos || []).filter((v) => v.quality_of === c.id && v.approval !== "rejected");
+      if (versions.some((v) => v.status === "done")) return null;
+      return { pending: versions.some((v) => ACTIVE_ST.has(v.status)) };
     }
     // "Try again with more movement" already asked for this clip: waiting for the director, or its new
     // take is queued or running. The server refuses a second request; the button says it's on its way.
@@ -395,6 +404,13 @@
       const leftText = left < 45 ? "less than a minute left" : `about ${mins(left)} left`;
       return label ? `${label} · ${leftText}` : leftText[0].toUpperCase() + leftText.slice(1);
     }
+    // One job's expected time from the model list: a clip of a model with qualities (LTX 2.5) by its own
+    // quality (a preview is about a third of full quality), else the model's time.
+    function clipEta(m, quality) {
+      if (!m) return 60;
+      const q = quality && m.quality_seconds && m.quality_seconds[quality];
+      return q || m.avg_seconds || m.est_seconds || 60;
+    }
     // "Both clips use LTX-Video 2B, the only video model installed".
     function onlyModelLine(count, name) {
       if (!name || count < 2) return "";
@@ -402,7 +418,7 @@
     }
 
     return {
-      clipTakeNote, clipMotionFlag, onlyModelLine, moreMovementPending, clipNote, strongerTimes, strongerOffer, runningText,
+      clipTakeNote, clipMotionFlag, onlyModelLine, moreMovementPending, fullQualityOffer, clipEta, clipNote, strongerTimes, strongerOffer, runningText,
       clipsMadeFrom, rejectImageWarning, sourceImageToSelect, pickFailure, pickBlocked, clipToReconcile,
       needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
       errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
@@ -710,7 +726,7 @@
   const typeLabel = (id) => (videoTypes().find((t) => t.id === id) || {}).label || "";
 
   const modelName = (id) => id === "upload" ? "Your photo" : ((modelInfo(id) || {}).name || id);
-  const modelEta = (id) => { const m = modelInfo(id); return m ? (m.avg_seconds || m.est_seconds || 60) : 60; };
+  const modelEta = (id, quality) => Logic.clipEta(modelInfo(id), quality);
 
   // ---------------------------------------------------------------------------------------------
   // per-project step list (persisted) + runner
@@ -1609,7 +1625,7 @@
       overlay.dataset.state = cand.status;
       if (cand.status === "running") {
         const pct = Math.round((cand.progress || 0) * 100);
-        const left = modelEta(cand.model_id) * (1 - (cand.progress || 0));
+        const left = modelEta(cand.model_id, cand.quality) * (1 - (cand.progress || 0));
         overlay.replaceChildren(h("div", { class: "pct num", text: `${pct}%` }),
           h("div", { class: "bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct), "aria-label": "Progress" },
             h("span", { style: { width: `${pct}%` } })),
@@ -2151,7 +2167,7 @@
 
       // Headline + time left
       const ar = arCss(p.brief.aspect_ratio);
-      let est = q.lastFinish || active.reduce((s, c) => s + modelEta(c.model_id) * (1 - (c.progress || 0)), 0);
+      let est = q.lastFinish || active.reduce((s, c) => s + modelEta(c.model_id, c.quality) * (1 - (c.progress || 0)), 0);
       // Clips still waiting for their motion prompts aren't in the queue yet: count them from the round.
       const planning = round && round.status === "planning";
       if (planning) est += (round.images_waiting || []).length * (round.estimate_seconds || 0) / Math.max(1, (round.image_ids || []).length);
@@ -2261,9 +2277,8 @@
           card.el.style.setProperty("--ar", ar);
           const c = it.c;
           const p = state.project;
-          const fullPending = c.quality === "preview" && p.shots[0].videos.some((v) => v.quality_of === c.id && ACTIVE.has(v.status));
           card.update(c, it.q, { title: modelName(c.model_id), note: Logic.clipNote(c), flag: Logic.clipMotionFlag(c),
-            morePending: Logic.moreMovementPending(p, c), full: c.quality === "preview" ? { pending: fullPending } : null });
+            morePending: Logic.moreMovementPending(p, c), full: Logic.fullQualityOffer(p, c) });
         },
       };
     }

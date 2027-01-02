@@ -50,6 +50,11 @@ class ComfyValidationError(ComfyError):
 DEFAULT_TIME_LIMIT = 3 * 3600     # one job (a model can set its own: models.py time_limit_seconds)
 UNREACHABLE_LIMIT = 10 * 60       # ComfyUI not answering for this long during a job: give up on it
 POLL_SECONDS = 2.0
+# After ComfyUI was unreachable and answers again, a job in neither its queue nor its history for this long
+# was lost (ComfyUI restarted). The wait covers the moment between leaving the queue and the history.
+LOST_JOB_GRACE = 20.0
+LOST_JOB_MESSAGE = ("ComfyUI restarted during this job, so the job was lost. If it closed or ran out of memory, "
+                    "start it again (the studio doesn't restart it by itself), then try again.")
 
 
 def plain_duration(seconds: float) -> str:
@@ -189,6 +194,8 @@ class ComfyClient:
         progress.start()
         sent = time.time()
         last_answer = time.time()
+        was_down = False          # ComfyUI didn't answer for a while: it may have restarted and lost the job
+        missing_since = None      # when the job was first seen in neither ComfyUI's queue nor its history
         try:
             while True:
                 if cancelled and cancelled():
@@ -205,8 +212,18 @@ class ComfyClient:
                         raise ComfyError(f"ComfyUI stopped answering for {plain_duration(self.unreachable_limit)} "
                                          f"during this job. If it closed or ran out of memory, start it again "
                                          f"(the studio doesn't restart it by itself), then try again.")
-                    hist = {}
-                entry = hist.get(pid)
+                    was_down = True
+                    hist = None
+                entry = (hist or {}).get(pid)
+                if hist is not None and not entry and was_down:
+                    # Answering again after a gap: a restarted ComfyUI has an empty history for good.
+                    queued = self._in_queue(pid)
+                    if queued is False:
+                        missing_since = missing_since or time.time()
+                        if time.time() - missing_since > LOST_JOB_GRACE:
+                            raise ComfyError(LOST_JOB_MESSAGE)
+                    elif queued:
+                        was_down, missing_since = False, None   # still there: it didn't restart
                 if entry:
                     status = entry.get("status") or {}
                     if status.get("status_str") == "error":
@@ -228,6 +245,20 @@ class ComfyClient:
         finally:
             progress.stop()
             self._current = None
+
+    def _in_queue(self, prompt_id: str) -> bool | None:
+        """Whether ComfyUI's queue (running or waiting) has this job; None when it can't be asked."""
+        try:
+            q = self._req("GET", "/queue", timeout=20)
+        except ComfyError:
+            return None
+        if not isinstance(q, dict):
+            return None
+        for key in ("queue_running", "queue_pending"):
+            for item in q.get(key) or []:
+                if isinstance(item, (list, tuple)) and len(item) > 1 and item[1] == prompt_id:
+                    return True
+        return False
 
     def _collect(self, outputs: dict) -> list[tuple[bytes, str]]:
         files = []

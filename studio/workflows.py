@@ -188,12 +188,12 @@ def build_video(model: dict, prompt: str, negative: str, seed: int, aspect: str,
     both (LTX 2.5); others ignore it."""
     p = {**model.get("params", {}), **(overrides or {})}
     fam = model["family"]
+    if fam == "ltx25":
+        return build_ltx25(model, prompt, negative, seed, aspect, start_image, seconds, p, quality, legacy_save)
     fps = int(model.get("fps", 24))
     length = model_frames(model, seconds)
     w, h = video_size(fam, aspect)
     files = {f["folder"]: f["name"] for f in model["files"]}
-    if fam == "ltx25":
-        return build_ltx25(model, prompt, negative, seed, aspect, start_image, seconds, p, quality, legacy_save)
     g = Graph()
     img = g.add("LoadImage", image=start_image)
     negative = negative or DEFAULT_VIDEO_NEGATIVE
@@ -345,37 +345,39 @@ def build_ltx25(model: dict, prompt: str, negative: str, seed: int, aspect: str,
     neg = g.add("CLIPTextEncode", _phase=load, text=negative or model.get("negative") or DEFAULT_VIDEO_NEGATIVE,
                 clip=out(clip))
     cond = g.add("LTXVConditioning", _phase=load, positive=out(pos), negative=out(neg), frame_rate=float(fps))
-    # Stage 1: half size.
+    # Stage 1: half size. Only the nodes that do the work carry the later phases (the samplers, the
+    # upsampler, the decode): ComfyUI may run light nodes with no inputs from the stages early (RandomNoise,
+    # KSamplerSelect, ManualSigmas, LatentUpscaleModelLoader, the empty latents), and the bar must not jump.
     s1 = ph(1)
-    empty = g.add("EmptyLTXVLatentVideo", _phase=s1, width=hw, height=hh, length=length, batch_size=1)
-    i2v1 = g.add("LTXVImgToVideoInplace", _phase=s1, vae=out(vae), image=out(pre), latent=out(empty),
+    empty = g.add("EmptyLTXVLatentVideo", width=hw, height=hh, length=length, batch_size=1)
+    i2v1 = g.add("LTXVImgToVideoInplace", vae=out(vae), image=out(pre), latent=out(empty),
                  strength=float(tuned.get("strength", 0.7)), bypass=False)
-    audio = g.add("LTXVEmptyLatentAudio", _phase=s1, frames_number=length, frame_rate=fps, batch_size=1,
+    audio = g.add("LTXVEmptyLatentAudio", frames_number=length, frame_rate=fps, batch_size=1,
                   audio_vae=out(avae))
-    av1 = g.add("LTXVConcatAVLatent", _phase=s1, video_latent=out(i2v1), audio_latent=out(audio))
-    guide1 = g.add("LTXVDualCFGGuider", _phase=s1, model=out(unet), positive=out(cond, 0), negative=out(cond, 1),
+    av1 = g.add("LTXVConcatAVLatent", video_latent=out(i2v1), audio_latent=out(audio))
+    guide1 = g.add("LTXVDualCFGGuider", model=out(unet), positive=out(cond, 0), negative=out(cond, 1),
                    video_cfg=float(p.get("video_cfg", 1.0)), audio_cfg=float(p.get("audio_cfg", 1.0)))
-    noise1 = g.add("RandomNoise", _phase=s1, noise_seed=int(seed))
-    sampler1 = g.add("KSamplerSelect", _phase=s1, sampler_name=p.get("sampler", "euler_ancestral"))
-    sig1 = g.add("ManualSigmas", _phase=s1, sigmas=str(p["sigmas_1"]))
+    noise1 = g.add("RandomNoise", noise_seed=int(seed))
+    sampler1 = g.add("KSamplerSelect", sampler_name=p.get("sampler", "euler_ancestral"))
+    sig1 = g.add("ManualSigmas", sigmas=str(p["sigmas_1"]))
     run1 = g.add("SamplerCustomAdvanced", _phase=s1, noise=out(noise1), guider=out(guide1), sampler=out(sampler1),
                  sigmas=out(sig1), latent_image=out(av1))
     sep1 = g.add("LTXVSeparateAVLatent", _phase=s1, av_latent=out(run1, 0))
     video_latent = out(sep1, 0)
     if quality == "full":
         up = ph(2)
-        upm = g.add("LatentUpscaleModelLoader", _phase=up, model_name=files["latent_upscale_models"])
+        upm = g.add("LatentUpscaleModelLoader", model_name=files["latent_upscale_models"])
         big = g.add("LTXVLatentUpsampler", _phase=up, samples=out(sep1, 0), upscale_model=out(upm), vae=out(vae))
         s2 = ph(3)
-        i2v2 = g.add("LTXVImgToVideoInplace", _phase=s2, vae=out(vae), image=out(pre), latent=out(big),
+        i2v2 = g.add("LTXVImgToVideoInplace", vae=out(vae), image=out(pre), latent=out(big),
                      strength=float(p.get("strength_2", 1.0)), bypass=False)
-        av2 = g.add("LTXVConcatAVLatent", _phase=s2, video_latent=out(i2v2), audio_latent=out(sep1, 1))
-        guide2 = g.add("LTXVDualCFGGuider", _phase=s2, model=out(unet), positive=out(cond, 0),
+        av2 = g.add("LTXVConcatAVLatent", video_latent=out(i2v2), audio_latent=out(sep1, 1))
+        guide2 = g.add("LTXVDualCFGGuider", model=out(unet), positive=out(cond, 0),
                        negative=out(cond, 1), video_cfg=float(p.get("video_cfg", 1.0)),
                        audio_cfg=float(p.get("audio_cfg", 1.0)))
-        noise2 = g.add("RandomNoise", _phase=s2, noise_seed=int(p.get("stage2_seed", 42)))
-        sampler2 = g.add("KSamplerSelect", _phase=s2, sampler_name=p.get("sampler", "euler_ancestral"))
-        sig2 = g.add("ManualSigmas", _phase=s2, sigmas=str(p["sigmas_2"]))
+        noise2 = g.add("RandomNoise", noise_seed=int(p.get("stage2_seed", 42)))
+        sampler2 = g.add("KSamplerSelect", sampler_name=p.get("sampler", "euler_ancestral"))
+        sig2 = g.add("ManualSigmas", sigmas=str(p["sigmas_2"]))
         run2 = g.add("SamplerCustomAdvanced", _phase=s2, noise=out(noise2), guider=out(guide2),
                      sampler=out(sampler2), sigmas=out(sig2), latent_image=out(av2))
         sep2 = g.add("LTXVSeparateAVLatent", _phase=s2, av_latent=out(run2, 0))
