@@ -350,6 +350,187 @@ class ThemeTests(Base):
             s.director_estimate(pid, {"step": "theme"})
 
 
+KEEPER = [{"name": "the keeper", "description": "grey beard, yellow oilskin"}]
+THEME_EDIT = {"lighting": "one warm lamp against blue night", "camera_style": "slow drifting crane moves",
+              "recurring": KEEPER, "shots": [{"description": "hero"}, {"description": "The bottle on the rocks", "camera": "low angle"},
+                                             {"description": "Reading the message", "camera": "close-up"}]}
+
+
+class ReviewFixTests(Base):
+    """Fixes from the review of pull request 8."""
+
+    def proposed(self, brief=FILM):
+        pid = self.ready(brief=brief)
+        self.studio.propose_theme(pid)
+        self.idle(pid)
+        return pid
+
+    def approved(self):
+        pid = self.proposed()
+        self.studio.update_theme(pid, THEME_EDIT)
+        p = self.studio.approve_theme(pid)
+        self.assertEqual(p["theme"]["status"], "approved")
+        return pid
+
+    def hero_clip(self, pid):
+        return self.studio.projects.get(pid)["shots"][0]["videos"][0]["id"]
+
+    # 1. the whole approved theme reaches every later shot's prompts (offline director)
+    def test_later_shots_follow_the_whole_approved_theme_offline(self):
+        s = self.studio
+        seen = []
+
+        class Recording(OfflineDirector):
+            def image_prompts(self, brief, references, concept, shot, models, ref_images):
+                seen.append(("image", shot["id"], concept))
+                return super().image_prompts(brief, references, concept, shot, models, ref_images)
+
+            def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0):
+                seen.append(("video", shot["id"], concept))
+                return super().video_prompts(brief, references, concept, shot, models, still, clip_seconds)
+        s._director_override = Recording()
+        pid = self.approved()
+        second = s.projects.get(pid)["shots"][1]["id"]
+        s.start_images(pid, second, {"models": ["juggernaut_xl", "realvis_xl"]})
+        p = self.idle(pid)
+        for mid in ("juggernaut_xl", "realvis_xl"):   # sdxl-style and natural-language prompts
+            prompt = p["shots"][1]["image_prompts"][mid]["prompt"]
+            self.assertIn("one warm lamp against blue night", prompt, mid)
+            self.assertIn("the keeper", prompt, mid)
+        self.drain()
+        p = s.projects.get(pid)
+        s.select(pid, p["shots"][1]["images"][0]["id"])
+        s.start_videos(pid, second, {"models": VIDEO_MODELS})
+        p = self.idle(pid)
+        motion = p["shots"][1]["video_prompts"][VIDEO_MODELS[0]]["prompt"]
+        for words in ("one warm lamp against blue night", "slow drifting crane moves", "the keeper"):
+            self.assertIn(words, motion)
+        kinds = {k for k, sid, c in seen if sid == second and c.get("lighting") and c.get("recurring") == KEEPER}
+        self.assertEqual(kinds, {"image", "video"})
+        hero_calls = [c for k, sid, c in seen if sid == p["shots"][0]["id"]]
+        self.assertTrue(hero_calls and not any(c.get("lighting") for c in hero_calls), "the hero shot isn't changed")
+
+        # The approved version is used: an edit since approval isn't, until it's approved too.
+        s.update_theme(pid, {"lighting": "harsh noon sun", "mood": "frantic"})
+        p = s.projects.get(pid)
+        c = s._shot_concept(p, second)
+        self.assertEqual(c["lighting"], "one warm lamp against blue night")
+        self.assertNotEqual(c["mood"], "frantic")
+        self.assertEqual(s._concept(p)["mood"], "frantic")
+
+    # 2. approve_theme checks again
+    def test_approving_after_the_clip_is_withdrawn_is_refused(self):
+        s = self.studio
+        pid = self.proposed()
+        clip = self.hero_clip(pid)
+        s.approve(pid, clip, False)
+        with self.assertRaises(ProjectError) as e:
+            s.approve_theme(pid)
+        self.assertIn("no longer has an approved image and an approved example clip", str(e.exception))
+        self.assertIsNone(s.projects.get(pid)["theme"]["approved"])
+        s.approve(pid, clip)
+        self.assertEqual(s.approve_theme(pid)["theme"]["status"], "approved")
+        s.approve_theme(pid, False)
+        s.reject(pid, clip)
+        with self.assertRaises(ProjectError):
+            s.approve_theme(pid)
+
+    def test_approving_after_a_concept_switch_is_refused_until_a_new_proposal(self):
+        s = self.studio
+        pid = self.proposed()
+        old = s.projects.get(pid)["concept_id"]
+        s.approve_theme(pid)
+        new = s.add_custom_concept(pid, {"title": "Storm", "logline": "A storm night", "mood": "tense"})["concepts"][-1]["id"]
+        p = s.select_concept(pid, new)
+        self.assertEqual(p["theme"]["status"], "needs_proposal")
+        self.assertIsNone(p["theme"]["approved"])
+        self.assertEqual(p["stage"], "theme")
+        second = p["shots"][1]["id"] if len(p["shots"]) > 1 else s.add_shot(pid, {"description": "x"})["shots"][1]["id"]
+        with self.assertRaises(ProjectError) as e:
+            s.start_images(pid, second, {"models": IMAGE_MODELS})
+        self.assertIn("new theme", str(e.exception))
+        with self.assertRaises(ProjectError) as e:
+            s.approve_theme(pid)
+        self.assertIn("another concept", str(e.exception))
+        for call in (lambda: s.update_theme(pid, {"mood": "calm"}), lambda: s.request_theme_changes(pid, "calmer")):
+            with self.assertRaises(ProjectError):
+                call()
+        s.propose_theme(pid)
+        p = self.idle(pid)
+        self.assertEqual((p["theme"]["status"], p["theme"]["mood"]), ("proposed", "tense"))
+        self.assertEqual(s.approve_theme(pid)["theme"]["approved"]["concept_id"], new)
+        p = s.select_concept(pid, old)             # switching back needs a new proposal too
+        self.assertEqual(p["theme"]["status"], "needs_proposal")
+
+    # 3. the hero shot is remembered by id and can't be moved or deleted around the gate
+    def test_the_first_shot_is_no_way_round_the_gate(self):
+        s = self.studio
+        pid = self.proposed()
+        p = s.projects.get(pid)
+        while len(p["shots"]) < 3:
+            p = s.add_shot(pid, {"description": f"later {len(p['shots'])}"})
+        hero, later, last = (x["id"] for x in p["shots"][:3])
+        self.assertEqual(p["hero_shot_id"], hero)
+        with self.assertRaises(ProjectError) as e:
+            s.update_shot(pid, later, {"index": 0})      # moving a later shot to index 0
+        self.assertIn("stays first until the theme is approved", str(e.exception))
+        with self.assertRaises(ProjectError):
+            s.update_shot(pid, hero, {"index": 2})
+        with self.assertRaises(ProjectError):
+            s.delete_shot(pid, hero)
+        p = s.projects.get(pid)
+        self.assertEqual([x["id"] for x in p["shots"]][0], hero)
+        p = s.update_shot(pid, last, {"index": 1})       # later shots may be reordered among themselves
+        self.assertEqual([x["id"] for x in p["shots"]][:3], [hero, last, later])
+        with self.assertRaises(ProjectError):
+            s.start_images(pid, later, {"models": IMAGE_MODELS})
+
+        s.approve_theme(pid)
+        p = s.projects.get(pid)
+        later = p["shots"][1]["id"]
+        p = s.update_shot(pid, later, {"index": 0})      # allowed once the theme is approved
+        self.assertEqual(p["shots"][0]["id"], later)
+        self.assertEqual(p["hero_shot_id"], hero)
+        self.assertEqual(p["exploration"]["shot_id"], hero)
+        s.update_theme(pid, {"mood": "changed"})          # needs approval again
+        with self.assertRaises(ProjectError):
+            s.start_images(pid, later, {"models": IMAGE_MODELS})   # index 0 now, but not the hero
+        with self.assertRaises(ProjectError):
+            s.delete_shot(pid, hero)
+
+    # 4. a waiting theme request that can no longer start is kept on theme.error
+    def test_a_waiting_request_that_cannot_start_is_reported_with_the_words(self):
+        s = self.studio
+        pid = self.proposed()
+        s.projects.mutate(pid, lambda p: p.update(busy={"action": "other", "message": "x", "started_at": "now"}))
+        s.request_theme_changes(pid, "more fog at sea")
+        s.approve(pid, self.hero_clip(pid), False)
+        s.projects.mutate(pid, lambda p: p.update(busy=None))
+        s._advance(pid)
+        p = s.projects.get(pid)
+        self.assertFalse([x for x in p["pending"] if x["t"] == "theme"])
+        err = p["theme"]["error"]
+        self.assertEqual(err["text"], "more fog at sea")
+        self.assertIn("could not start", err["message"])
+        self.assertIn("no longer has an approved image", err["message"])
+        self.assertIn("more fog at sea", p["activity"][-1]["text"])
+
+    # 5. an offline revision replaces the earlier wording
+    def test_an_offline_revision_replaces_the_earlier_wording(self):
+        s = self.studio
+        pid = self.proposed()
+        base = s.projects.get(pid)["theme"]["visual_style"]
+        s.request_theme_changes(pid, "more fog at sea")
+        self.assertEqual(self.idle(pid)["theme"]["visual_style"], f"{base}, more fog at sea")
+        s.request_theme_changes(pid, "warmer sunset tones")
+        vs = self.idle(pid)["theme"]["visual_style"]
+        self.assertEqual(vs, f"{base}, warmer sunset tones")
+        self.assertNotIn("fog", vs)
+        s.update_theme(pid, {"visual_style": "my own style"})   # the person's wording is kept
+        s.request_theme_changes(pid, "rain")
+        self.assertEqual(self.idle(pid)["theme"]["visual_style"], "my own style, rain")
+
+
 class InstalledOnly(MockComfy):
     """ComfyUI that has Juggernaut XL and LTX-Video 2B distilled, and nothing else."""
 
@@ -450,6 +631,33 @@ class PaidThemeTests(unittest.TestCase):
         self.assertEqual(p["concepts"][0]["look"]["model"], self.model)
         self.assertIsNone(t["approved"])
         self.assertEqual(s.settings.budget_state()["calls"], len(self.fake.calls))  # counted in the month's spend
+
+    def test_later_shots_follow_the_whole_approved_theme_with_claude(self):
+        s = self.studio
+        pid = self.ready()
+        s.propose_theme(pid)
+        self.idle(pid)
+        p = s.approve_theme(pid)
+        second = p["shots"][1]["id"]
+
+        def text_of(kw):
+            return "\n".join(b.get("text", "") for b in kw["messages"][0]["content"] if b.get("type") == "text")
+        before = len(self.fake.calls)
+        s.start_images(pid, second, {"models": ["juggernaut_xl"]})
+        self.idle(pid)
+        sent = text_of(self.fake.calls[before])
+        for words in ("Lighting (approved theme): lamp against storm", "Camera style (approved theme): slow push-ins",
+                      "the keeper (grey beard)", "Visual style: storm-lit 35mm"):
+            self.assertIn(words, sent)
+        while s.process_next():
+            pass
+        s.select(pid, s.projects.get(pid)["shots"][1]["images"][0]["id"])
+        before = len(self.fake.calls)
+        s.start_videos(pid, second, {"models": VIDEO_MODELS})
+        self.idle(pid)
+        sent = text_of(self.fake.calls[before])
+        self.assertIn("Lighting (approved theme): lamp against storm", sent)
+        self.assertIn("the keeper (grey beard)", sent)
 
     def test_the_monthly_limit_stops_the_theme_before_sending(self):
         s = self.studio

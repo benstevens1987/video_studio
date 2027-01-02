@@ -202,13 +202,24 @@ Until the theme is approved, making the rest of the video is refused (400, "Appr
 `…/shots/<sid>/images` and `…/shots/<sid>/videos` for any shot after the hero shot. The hero shot and the
 exploration round keep working. Everything already approved stays approved.
 
+The hero shot is remembered by id (`project.hero_shot_id`; projects saved before it use their first shot).
+Until the theme is approved (when `theme_required`), `PATCH …/shots/<sid> {index}` that would move the hero
+shot off index 0 or move another shot to index 0 is refused (400), and so is `DELETE` of the hero shot;
+later shots can still be reordered among themselves. After approval, shots may be reordered freely and the
+hero shot stays the one with that id.
+
+**Every shot after the hero shot follows the approved theme.** Their image prompts, motion prompts, reviews
+and prompt rewrites get the look **as approved** (`theme.approved.theme`), plus its `lighting`,
+`camera_style` and `recurring` people or objects, with the Claude director and the offline one alike. An
+edit made after approval is not used until it is approved too. The hero shot keeps the concept's look.
+
 The theme's look is **the concept's look in force** (`visual_style`, `palette`, `mood`, `setting`, `idea`,
 set with `apply_look(stage="theme")`, the earlier look kept in `look_history`), so every prompt follows it
 and there is one place for the look. `project.theme` shows those fields next to its own.
 
 ```jsonc
 // Theme (GET /api/projects/<id> → theme)
-{"status": "none | writing | failed | proposed | approved | needs_approval",
+{"status": "none | writing | failed | proposed | approved | needs_approval | needs_proposal",
  "version": 3,                     // +1 each time the director or the person changes it
  "visual_style": "…", "palette": ["slate", "lamp amber"], "mood": "…", "setting": "…", "idea": "…",  // the look in force
  "lighting": "lamp light against storm blue", "camera_style": "slow push-ins, patient handheld",
@@ -221,14 +232,25 @@ and there is one place for the look. `project.theme` shows those fields next to 
  "proposed_at": "…", "edited_at": "… | null",
  "edited": {"mood": 3},            // fields the person changed, and at which version
  "requests": [{"text": "more fog at sea", "at": "…"}],   // changes asked for in words, newest last
- "error": {"message": "…", "at": "…"} | null,              // the last director failure for the theme
+ "error": {"message": "…", "text": "more fog at sea" | null, "at": "…"} | null,
+                                   // the last failure for the theme: a director failure, or a waiting
+                                   // request that could no longer start; text = the person's words, if any
+ "concept_id": "…",                // the concept this theme was written for
+ "needs_proposal": false,          // true after another concept was chosen
  "approved": {"version": 2, "look_version": 4, "concept_id": "…", "at": "…",
               "theme": {…every field above as approved…}} | null,
  "look_version": 4, "writing": false, "pending": [PendingItem]}
 ```
 `status`: `writing` while a theme item waits or runs; `failed` when the first proposal failed (ask again);
-`proposed` = waiting for the person; `approved`; `needs_approval` = changed after approval (or another
-concept was chosen). Approving saves the version, makes its shot list the video's shots (the hero shot
+`proposed` = waiting for the person; `approved`; `needs_approval` = changed after approval;
+`needs_proposal` = another concept was chosen since it was written: its approval is withdrawn, editing,
+revising and approving it are refused (400), and `POST …/theme` asks for a new theme for the chosen concept
+(switching back to the earlier concept needs a new proposal too).
+
+Approving checks again that the hero shot still has an approved, finished image **and** clip, and that the
+theme belongs to the chosen concept; otherwise it is refused (400) with the reason. A waiting theme request
+that can no longer start (say the approved clip was withdrawn meanwhile) is not dropped silently: the
+activity log says so and `theme.error` keeps the message and the person's words (`text`). Approving saves the version, makes its shot list the video's shots (the hero shot
 and any shot with images or clips stay as they are; empty shots take the theme's wording; empty extra
 shots go) and sets `options.image_models` / `options.video_models` to the theme's models.
 
@@ -237,7 +259,9 @@ what the director returns for those fields (`edited` records them; the activity 
 changes to …"). Approving while it is being written is refused (400). The free offline director writes the
 theme from templates: the look in force, lighting and camera for the kind of video, the subject as the
 recurring element, the models the approved work came from and a shot list starting with the hero shot; a
-change in words is added to the visual style.
+change in words is added to the visual style, **replacing** the wording an earlier offline revision added
+(`theme.offline_change` records it). If the person edited the visual style since, their wording is kept and
+the change is added to it.
 
 ### Shot
 ```jsonc

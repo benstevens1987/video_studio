@@ -274,6 +274,17 @@ def needs_look(concept: dict | None) -> bool:
                for k in ("visual_style", "palette", "mood", "setting"))
 
 
+def _recurring_text(rec) -> str:
+    """The theme's recurring people or objects as one line: "name (description); ..."."""
+    out = []
+    for x in rec or []:
+        x = {"name": x, "description": ""} if isinstance(x, str) else (x if isinstance(x, dict) else {})
+        name, desc = _clean(x.get("name")), _clean(x.get("description"))
+        if name or desc:
+            out.append(f"{name} ({desc})" if name and desc else name or desc)
+    return "; ".join(out)
+
+
 def _concept_text(concept: dict | None, shot: dict | None) -> str:
     """The chosen concept and its look for a prompt, leaving out anything that isn't filled in."""
     parts = []
@@ -284,7 +295,12 @@ def _concept_text(concept: dict | None, shot: dict | None) -> str:
                 ("Visual style", _clean(c.get("visual_style"))),
                 ("Palette", ", ".join(_palette(c.get("palette")))),
                 ("Mood", _clean(c.get("mood"))),
-                ("Setting", _clean(c.get("setting")))]
+                ("Setting", _clean(c.get("setting"))),
+                # From the approved theme (shots after the first): keep every shot consistent with it.
+                ("Lighting (approved theme)", _clean(c.get("lighting"))),
+                ("Camera style (approved theme)", _clean(c.get("camera_style"))),
+                ("Recurring people or objects (approved theme; keep them looking the same in every shot)",
+                 _recurring_text(c.get("recurring")))]
         parts += [f"{k}: {v}" for k, v in rows if v]
     if shot:
         if _clean(shot.get("description")):
@@ -841,11 +857,15 @@ class OfflineDirector(BaseDirector):
         kind_look = "professional advertising photography" if ad else f"cinematic still from {a_kind(brief)}"
         palette = ", ".join(look["palette"])
         avoid = _clean(brief.get("avoid"))
+        c = concept or {}
+        light = _clean(c.get("lighting"))   # from the approved theme, on shots after the first
+        rec = _recurring_text(c.get("recurring"))
         prompts = []
         for m in models:
             if m.get("prompt_style") == "sdxl":
-                parts = [desc, look["setting"], look["visual_style"], f"{palette} colour palette", f"{look['mood']} mood",
-                         kind_look, "85mm lens, softbox lighting" if ad else "35mm lens, motivated natural lighting",
+                parts = [desc, rec, look["setting"], look["visual_style"], f"{palette} colour palette", f"{look['mood']} mood",
+                         kind_look, ("85mm lens, " if ad else "35mm lens, ") + light if light else
+                         ("85mm lens, softbox lighting" if ad else "35mm lens, motivated natural lighting"),
                          "sharp focus, high detail"]
                 prompt = ", ".join(x.strip(" ,.") for x in parts if x and x.strip(" ,."))
                 neg = ", ".join(x for x in ["text, watermark, logo, blurry, lowres, deformed, extra fingers, "
@@ -854,7 +874,10 @@ class OfflineDirector(BaseDirector):
                 prompt = (f"A {kind_look}: {desc.rstrip('.')}. The setting is {look['setting'].rstrip('.')}, "
                           f"styled as {look['visual_style'].rstrip('.')}, with a {palette} palette and a "
                           f"{look['mood'].rstrip('.')} mood. "
-                          + ("Shot on an 85mm lens with soft, directional light, crisp focus on the product, no text."
+                          + (f"Featuring {rec.rstrip('.')}, looking the same as in the other shots. " if rec else "")
+                          + (f"Shot on {'an 85mm' if ad else 'a 35mm'} lens; lighting: {light.rstrip('.')}; no text."
+                             if light else
+                             "Shot on an 85mm lens with soft, directional light, crisp focus on the product, no text."
                              if ad else "Shot on a 35mm lens with motivated, atmospheric light, no text.")
                           + (f" Avoid {avoid.rstrip('.')}." if avoid else ""))
                 neg = ""
@@ -871,9 +894,14 @@ class OfflineDirector(BaseDirector):
         ad = is_advert(brief)
         subj = (brief.get("product") or "the product") if ad else (_subject(brief) or "the subject")
         look = "high-end commercial look" if ad else f"cinematic {kind_label(brief)} look"
-        mood = _clean((concept or {}).get("mood"))
+        c = concept or {}
+        mood = _clean(c.get("mood"))
         if mood:
             look = f"{mood} mood, {look}"
+        # From the approved theme, on shots after the first.
+        light = _clean(c.get("lighting")) or "soft light glides across the surfaces"
+        style = _clean(c.get("camera_style"))
+        rec = _recurring_text(c.get("recurring"))
         prompts = []
         for m in models:
             if m.get("prompt_style") == "none":
@@ -881,8 +909,11 @@ class OfflineDirector(BaseDirector):
             else:
                 prompts.append({"model_id": m["id"], "prompt": (
                     f"{subj} stays the focus of the frame. Over about {clip_seconds:g} seconds the camera "
-                    f"performs a smooth {cam} while soft light glides across the surfaces and subtle atmosphere "
-                    f"drifts through the scene. Cinematic, steady, {look}."),
+                    f"performs a smooth {cam} while {light.rstrip('.')} and subtle atmosphere "
+                    f"drifts through the scene."
+                    + (f" Camera style: {style.rstrip('.')}." if style else "")
+                    + (f" Keep {rec.rstrip('.')} unchanged." if rec else "")
+                    + f" Cinematic, steady, {look}."),
                     "negative_prompt": "morphing, warping, jitter, flicker, distorted text, extra limbs, low quality",
                     "motion_intensity": "medium"})
         return {"prompts": prompts}
@@ -972,10 +1003,18 @@ def offline_theme(director, brief, concept, hero, shots, image_models, video_mod
         plan[0] = {"description": _clean(hero.get("description")) or plan[0]["description"],
                    "camera": _clean(hero.get("camera")) or plan[0]["camera"]}
     note = "Kept the look of the approved images and clips (offline director)."
+    prev = (current or {}).get("offline_change") or {}
+    offline_change = prev or None
     if change:
-        look["visual_style"] = f"{look['visual_style'].rstrip(', ')}, {_clean(change)}"
-        note = "Added your change to the visual style (offline director)."
-    return {**look, "lighting": light, "camera_style": cam, "recurring": recurring,
+        if prev.get("style") and look["visual_style"] == prev["style"]:
+            # The visual style is still what the last revision made it: take that wording out again, so
+            # a new change replaces the earlier one instead of piling onto the visual style.
+            look["visual_style"] = prev.get("base") or look["visual_style"]
+        base = look["visual_style"].rstrip(", ")
+        look["visual_style"] = f"{base}, {_clean(change)}"
+        offline_change = {"base": base, "text": _clean(change), "style": look["visual_style"]}
+        note = "Added your change to the visual style (offline director); it replaces any earlier change."
+    return {**look, "offline_change": offline_change, "lighting": light, "camera_style": cam, "recurring": recurring,
             "image_model": (current or {}).get("image_model") if (current or {}).get("image_model") in
             [m["id"] for m in image_models] else _theme_pick(image_models, pref.get("image", [])),
             "video_model": (current or {}).get("video_model") if (current or {}).get("video_model") in

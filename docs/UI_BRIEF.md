@@ -158,8 +158,13 @@ When the hero shot has at least one approved image **and** one approved clip, `p
   automatically or as a side effect of another button. It is refused while `status` is `writing`: disable
   the button then. `approved: false` withdraws an approval.
 - **Status badge** from `theme.status`: `proposed` "Waiting for your approval", `approved` "Approved",
-  `needs_approval` "Changed since you approved it: approve again", `failed` with `theme.error.message`
+  `needs_approval` "Changed since you approved it: approve again", `needs_proposal` "Written for another
+  concept: propose a new theme" (only "Propose the theme" is offered), `failed` with `theme.error.message`
   and "Try again" (`POST …/theme`), `writing`. A budget stop has `last_error.reason: "budget"` as elsewhere.
+- **A request that couldn't start**: when `theme.error.text` is set, show the message with the person's
+  words and offer to send them again (`POST …/theme/changes {text}`).
+- **The first shot stays first** until the theme is approved: don't offer dragging another shot above it or
+  deleting it (the API refuses with 400). `project.hero_shot_id` names it.
 - **The rest of the video is locked until the theme is approved**: starting images or clips on any shot
   after the hero shot answers 400 with a plain message. Lock those steps in the stepper while
   `stage` is `theme`, and say why. After approval the project's shots follow the theme's shot list.

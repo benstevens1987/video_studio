@@ -26,7 +26,7 @@ from .director import (DIRECTOR_MAX_TOKENS, FIXED_EFFORT, BudgetError, DirectorE
                        fill_look, make_director, model_price, needs_look, normalise_prompts)
 from .models import ModelRegistry
 from .projects import (ACTIVE, END_CARD_SECONDS, LOOK_FIELDS, THEME_EDITABLE, ProjectError, ProjectStore, apply_look,
-                       clean_brief, find_candidate, hero_clips_approved, is_rejected, new_candidate, new_id, new_shot,
+                       clean_brief, find_candidate, hero_clips_approved, hero_shot, is_rejected, new_candidate, new_id, new_shot,
                        now, theme_approved, theme_status, wants_end_card)
 from .references import ReferenceStore
 from .settings import Settings
@@ -579,6 +579,12 @@ class Studio:
                 raise ProjectError("Unknown concept.")
             if p["concept_id"] == concept_id and p["shots"]:
                 return
+            t = p.get("theme") or {}
+            if p.get("concept_id") and p["concept_id"] != concept_id and t.get("version"):
+                # A theme belongs to its concept: the old one needs a new proposal for this concept.
+                t["needs_proposal"] = True
+                t["approved"] = None
+                self.projects.log(p, "Concept changed: ask the director for a new theme for it.")
             if any(s["images"] for s in p["shots"]):
                 # Keep generated work; just re-point the concept and add any missing shots.
                 p["concept_id"] = concept_id
@@ -586,6 +592,7 @@ class Studio:
             p["concept_id"] = concept_id
             p["shots"] = [new_shot(i, s.get("description", ""), s.get("camera", ""))
                           for i, s in enumerate(c.get("shots") or [{"description": c.get("logline", ""), "camera": ""}])]
+            p["hero_shot_id"] = p["shots"][0]["id"] if p["shots"] else None
             self.projects.log(p, f"Concept chosen: {c.get('title')}.")
         self.projects.mutate(pid, fn)
         return self.projects.get(pid)
@@ -607,6 +614,28 @@ class Studio:
     def _concept(self, p: dict) -> dict | None:
         return next((c for c in p["concepts"] if c["id"] == p.get("concept_id")), None)
 
+    def _shot_concept(self, p: dict, sid: str | None) -> dict | None:
+        """The concept a shot's image and motion prompts are written from. Every shot after the hero
+        follows the approved theme: its look as approved, plus lighting, camera style and the
+        recurring people or objects. It is the version the person approved: an edit made since
+        isn't used until it's approved too. The hero shot (and any shot before a theme is approved
+        for this concept) gets the concept's look in force."""
+        c = self._concept(p)
+        hero = hero_shot(p)
+        t = p.get("theme") or {}
+        a = t.get("approved") or {}
+        if c is None or not sid or (hero and hero["id"] == sid) or not a.get("theme") \
+                or a.get("concept_id") != c["id"] or t.get("needs_proposal"):
+            return c
+        snap = a["theme"]
+        out = copy.deepcopy(c)
+        for k in LOOK_FIELDS:
+            if snap.get(k):
+                out[k] = copy.deepcopy(snap[k])
+        for k in ("lighting", "camera_style", "recurring"):
+            out[k] = copy.deepcopy(snap.get(k) or ([] if k == "recurring" else ""))
+        return out
+
     def _shot(self, p: dict, sid: str) -> dict:
         s = next((s for s in p["shots"] if s["id"] == sid), None)
         if not s:
@@ -622,15 +651,28 @@ class Studio:
         self.projects.mutate(pid, fn)
         return self.projects.get(pid)
 
+    def _theme_gate_open(self, p: dict) -> bool:
+        """The theme doesn't hold the rest of the video back: not required, or approved."""
+        return not p.get("theme_required", True) or theme_approved(p)
+
     def update_shot(self, pid: str, sid: str, data: dict) -> dict:
         def fn(p):
             s = self._shot(p, sid)
+            if "index" in data:
+                try:
+                    to = max(0, min(len(p["shots"]) - 1, int(data["index"])))
+                except (TypeError, ValueError):
+                    raise ProjectError("index must be a whole number.")
+                hero = hero_shot(p)
+                if hero and not self._theme_gate_open(p) and (s is hero) != (to == 0):
+                    raise ProjectError("The first shot stays first until the theme is approved: it is where the "
+                                       "images and example clips are agreed. Approve the theme, then reorder.")
             for k in ("description", "camera"):
                 if k in data:
                     s[k] = str(data[k] or "")
             if "index" in data:  # reorder
                 p["shots"].remove(s)
-                p["shots"].insert(max(0, min(len(p["shots"]), int(data["index"]))), s)
+                p["shots"].insert(to, s)
                 for i, sh in enumerate(p["shots"]):
                     sh["index"] = i
             for kind in ("image", "video"):
@@ -647,6 +689,9 @@ class Studio:
             s = self._shot(p, sid)
             if len(p["shots"]) == 1:
                 raise ProjectError("A project needs at least one shot.")
+            if s is hero_shot(p) and not self._theme_gate_open(p):
+                raise ProjectError("The first shot can't be deleted until the theme is approved: the theme is "
+                                   "agreed from its images and example clips.")
             for c in s["images"] + s["videos"]:
                 if c["status"] in ACTIVE:
                     self._cancel_candidate(p, c)
@@ -697,7 +742,7 @@ class Studio:
             refs = self._references(p["brief"])
             s = self._shot(p, sid)
             need = [m for m in models if not (have.get(m["id"]) or {}).get("prompt")]
-            concept = self._concept(p)
+            concept = self._shot_concept(p, sid)
             look = None
             if needs_look(concept):
                 # No look yet (a new video's one-shot concept): the director plans it from the
@@ -758,7 +803,7 @@ class Studio:
                     items.append((c["id"], v[0], v[1], m["name"]))
             if len(items) < 2:
                 raise ProjectError(f"Need at least two finished {kind}s to compare.")
-            return d.review(p["brief"], self._references(p["brief"]), self._concept(p), s, items[:12], kind)
+            return d.review(p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s, items[:12], kind)
 
         def done(p, result):
             s = self._shot(p, sid)
@@ -924,10 +969,10 @@ class Studio:
             model = self.registry.get(c0["model_id"]) or {"name": c0["model_id"], "prompt_style": "natural"}
 
             def work(d, p):
-                _, c = find_candidate(p, cid)
+                s, c = find_candidate(p, cid)
                 img = self._asset_for_vision(pid, c) if c.get("status") == "done" else None
                 res = d.refine(p["brief"], model, c["kind"], c["prompt"], c.get("negative_prompt"),
-                               str(payload["feedback"]), img, concept=self._concept(p))
+                               str(payload["feedback"]), img, concept=self._shot_concept(p, (s or {}).get("id")))
                 return {"prompt": res.get("prompt") or c["prompt"], "negative_prompt": res.get("negative_prompt", ""),
                         "note": res.get("note")}
             self._run_director(pid, "refine", "Reworking the prompt from your feedback", work, enqueue,
@@ -1042,7 +1087,7 @@ class Studio:
             _, still_c = find_candidate(p, image_id)
             still = self._asset_for_vision(pid, still_c) if still_c else None
             need = [m for m in models if not has_prompt(m, have[m["id"]])]
-            res = d.video_prompts(p["brief"], self._references(p["brief"]), self._concept(p), s, need, still,
+            res = d.video_prompts(p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s, need, still,
                                   clip_seconds=self.clip_seconds())
             prompts = normalise_prompts(res, need)
             prompts.update({k: v for k, v in have.items() if v is not None and (v.get("prompt") or k not in prompts)})
@@ -1069,7 +1114,7 @@ class Studio:
             p = self.select_concept(pid, p["concepts"][-1]["id"])
         if not p["shots"]:
             p = self.select_concept(pid, p["concept_id"])
-        shot = p["shots"][0]
+        shot = hero_shot(p)
         body = {k: payload[k] for k in ("models", "variations", "prompts", "reuse_prompts") if payload.get(k)}
         return self.start_images(pid, shot["id"], body)
 
@@ -1077,7 +1122,7 @@ class Studio:
     def _hero(self, p: dict) -> dict:
         if not p.get("shots"):
             raise ProjectError("This video has no images yet.")
-        return p["shots"][0]
+        return hero_shot(p)
 
     @staticmethod
     def _clip_slots(image_ids: list[str], models: list[dict], per_image: int) -> list[dict]:
@@ -1278,7 +1323,14 @@ class Studio:
                         started = False
                 except ProjectError as e:
                     started = False
-                    self.projects.log(p, f"Skipped a waiting request: {e}")
+                    why = str(e)
+                    if item["t"] == "theme":
+                        self._theme_not_started(p, item, why)
+                    else:
+                        self.projects.log(p, f"Skipped a waiting request: {why}")
+                else:
+                    if not started and item["t"] == "theme":
+                        self._theme_not_started(p, item, "it can no longer start")
                 if started:
                     return
                 # Nothing to do for it any more (image or clip gone, round cancelled): drop it.
@@ -1311,7 +1363,7 @@ class Studio:
             shot = self._shot(snap, sid)
             _, still_c = find_candidate(snap, image_id)
             still = self._asset_for_vision(pid, still_c) if still_c else None
-            res = d.video_prompts(snap["brief"], self._references(snap["brief"]), self._concept(snap), shot, models,
+            res = d.video_prompts(snap["brief"], self._references(snap["brief"]), self._shot_concept(snap, sid), shot, models,
                                   still, clip_seconds=self.clip_seconds())
             return normalise_prompts(res, models)
 
@@ -1371,12 +1423,14 @@ class Studio:
     # -- the theme of the whole video ------------------------------------------------------------
     def _check_theme(self, p: dict, sid: str) -> None:
         """The rest of the video (any shot after the hero) is made only from an approved theme."""
-        if not p.get("theme_required", True) or not p.get("shots") or p["shots"][0]["id"] == sid:
+        hero = hero_shot(p)
+        if not p.get("theme_required", True) or not hero or hero["id"] == sid:
             return
         status = theme_status(p)
         if status == "approved":
             return
         why = {"needs_approval": "The theme was changed after you approved it. Approve it again first",
+               "needs_proposal": "The concept changed; ask the director for a new theme and approve it first",
                "proposed": "Approve the theme first", "writing": "The director is still writing the theme; approve it first"}
         raise ProjectError(f"{why.get(status, 'Agree the theme first')}: the rest of the video is made from the "
                            f"approved theme (images and clips of the first shot, then the theme, then the rest).")
@@ -1386,7 +1440,7 @@ class Studio:
         (in demo mode, where nothing is known, the default ones). Models the person approved work from
         come first."""
         inst = self.installed()
-        hero = (p.get("shots") or [{}])[0]
+        hero = hero_shot(p) or {}
         out = {}
         for kind, key in (("image", "images"), ("video", "videos")):
             used = [c["model_id"] for c in hero.get(key, []) if c.get("approval") == "approved" and c.get("status") == "done"]
@@ -1422,6 +1476,8 @@ class Studio:
             t = p.get("theme") or {}
             if not t.get("version"):
                 raise ProjectError("There is no theme to change yet. Ask the director for one first.")
+            if theme_status(p) == "needs_proposal":
+                raise ProjectError("This theme was written for another concept. Ask the director for a new theme first.")
             waiting = next((x for x in p.get("pending", []) if x.get("t") == "theme" and not x.get("running")), None)
             if waiting:
                 waiting["text"] = "; ".join(x for x in (waiting.get("text"), text) if x)[:MAX_CHANGE_TEXT * 2]
@@ -1437,8 +1493,10 @@ class Studio:
 
     def _start_theme(self, p: dict, item: dict) -> bool:
         pid = p["id"]
-        if not hero_clips_approved(p) or not self._concept(p):
-            return False
+        if not self._concept(p):
+            raise ProjectError("no concept is chosen")
+        if not hero_clips_approved(p):
+            raise ProjectError("the first shot no longer has an approved image and an approved example clip")
         base = item.get("base_version") or 0
         change = item.get("text")
         shots = plan_shot_count(p["brief"], self.clip_seconds())
@@ -1459,7 +1517,9 @@ class Studio:
                 if v:
                     clips.append((f"Middle frame of an approved example clip (model: {self._model_label(c)}; "
                                   f"motion: {c.get('prompt') or c.get('motion_intensity') or '-'})", v[0], v[1]))
-            current = snap.get("theme") if (snap.get("theme") or {}).get("version") else None
+            t0 = snap.get("theme") or {}
+            fresh = not t0.get("version") or theme_status({**snap, "pending": []}) == "needs_proposal"
+            current = None if fresh else t0
             src.update(name=getattr(d, "name", "director"), model=(d.info() if hasattr(d, "info") else {}).get("model"),
                        choices=choices)
             return d.theme(snap["brief"], self._references(snap["brief"]), self._concept(snap), hero, imgs, clips,
@@ -1471,7 +1531,7 @@ class Studio:
 
         def failed(p2, message):
             t = p2.get("theme") or {"version": 0}
-            t["error"] = {"message": message, "at": now()}
+            t["error"] = {"message": message, "text": change, "at": now()}
             p2["theme"] = t
 
         self._mark_running(p, item)
@@ -1482,6 +1542,17 @@ class Studio:
             item["running"] = False
             raise
         return True
+
+    def _theme_not_started(self, p: dict, item: dict, why: str) -> None:
+        """A waiting theme request that can't start any more isn't dropped silently: it's logged and
+        kept on ``theme.error`` with the person's words, so they can ask again."""
+        text = item.get("text")
+        what = f'Your theme change "{text}"' if text else "The theme request"
+        msg = f"{what} could not start: {why}."
+        t = p.get("theme") or {"version": 0}
+        t["error"] = {"message": msg, "text": text, "at": now(), "request_id": item.get("id")}
+        p["theme"] = t
+        self.projects.log(p, msg)
 
     def _clean_theme(self, data: dict, choices: dict, partial: bool) -> dict:
         """Check theme fields from the director or the person; keep only known ones."""
@@ -1542,6 +1613,9 @@ class Studio:
         if c is None:
             raise ProjectError("Choose a concept first.")
         t = p.get("theme") or {}
+        if t.get("needs_proposal") or (t.get("concept_id") and t["concept_id"] != c["id"]):
+            # A new proposal for the concept now chosen: nothing of the old concept's theme is kept.
+            t = {k: t[k] for k in ("version", "requests") if k in t}
         choices = src.get("choices") or self.theme_models(p)
         new = self._clean_theme(res, choices, partial=False)
         kept = {k for k, v in (t.get("edited") or {}).items() if v > base}   # the person's newer edits win
@@ -1556,6 +1630,9 @@ class Studio:
             if k in new and k not in kept:
                 t[k] = new[k]
             t.setdefault(k, [] if k in ("recurring", "shots") else None)
+        if "offline_change" in res:   # the offline director's wording for the last request in words
+            t["offline_change"] = res.get("offline_change")
+        t.pop("needs_proposal", None)
         t.update(version=version, look_version=c["look"]["version"], concept_id=c["id"], error=None,
                  note=" ".join(str(res.get("note") or "").split())[:500] or None, source=src.get("name"),
                  model=src.get("model"), proposed_at=now(), model_choices=choices)
@@ -1580,6 +1657,8 @@ class Studio:
             t = p.get("theme") or {}
             if not t.get("version"):
                 raise ProjectError("There is no theme to edit yet. Ask the director for one first.")
+            if theme_status(p) == "needs_proposal":
+                raise ProjectError("This theme was written for another concept. Ask the director for a new theme first.")
             fields = self._clean_theme({k: v for k, v in data.items() if k in THEME_EDITABLE}, choices, partial=True)
             if not fields:
                 raise ProjectError(f"Nothing to change. Theme fields: {', '.join(THEME_EDITABLE)}.")
@@ -1624,6 +1703,12 @@ class Studio:
                 raise ProjectError("There is no theme to approve yet. Ask the director for one first.")
             if status == "approved":
                 return
+            if status == "needs_proposal" or t.get("concept_id") != p.get("concept_id"):
+                raise ProjectError("This theme was written for another concept. Ask the director for a new "
+                                   "theme for the chosen concept, then approve that.")
+            if not hero_clips_approved(p):
+                raise ProjectError("The first shot no longer has an approved image and an approved example clip. "
+                                   "Approve at least one of each again before approving the theme.")
             for kind in ("image", "video"):
                 mid, ids = t.get(f"{kind}_model"), [m["id"] for m in choices[kind]]
                 if (mid and mid not in ids) or (not mid and ids):
@@ -1650,7 +1735,7 @@ class Studio:
     @staticmethod
     def _theme_pictures(p: dict) -> int:
         """How many pictures the theme call sends: approved stills and approved clip frames (up to 4 each)."""
-        hero = (p.get("shots") or [{}])[0]
+        hero = hero_shot(p) or {}
         n = lambda cs: min(THEME_IMAGES, sum(c.get("approval") == "approved" and c.get("status") == "done" for c in cs))  # noqa: E731
         return n(hero.get("images", [])) + n(hero.get("videos", []))
 

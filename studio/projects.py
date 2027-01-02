@@ -280,6 +280,8 @@ def upgrade_project(p: dict) -> dict:
         # were; every other project agrees its theme before the rest of the video is made.
         later = (p.get("shots") or [])[1:]
         p["theme_required"] = not any(s.get("images") or s.get("videos") for s in later)
+    if p.get("shots") and not any(s.get("id") == p.get("hero_shot_id") for s in p["shots"]):
+        p["hero_shot_id"] = p["shots"][0].get("id")   # the first shot is the hero (projects saved before the id)
     return p
 
 
@@ -357,12 +359,20 @@ def project_stage(p: dict) -> str:
 # there is one place for the look; ``p["theme"]`` holds the rest and the approval.
 THEME_FIELDS = ("lighting", "camera_style", "recurring", "image_model", "video_model", "shots")
 THEME_EDITABLE = LOOK_FIELDS + THEME_FIELDS
-THEME_STATUSES = ("none", "writing", "failed", "proposed", "approved", "needs_approval")
+THEME_STATUSES = ("none", "writing", "failed", "proposed", "approved", "needs_approval", "needs_proposal")
+
+
+def hero_shot(p: dict) -> dict | None:
+    """The hero shot (where images and example clips are explored), remembered by id so moving shots
+    around can't make another shot the hero. Falls back to the first shot."""
+    shots = p.get("shots") or []
+    hid = p.get("hero_shot_id")
+    return next((s for s in shots if hid and s.get("id") == hid), shots[0] if shots else None)
 
 
 def hero_clips_approved(p: dict) -> bool:
     """The person approved at least one finished image and one finished clip on the hero shot."""
-    shot = (p.get("shots") or [None])[0]
+    shot = hero_shot(p)
     if not shot:
         return False
     ok = lambda cs: any(c.get("approval") == "approved" and c.get("status") == "done" for c in cs)  # noqa: E731
@@ -374,12 +384,15 @@ def theme_concept(p: dict) -> dict | None:
 
 
 def theme_status(p: dict) -> str:
-    """none | writing | failed | proposed | approved | needs_approval (computed, never stored)."""
+    """none | writing | failed | proposed | approved | needs_approval | needs_proposal (computed, never
+    stored). needs_proposal: the theme was written for another concept; ask the director for a new one."""
     t = p.get("theme")
     if any(x.get("t") == "theme" for x in p.get("pending", [])):
         return "writing"
     if not t or not t.get("version"):
         return "failed" if t and t.get("error") else "none"
+    if t.get("needs_proposal") or (t.get("concept_id") and t["concept_id"] != p.get("concept_id")):
+        return "needs_proposal"
     a = t.get("approved")
     if not a:
         return "proposed"
@@ -413,7 +426,10 @@ def theme_view(p: dict) -> dict | None:
     for k in THEME_FIELDS:
         out[k] = t.get(k, [] if k in ("recurring", "shots") else ("" if k in ("lighting", "camera_style") else None))
     out.update({k: t.get(k) for k in ("note", "source", "model", "proposed_at", "edited_at", "error",
-                                       "approved", "requests", "edited", "model_choices")})
+                                       "approved", "requests", "edited", "model_choices", "concept_id",
+                                       "offline_change")})
+    out["needs_proposal"] = bool(t.get("needs_proposal")) or bool(t.get("version") and t.get("concept_id")
+                                                                   and t["concept_id"] != p.get("concept_id"))
     out["look_version"] = look.get("version")
     out["writing"] = status == "writing"
     out["pending"] = [copy.deepcopy(x) for x in p.get("pending", []) if x.get("t") == "theme"]
@@ -433,8 +449,7 @@ def project_failure(p: dict) -> dict | None:
     director failed before any image was made). None otherwise, and never while the director works."""
     if p.get("busy"):
         return None
-    shots = p.get("shots") or []
-    shot = shots[0] if shots else None
+    shot = hero_shot(p)
     if shot and shot.get("chosen_image_id") and not shot.get("chosen_video_id"):
         failed = _all_stopped([v for v in shot.get("videos", []) if v.get("source_image_id") == shot["chosen_image_id"]])
         if failed:
@@ -480,7 +495,7 @@ def round_state(p: dict, r: dict) -> dict:
 def exploration_view(p: dict) -> dict:
     """The exploration round on the hero (first) shot: approved images and clips, director work
     waiting its turn and the example-clip rounds. Computed for GET /api/projects/{id}."""
-    shot = (p.get("shots") or [None])[0]
+    shot = hero_shot(p)
     if not shot:
         return {"shot_id": None, "approved_image_ids": [], "approved_clip_ids": [], "rejected_ids": [],
                 "pending": list(p.get("pending", [])), "clips_waiting": 0, "clip_rounds": []}
