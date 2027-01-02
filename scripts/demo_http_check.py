@@ -32,7 +32,9 @@ class Client:
 
     def call(self, method, path, body=None, raw=None):
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
-        self.c.request(method, path, body=data, headers={"Content-Type": "application/json"} if data is not None else {})
+        # Origin as the studio's own page sends it (PATCH /api/settings and the sign-in routes need it).
+        headers = {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"} if data is not None else {}
+        self.c.request(method, path, body=data, headers=headers)
         r = self.c.getresponse()
         text = r.read()
         with lock:

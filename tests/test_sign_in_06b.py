@@ -412,7 +412,7 @@ class RouteTests(Base):
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
 
-    def post(self, path, body, origin="own", host=None, ctype="application/json", extra=None):
+    def post(self, path, body, origin="own", host=None, ctype="application/json", extra=None, method="POST"):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
         host = host or f"127.0.0.1:{self.port}"
         headers = {"Host": host, "Content-Type": ctype, **(extra or {})}
@@ -421,7 +421,7 @@ class RouteTests(Base):
         elif origin:
             headers["Origin"] = origin
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
-        conn.request("POST", path, body=data, headers=headers)
+        conn.request(method, path, body=data, headers=headers)
         r = conn.getresponse()
         out = r.read()
         conn.close()
@@ -469,6 +469,37 @@ class RouteTests(Base):
         self.assertEqual(self.logins(self.claude, ["auth", "login", "--claudeai"]), [], "no sign-in program ran")
         self.assertIsNone(self.studio.signins.current("claude"))
 
+    def test_settings_naming_programs_are_changed_only_from_the_apps_own_page(self):
+        # Review of PR 16: the settings name programs and folders the studio runs (the CLI paths,
+        # ComfyUI's address and folders), so PATCH /api/settings has the sign-in routes' checks.
+        evil = Path(self.tmp.name, "evil")
+        evil.write_text("#!/bin/sh\necho pwned\n")
+        evil.chmod(0o755)
+        folder = Path(self.tmp.name, "other-comfy")
+        folder.mkdir()
+        before = self.studio.settings.public()
+        cases = [dict(origin="https://evil.example"), dict(origin="null"), dict(origin=None),
+                 dict(ctype="text/plain"), dict(ctype="application/x-www-form-urlencoded"),
+                 dict(host=f"evil.example:{self.port}"), dict(extra={"Sec-Fetch-Site": "cross-site"}),
+                 dict(origin=f"http://localhost:{self.port}")]
+        for body in ({"claude_cli_path": str(evil)}, {"codex_cli_path": str(evil)},
+                     {"comfy_url": "http://evil.example:8188"}, {"comfy_dir": str(folder)},
+                     {"models_dir": str(folder)}, {"director_provider": "codex_cli"}):
+            for kw in cases:
+                code, out = self.post("/api/settings", body, method="PATCH", **kw)
+                self.assertEqual(code, 403, f"{body} {kw}: {code} {out}")
+        self.assertEqual(self.studio.settings.public(), before, "nothing changed")
+        self.assertEqual(self.studio.settings.get("claude_cli_path"), str(self.claude.path))
+        # From the app's own page (localhost too): accepted.
+        code, out = self.post("/api/settings", {"codex_cli_path": str(self.codex.path), "comfy_dir": str(folder)},
+                              method="PATCH")
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.studio.settings.get("comfy_dir"), str(folder))
+        code, out = self.post("/api/settings", {"director_provider": "claude_cli"}, method="PATCH",
+                              host=f"localhost:{self.port}")
+        self.assertEqual(code, 200, out)
+        self.assertEqual(self.studio.settings.get("director_provider"), "claude_cli")
+
     def test_a_preflight_is_never_allowed(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
         conn.request("OPTIONS", "/api/ai/sign-in", headers={"Origin": "https://evil.example",
@@ -490,7 +521,7 @@ class RouteTests(Base):
     def test_the_director_choice_is_the_existing_setting(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
         conn.request("PATCH", "/api/settings", body=json.dumps({"director_provider": "codex_cli"}),
-                     headers={"Content-Type": "application/json"})
+                     headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"})
         r = conn.getresponse()
         r.read()
         conn.close()

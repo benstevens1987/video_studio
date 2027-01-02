@@ -176,9 +176,11 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
                 raise ProjectError("The studio pipeline is not running.")
             return studio
 
-        def _from_the_app(self) -> dict:
-            """For routes that start a program (task 06b): accept them only from the studio's own page,
-            so another website open in the browser can't trigger them. A JSON POST only (a form or an
+        def _from_the_app(self, what: str = "connect your AI") -> dict:
+            """For routes that start a program (task 06b), or that change which program the studio runs
+            (PATCH /api/settings: claude_cli_path, codex_cli_path, comfy_url, the ComfyUI folders):
+            accept them only from the studio's own page, so another website open in the browser can't
+            trigger them. A JSON POST only (a form or an
             image from another site can't send one without the browser asking first, and the studio
             never says yes to that), to this studio's own address (Host), from its own page (Origin and,
             when the browser sends it, Sec-Fetch-Site). Returns the JSON body."""
@@ -188,7 +190,7 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
             host = self.headers.get("Host") or ""
             bind, port = self.server.server_address[:2]
             if not allowed_host(host, str(bind), port):
-                raise Forbidden(f"Open the studio at http://localhost:{port} on this Mac to connect your AI.")
+                raise Forbidden(f"Open the studio at http://localhost:{port} on this Mac to {what}.")
             if (self.headers.get("Origin") or "") != f"http://{host}":
                 raise Forbidden("Refused: this request didn't come from the studio's own page.")
             site = self.headers.get("Sec-Fetch-Site")
@@ -354,7 +356,9 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         @route("PATCH", r"/api/settings")
         def patch_settings(self):
             s = self._need_studio()
-            out = s.settings.update(self._json_body())
+            # Settings name programs and folders the studio runs (the CLI paths, ComfyUI's address and
+            # folders): changed only from the studio's own page, with the same checks as signing in.
+            out = s.settings.update(self._from_the_app("change its settings"))
             s._installed_cache = (0.0, None)
             self._json(200, out)
 
