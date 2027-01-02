@@ -163,14 +163,56 @@ When the hero shot has at least one approved image **and** one approved clip, `p
   and "Try again" (`POST …/theme`), `writing`. A budget stop has `last_error.reason: "budget"` as elsewhere.
 - **A request that couldn't start**: when `theme.error.text` is set, show the message with the person's
   words and offer to send them again (`POST …/theme/changes {text}`).
-- **The first shot stays first** until the theme is approved: don't offer dragging another shot above it or
-  deleting it (the API refuses with 400). `project.hero_shot_id` names it.
+- **The first shot stays first** until the theme is approved: don't offer dragging another shot above it
+  (the API refuses with 400). **Never offer deleting it**, before or after approval (400): the theme and
+  the rest of the video are made from its approved work. `project.hero_shot_id` names it.
 - **The rest of the video is locked until the theme is approved**: starting images or clips on any shot
   after the hero shot answers 400 with a plain message. Lock those steps in the stepper while
   `stage` is `theme`, and say why. After approval the project's shots follow the theme's shot list.
 - `GET /api/projects` summaries have `theme_status` for the home cards.
   Today's home-card chip (`STAGE_CHIP` in `app.js`) has no entry for the `theme` stage yet, so it
   shows the raw word: give it a label (e.g. "Theme to agree") when the theme screen is built.
+
+### 3b3. Make the rest of the video (one action, after the theme is approved; screens in task 09)
+When `theme.status` is `approved`, the next step is one action that makes every remaining shot (image,
+then clip) and joins all the shots into one MP4. The API is ready (see "Build" in `docs/API.md`); the
+screens don't show it yet. Design decisions (layout, wording, visuals) are ChatGPT's; these are the facts
+the design has to carry.
+- **Before starting, show the plan**: `GET /api/projects/<id>/build/plan`. It has the shot count
+  (`shot_count`, `shots_to_make`, `shots_kept`), the models (`image_model.name`, `video_model.name`, from the
+  approved theme: not chosen here), the time (`finishes_in_seconds`; a 30 s video is **over an hour** on the
+  Mac, so say so plainly and that the page can be closed), the length it will come out at (`video_seconds`
+  vs `requested_seconds`), the director's cost (`director.message`, `director.fits_budget`) and `message`.
+  Refetch when music or the end card changes.
+- **Options before starting** (all optional): music (an uploaded audio file: MP3, M4A, WAV…; references
+  now accept audio, `kind: "audio"`), the end card (default `brief.end_card`), and, behind an "advanced"
+  control if shown at all, how closely shots follow the approved image (`denoise` 0.3–1.0, default 0.7;
+  lower = closer).
+- **Start**: one primary button → `POST /api/projects/<id>/build {music_reference_id?, end_card?}`. The server
+  runs everything: after a reload, a closed page or a restart, read `project.build` and show where it is.
+  Never drive the steps from the browser.
+- **Progress for the whole video**: `build.fraction` (0–1) and `build.counts` (made / failed / in progress /
+  waiting), plus `GET …/build` → `remaining_seconds` for "about N min left". `build.shots[]` in order gives
+  each shot's `state` (`waiting`, `image_prompts` = "writing the prompt", `image` = "making the image",
+  `clip_prompts` = "directing the motion", `clip` = "making the clip", `done`, `failed`), its `progress` while
+  an image or clip is being made, and `image_id` / `video_id` to show thumbnails as they arrive. `kept`
+  shots (the hero shot, shots already made) are done from the start. `busy.message` says what the director
+  is doing ("Writing the image prompt for shot 4 of 10").
+- **Pause / Resume / Cancel**: `POST …/build/pause` (the job running now finishes; say so), `…/resume`,
+  `…/cancel` (confirm; finished shots are kept, and starting again makes only what's missing).
+- **Why it paused** (`build.status: "paused"`, `build.pause_reason`): `you`; `budget` (the monthly director
+  limit: show `build.message` as is and link to Settings; Resume once the limit is raised); `theme` (the
+  theme was changed: link to the theme step; Resume after approving it again).
+- **A failed shot** (`state: "failed"`, `error`, `failed_step`): the other shots carry on; when they're done
+  the build is `needs_retry` and `build.message` names the failed shots. Offer "Try again" on that shot
+  (`can_retry` → `POST …/build/shots/<sid>/retry`).
+- **Redo one shot**: on any finished shot (`can_redo`), "Make again" → `POST …/build/shots/<sid>/redo`
+  `{from: "image"}` (new image and clip) or `{from: "clip"}` (new clip from the same image). Only that shot is
+  made again, then the video is joined again; the old take stays in place until the new one is done.
+- **Done**: `build.status: "done"`, `build.export_id` → the entry in `project.exports` (`file_url`,
+  `duration`) for the player and Download. `failed` means the join failed (`build.message`, e.g. ffmpeg
+  missing); Resume joins again.
+- `GET /api/projects` summaries have `build_status` for the home cards (e.g. "Making the video · 40%").
 
 ### 3c. The planned look, the director's cost and the monthly limit (tasks 09 and 10)
 The data is ready; the current screens only show the look (one muted line on the images screen).
@@ -275,7 +317,7 @@ toast when a round finishes.
   script (with a words-per-second fit indicator against total length) and the end-card colour.
   Copy buttons on each field.
 - **Export**: options (include end card, defaulting to `brief.end_card`; headline/CTA overrides, optional music from an
-  uploaded reference) → `POST …/export`; exports list with status (rendering spinner / done
+  uploaded audio reference; music shorter than the video is followed by silence and never shortens it) → `POST …/export`; exports list with status (rendering spinner / done
   with inline player + Download / failed with error). Also "Download all assets" (chosen
   stills and clips as individual downloads).
 

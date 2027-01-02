@@ -508,6 +508,10 @@ class BuildMixin:
             self._build_fail(p, st, step, f"The {'image' if step == 'image' else 'clip'} was deleted.")
         elif c["status"] == "done":
             if step == "image":
+                if not s.get("chosen_video_id"):
+                    # Picked now, so it is kept if the build is cancelled. A shot being redone keeps
+                    # its old image and clip picked until the new clip is done.
+                    s["chosen_image_id"] = c["id"]
                 st["state"] = "clip_prompts"
                 self._build_step(p, b, s, st, enqueue, waiting)
             else:
