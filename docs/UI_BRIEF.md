@@ -141,7 +141,8 @@ Never keep waiting steps in the browser.
 The data is ready; the current screens only show the look (one muted line on the images screen).
 Details in `docs/API.md` ("Look", "Director cost").
 - **The look**: before a new video's first images the director plans its look from the description
-  (style, palette, mood, setting, idea) in the same call as the image prompts. Read it from the chosen
+  (style, palette, mood, setting, idea) in the same call as the image prompts; whatever the person
+  already filled in on the concept is kept and the director only fills the gaps. Read it from the chosen
   concept: `visual_style`, `palette`, `mood`, `setting`, `idea`, with `look.stage` (`start` = first
   plan, `theme` = agreed after the clips, task 04) and `look.source`. While it is being planned,
   `busy.message` is "Planning the look and writing image prompts". The images screen shows
@@ -156,7 +157,8 @@ Details in `docs/API.md` ("Look", "Director cost").
 - **Monthly limit** (task 10): `GET /api/director/budget` or `settings.director_budget`: `spent_usd` of
   `monthly_budget_usd` this `month`, `remaining_usd` (null = no limit), `in_progress_usd`. An estimate's
   `budget.fits: false` means starting would be stopped: say it in plain words before the person
-  clicks. When a call is stopped, `last_error.reason` is `"budget"` and `last_error.message` already
+  clicks. Show the typical `cost_usd` as the estimate; each call is held at the most it can cost
+  (`max_call_cost_usd`), so a step can be stopped while the typical total would still fit. When a call is stopped, `last_error.reason` is `"budget"` and `last_error.message` already
   says what happened and what to do (raise the budget in Settings, use the offline director, or wait for
   next month); offer a link to Settings instead of "Try again" until the budget is raised. Settings:
   `monthly_budget_usd` input (0 = no limit) and a meter; `director_model_priced: false` warns that the

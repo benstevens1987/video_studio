@@ -61,7 +61,7 @@ def assert_no_gaps(test, prompt):
 class FakeAnthropic:
     """A stand-in ``anthropic`` module; replies come from ``reply(kwargs)``."""
 
-    def __init__(self, reply, usage=(1000, 200)):
+    def __init__(self, reply, usage=(1000, 200), served=None):
         self.calls = []
         outer = self
 
@@ -77,7 +77,7 @@ class FakeAnthropic:
             def create(self, **kw):
                 outer.calls.append(kw)
                 return types.SimpleNamespace(
-                    stop_reason="end_turn", content=[types.SimpleNamespace(type="text", text=json.dumps(reply(kw)))],
+                    model=served or kw["model"], stop_reason="end_turn", content=[types.SimpleNamespace(type="text", text=json.dumps(reply(kw)))],
                     usage=types.SimpleNamespace(input_tokens=usage[0], output_tokens=usage[1],
                                                 cache_read_input_tokens=0, cache_creation_input_tokens=0))
 
@@ -120,10 +120,11 @@ class ClaudeCase(unittest.TestCase):
     """A Studio whose director is ClaudeDirector with a fake Anthropic client."""
     model = "claude-opus-5"
     usage = (1000, 200)
+    served = None   # the model that answers (a refusal fallback); None = the one asked for
 
     def setUp(self):
         self._env = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("ANTHROPIC_")}
-        self.fake = FakeAnthropic(claude_reply, self.usage)
+        self.fake = FakeAnthropic(claude_reply, self.usage, self.served)
         self._saved = sys.modules.get("anthropic")
         sys.modules["anthropic"] = self.fake.module
         self.tmp = tempfile.TemporaryDirectory()
@@ -473,6 +474,131 @@ class BudgetTests(ClaudeCase):
         p = self.idle(pid)
         self.assertIsNone(p["last_error"])
         self.assertEqual(len(self.fake.calls), 1)
+
+
+class BudgetWorstCaseTests(ClaudeCase):
+    usage = (100_000, 20_000)   # the real call: $1.00 on claude-opus-5, far above the typical ~$0.13
+
+    def test_the_most_a_call_can_cost_is_held_not_the_typical_cost(self):
+        s = self.studio
+        s.settings.update({"monthly_budget_usd": 1.0})
+        s.settings.usage.update({"month": datetime.now().strftime("%Y-%m"), "month_cost_usd": 0.8})
+        pid = s.projects.create({"brief": SHORT_FILM})["id"]
+        est = s.director_estimate(pid, {"step": "images", "models": IMAGE_MODELS})
+        typical = est["cost_usd"]
+        self.assertLess(typical, 0.2, "the typical estimate alone would fit the $0.20 left")
+        self.assertGreater(est["max_call_cost_usd"], 0.2)
+        self.assertFalse(est["budget"]["fits"])
+        s.explore(pid, {"models": IMAGE_MODELS})
+        p = self.idle(pid)
+        self.assertEqual(self.fake.calls, [], "stopped before sending: the $1.00 answer would pass the limit")
+        msg = p["last_error"]["message"]
+        self.assertEqual(p["last_error"]["reason"], "budget")
+        self.assertIn(f"usually costs about ${typical:.2f}", msg)
+        self.assertRegex(msg, r"could cost up to \$0\.[4-9]\d")
+        self.assertIn("$0.20 of your $1.00 monthly budget is left", msg)
+        self.assertAlmostEqual(s.settings.budget_state()["spent_usd"], 0.8)
+        self.assertEqual(s.settings.budget_state()["in_progress_usd"], 0.0)
+
+    def test_reserve_holds_the_most_and_explains_it(self):
+        st = self.studio.settings
+        st.update({"monthly_budget_usd": 1.0})
+        with self.assertRaises(BudgetError) as e:
+            st.reserve(0.1, "claude-opus-5", "image_prompts", max_usd=1.2)
+        self.assertIn("usually costs about $0.10, but a long answer could cost up to $1.20", str(e.exception))
+        hold = st.reserve(0.1, "claude-opus-5", "image_prompts", max_usd=0.7)
+        self.assertEqual(hold, 0.7)
+        with self.assertRaises(BudgetError):   # 0.7 held + 0.4 > 1.0
+            st.reserve(0.1, "claude-opus-5", "review", max_usd=0.4)
+        st.settle(hold, 0.15, {"action": "image_prompts", "model": "claude-opus-5", "effort": "high",
+                               "input_tokens": 1000, "output_tokens": 300, "priced": True})
+        self.assertEqual(st.budget_state()["spent_usd"], 0.15)
+
+
+class UnpricedFallbackTests(ClaudeCase):
+    served = "claude-fallback-unpriced-1"
+
+    def test_an_unpriced_fallback_counts_the_amount_held(self):
+        s = self.studio
+        s.settings.update({"monthly_budget_usd": 20})
+        self.assertIsNone(model_price(self.served))
+        pid = s.projects.create({"brief": SHORT_FILM})["id"]
+        s.explore(pid, {"models": IMAGE_MODELS})
+        p = self.idle(pid)
+        self.assertEqual(len(self.fake.calls), 1)
+        self.assertIsNone(p["last_error"])
+        kw = self.fake.calls[0]
+        inp = D.estimate_tokens("plan_image_prompts", "high", 0, text_chars=len(text_of(kw)))[0]
+        held = call_cost(self.model, inp, D.DIRECTOR_MAX_TOKENS)
+        b = s.settings.budget_state()
+        self.assertGreater(b["spent_usd"], 0.3, "the reserved amount is counted, not nothing")
+        self.assertAlmostEqual(b["spent_usd"], held, places=4)
+        self.assertEqual(b["unpriced_calls"], 1)
+        self.assertEqual(b["in_progress_usd"], 0.0)
+        self.assertAlmostEqual(p["director_usage"]["cost_usd"], held, places=4)
+        self.assertEqual(p["director_usage"]["unpriced_calls"], 1)
+        # Measured averages are saved under the model that was asked for, so the estimate finds them.
+        self.assertIsNotNone(s.settings.director_stat(self.model, "plan_image_prompts", "high"))
+        self.assertIsNone(s.settings.director_stat(self.served, "plan_image_prompts", "high"))
+
+
+class MeasuredUnderAskedModelTests(ClaudeCase):
+    served = "claude-sonnet-5"   # a priced fallback answered
+
+    def test_the_estimate_finds_averages_when_a_fallback_answered(self):
+        s = self.studio
+        pid = s.projects.create({"brief": SHORT_FILM})["id"]
+        s.explore(pid, {"models": IMAGE_MODELS})
+        self.idle(pid)
+        s.start_images(pid, s.projects.get(pid)["shots"][0]["id"], {"models": IMAGE_MODELS})
+        self.idle(pid)
+        line = s.director_estimate(pid, {"step": "images", "models": IMAGE_MODELS})["calls"][0]
+        self.assertEqual((line["basis"], line["output_tokens"]), ("measured", 200))
+
+
+class PersonsChoicesWinTests(ClaudeCase):
+    def test_a_partly_filled_concept_keeps_the_persons_palette(self):
+        s = self.studio
+        pid = s.projects.create({"brief": SHORT_FILM})["id"]
+        p = s.add_custom_concept(pid, {"title": "Lighthouse", "logline": SHORT_FILM["description"],
+                                       "palette": ["coral", "teal"],
+                                       "shots": [{"description": SHORT_FILM["description"], "camera": ""}]})
+        p = s.select_concept(pid, p["concepts"][-1]["id"])
+        s.start_images(pid, p["shots"][0]["id"], {"models": IMAGE_MODELS})
+        p = self.idle(pid)
+        c = next(c for c in p["concepts"] if c["id"] == p["concept_id"])
+        self.assertEqual(c["palette"], ["coral", "teal"], "the person's palette wins over the director's")
+        self.assertEqual(c["look"]["palette"], ["coral", "teal"])
+        self.assertEqual(c["mood"], "lonely but hopeful", "the director fills the gaps")
+        self.assertEqual(c["setting"], "a lighthouse on a rocky island")
+        self.assertIn("coral, teal", text_of(self.fake.calls[0]))
+
+    def test_fill_look_lays_the_concept_over_the_directors_look(self):
+        look = {"visual_style": "film", "palette": ["slate"], "mood": "lonely", "setting": "", "idea": "x"}
+        out = D.fill_look(look, SHORT_FILM, {"palette": ["coral"], "mood": "", "setting": "a harbour"})
+        self.assertEqual(out["palette"], ["coral"])
+        self.assertEqual(out["mood"], "lonely")
+        self.assertEqual(out["setting"], "a harbour")
+        self.assertEqual(out["visual_style"], "film")
+
+
+class EstimateReferenceTests(ClaudeCase):
+    def test_only_reference_images_that_are_sent_are_counted(self):
+        s = self.studio
+        from studio import media
+        png = media.placeholder_png(32, 18, 1)
+        up = s.refs.add_upload(png, "a.png", "image/png", role="subject")
+        gone = s.refs.add_upload(png, "b.png", "image/png", role="style")
+        s.refs.path_for(gone).unlink()
+        link = s.refs.add_link("https://vimeo.com/123", role="motion")
+        brief = {**SHORT_FILM, "reference_ids": [up.id, gone.id, link.id]}
+        pid = s.projects.create({"brief": brief})["id"]
+        est = s.director_estimate(pid, {"step": "images", "models": IMAGE_MODELS})
+        self.assertEqual(est["calls"][0]["images_per_call"], 1)
+        s.explore(pid, {"models": IMAGE_MODELS})
+        self.idle(pid)
+        sent = sum(b.get("type") == "image" for b in self.fake.calls[0]["messages"][0]["content"])
+        self.assertEqual(sent, 1)
 
 
 class BudgetSettingsTests(unittest.TestCase):

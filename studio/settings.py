@@ -181,30 +181,38 @@ class Settings:
                 "remaining_usd": None if remaining is None else round(remaining, 4),
                 "calls": calls, "unpriced_calls": unpriced, "fits": fits}
 
-    def reserve(self, estimate_usd: float | None, model: str = "", action: str = "") -> float:
-        """Hold ``estimate_usd`` for a paid call about to be sent, or stop it (BudgetError) when it
-        would take this month's director spend past the budget. Returns the amount held."""
+    def reserve(self, estimate_usd: float | None, model: str = "", action: str = "",
+                max_usd: float | None = None) -> float:
+        """Hold the most a paid call about to be sent can cost (``max_usd``: its known input plus
+        max_tokens of output; ``estimate_usd`` when not given), or stop it (BudgetError) when that
+        could take this month's director spend past the budget. ``estimate_usd`` is the typical
+        cost, shown to people. Returns the amount held."""
         from .director import BudgetError
         limit = self.budget_limit()
+        most = estimate_usd if max_usd is None else max_usd
         with self._lock:
             self._roll()
             if not limit:
-                return 0.0
-            if estimate_usd is None:
+                most = most or 0.0
+                self._held += most
+                return most
+            if most is None:
                 raise BudgetError(
                     f"The studio doesn't know what the director model {model or '(none set)'} costs, so it "
                     f"can't keep to your monthly budget of ${limit:.2f}. Nothing was sent. Choose a listed "
                     f"model in Settings, or set the budget to 0 for no limit.")
             spent = self.usage["month_cost_usd"] + self._held
-            if spent + estimate_usd > limit + 1e-9:
+            if spent + most > limit + 1e-9:
                 left = max(0.0, limit - spent)
+                cost = f"could cost up to ${most:.2f}" if estimate_usd is None or most - estimate_usd < 0.005 else \
+                    f"usually costs about ${estimate_usd:.2f}, but a long answer could cost up to ${most:.2f}"
                 raise BudgetError(
-                    f"Stopped before asking the director: this step costs about ${estimate_usd:.2f}, and only "
-                    f"${left:.2f} of your ${limit:.2f} monthly budget is left "
-                    f"(${self.usage['month_cost_usd']:.2f} spent this month). Nothing was sent or charged. "
-                    f"Raise the budget in Settings, switch to the free offline director, or wait until next month.")
-            self._held += estimate_usd
-            return estimate_usd
+                    f"Stopped before asking the director: this step {cost}, and only ${left:.2f} of your "
+                    f"${limit:.2f} monthly budget is left (${self.usage['month_cost_usd']:.2f} spent this month), "
+                    f"so the studio won't risk going over it. Nothing was sent or charged. Raise the budget in "
+                    f"Settings, switch to the free offline director, or wait until next month.")
+            self._held += most
+            return most
 
     def settle(self, hold: float | None, cost: float | None, usage: dict | None = None) -> None:
         """A paid call has ended: drop its hold and count what it really cost (None = unpriced)."""
@@ -215,9 +223,9 @@ class Settings:
             self._roll()
             self.usage["calls"] = self.usage.get("calls", 0) + 1
             self.usage["month_calls"] += 1
-            if cost is None:
+            if cost is None or usage.get("priced") is False:
                 self.usage["unpriced_calls"] += 1
-            else:
+            if cost is not None:
                 self.usage["cost_usd"] = round(self.usage.get("cost_usd", 0.0) + cost, 6)
                 self.usage["month_cost_usd"] = round(self.usage["month_cost_usd"] + cost, 6)
             self._learn(usage)
@@ -231,7 +239,8 @@ class Settings:
         from .director import IMAGE_TOKENS
         if not usage.get("action"):
             return
-        key = f"{usage.get('model')}|{usage['action']}|{usage.get('effort')}"
+        # Under the model that was asked for (not a fallback that answered), so estimates find it.
+        key = f"{usage.get('requested_model') or usage.get('model')}|{usage['action']}|{usage.get('effort')}"
         text_in = max(0, usage.get("input_tokens", 0) - usage.get("images", 0) * IMAGE_TOKENS)
         st = self.director_stats.setdefault(key, {"calls": 0, "avg_text_input": text_in,
                                                   "avg_output": usage.get("output_tokens", 0)})

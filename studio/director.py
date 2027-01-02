@@ -106,6 +106,7 @@ TYPICAL_TOKENS = {
     "refine": (1300, 1600),
     "ad_copy": (1600, 2200),
 }
+DIRECTOR_MAX_TOKENS = 16000   # the output cap on every director call: the most a call can cost
 IMAGE_TOKENS = 1600            # about one ~1.15 megapixel image
 EFFORT_OUTPUT = {"low": 0.4, "medium": 0.7, "high": 1.0, "xhigh": 1.5, "max": 2.5}
 FIXED_EFFORT = {"review": "medium", "refine": "medium", "ad_copy": "medium"}  # set in the calls below
@@ -342,8 +343,9 @@ class BaseDirector:
     def __init__(self):
         self.last_usage: dict = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
         # Set by the studio: checks each paid call against the monthly budget before it is sent.
-        # ``budget.reserve(estimate_usd, model, action)`` -> hold (raises BudgetError to stop);
-        # ``budget.settle(hold, cost_usd_or_None, usage)`` after the call, sent or not.
+        # ``budget.reserve(estimate_usd, model, action, max_usd=...)`` -> hold of the most the call
+        # can cost (raises BudgetError to stop); ``budget.settle(hold, cost_usd_or_None, usage)``
+        # after the call, sent or not.
         self.budget = None
         # Measured averages per call kind: ``stats(model, action, effort)`` -> dict | None.
         self.stats = None
@@ -378,21 +380,26 @@ class ClaudeDirector(BaseDirector):
         return {"provider": self.name, "model": self.model, "effort": self.effort,
                 "priced": model_price(self.model) is not None}
 
-    def estimate_call(self, action: str, content: list, effort: str | None = None) -> dict:
-        """Tokens and USD for this call, worked out before it is sent (cost None if unpriced)."""
+    def estimate_call(self, action: str, content: list, effort: str | None = None,
+                      max_tokens: int = DIRECTOR_MAX_TOKENS) -> dict:
+        """Tokens and USD for this call, worked out before it is sent (cost None if unpriced).
+        ``cost_usd`` is the typical cost; ``max_cost_usd`` the most it can cost: its known input
+        plus ``max_tokens`` of output (the budget holds this, so the limit can't be passed)."""
         eff = FIXED_EFFORT.get(action, effort or self.effort)
         chars = sum(len(b.get("text", "")) for b in content if b.get("type") == "text")
         images = sum(b.get("type") == "image" for b in content)
         measured = self.stats(self.model, action, eff) if self.stats else None
         inp, out, basis = estimate_tokens(action, eff, images, text_chars=chars, measured=measured)
         return {"action": action, "input_tokens": inp, "output_tokens": out, "basis": basis,
-                "cost_usd": call_cost(self.model, inp, out)}
+                "cost_usd": call_cost(self.model, inp, out),
+                "max_output_tokens": max_tokens, "max_cost_usd": call_cost(self.model, inp, max_tokens)}
 
     def _call(self, action: str, content: list, schema: dict, effort: str | None = None,
-              max_tokens: int = 16000) -> dict:
+              max_tokens: int = DIRECTOR_MAX_TOKENS) -> dict:
         a = self._anthropic
-        est = self.estimate_call(action, content, effort)
-        hold = self.budget.reserve(est["cost_usd"], self.model, action) if self.budget else None
+        est = self.estimate_call(action, content, effort, max_tokens)
+        hold = self.budget.reserve(est["cost_usd"], self.model, action, max_usd=est["max_cost_usd"]) \
+            if self.budget else None
         cost, usage = 0.0, None
         try:
             kwargs = dict(
@@ -430,10 +437,16 @@ class ClaudeDirector(BaseDirector):
             served = getattr(resp, "model", None)
             served = served if isinstance(served, str) and served else self.model
             cost = call_cost(served, plain, out, cread, cwrite)
+            priced = cost is not None
+            if cost is None and est["max_cost_usd"] is not None:
+                # A fallback model with no known price answered: count the most the call could
+                # have cost (what the budget held) rather than nothing.
+                cost = est["max_cost_usd"]
             usage = {"action": action, "effort": FIXED_EFFORT.get(action, effort or self.effort),
-                     "model": served, "input_tokens": plain + cread + cwrite, "output_tokens": out,
+                     "model": served, "requested_model": self.model,
+                     "input_tokens": plain + cread + cwrite, "output_tokens": out,
                      "images": sum(b.get("type") == "image" for b in content),
-                     "cost_usd": cost, "priced": cost is not None}
+                     "cost_usd": cost, "priced": priced}
             self.last_usage = usage
         finally:
             if self.budget:
@@ -684,13 +697,14 @@ def offline_look(brief: dict, concept: dict | None = None) -> dict:
 
 
 def fill_look(look: dict | None, brief: dict, concept: dict | None = None) -> dict:
-    """The director's look with any gap filled, so no prompt ever gets an empty piece."""
+    """The look in force: what the person already filled in on the concept wins, the director's
+    look fills the gaps, and the brief fills anything still empty, so no prompt gets an empty piece."""
     base = offline_look(brief, concept)
+    c = concept or {}
     out = {}
     for k in LOOK_FIELDS:
-        v = (look or {}).get(k)
-        v = _palette(v) if k == "palette" else _clean(v)
-        out[k] = v or base[k]
+        read = _palette if k == "palette" else _clean
+        out[k] = read(c.get(k)) or read((look or {}).get(k)) or base[k]
     return out
 
 

@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import local_comfy, media, workflows
 from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
-from .director import (FIXED_EFFORT, BudgetError, DirectorError, OfflineDirector, call_cost, estimate_tokens,
+from .director import (DIRECTOR_MAX_TOKENS, FIXED_EFFORT, BudgetError, DirectorError, OfflineDirector, call_cost, estimate_tokens,
                        fill_look, make_director, model_price, needs_look, normalise_prompts)
 from .models import ModelRegistry
 from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, ProjectStore, apply_look, clean_brief, find_candidate,
@@ -420,15 +420,22 @@ class Studio:
                 out.append({**r.to_dict(), "role": "logo"})
         return out
 
-    def _reference_images(self, refs: list[dict], limit: int = 6) -> list[tuple[str, bytes, str]]:
-        images = []
+    def _sendable_references(self, refs: list[dict]):
+        """(reference, file path) for the references whose picture can go to the director: uploaded
+        images and videos (a frame) whose file is there. Links and missing files are never sent."""
         for r in refs:
-            if len(images) >= limit or r.get("source") != "upload":
+            if r.get("source") != "upload" or r.get("kind") not in ("image", "video"):
                 continue
             ref = self.refs.get(r["id"])
             path = self.refs.path_for(ref) if ref else None
-            if not path or not path.exists():
-                continue
+            if path and path.exists():
+                yield r, path
+
+    def _reference_images(self, refs: list[dict], limit: int = 6) -> list[tuple[str, bytes, str]]:
+        images = []
+        for r, path in self._sendable_references(refs):
+            if len(images) >= limit:
+                break
             label = f"Reference image ({r.get('role')}): {r.get('title')}" + (f" - {r['notes']}" if r.get("notes") else "")
             if r["kind"] == "image":
                 conv = media.to_jpeg_for_vision(path)
@@ -458,9 +465,9 @@ class Studio:
         du = p["director_usage"]
         du["input_tokens"] += u.get("input_tokens", 0)
         du["output_tokens"] += u.get("output_tokens", 0)
-        if u.get("cost_usd") is None:  # a model the studio has no price for: counted, never guessed
+        if u.get("cost_usd") is None or u.get("priced") is False:  # a model with no known price
             du["unpriced_calls"] = du.get("unpriced_calls", 0) + 1
-        else:
+        if u.get("cost_usd") is not None:  # an unpriced fallback counts the amount held for it
             du["cost_usd"] = round(du["cost_usd"] + u["cost_usd"], 5)
         du["calls"] += 1
         # The month's spend (Settings) is counted by the director itself (budget.settle); a director
@@ -1384,7 +1391,8 @@ class Studio:
         model = getattr(d, "model", None) or self.settings.get("director_model")
         effort = getattr(d, "effort", None) or self.settings.get("director_effort") or "high"
         auto_review = bool(self.settings.get("auto_review")) and paid
-        refs = [r for r in self._references(p["brief"]) if r.get("kind") == "image"][:6]
+        # Only the reference pictures that are really sent (as _reference_images picks them).
+        refs = list(self._sendable_references(self._references(p["brief"])))[:6]
         concept = self._concept(p) if p.get("concept_id") else None
         plan_needed = concept is None or needs_look(concept)
         calls: list[tuple[str, int, int]] = []   # (action, count, images per call)
@@ -1438,13 +1446,16 @@ class Studio:
         for action, count, images in calls:
             merged[(action, images)] = merged.get((action, images), 0) + count
         priced = (not paid) or model_price(model) is not None
-        lines, total_in, total_out, total_cost = [], 0, 0, 0.0
+        lines, total_in, total_out, total_cost, max_call = [], 0, 0, 0.0, 0.0
         for (action, images), count in merged.items():
             eff = FIXED_EFFORT.get(action, effort)
             measured = self.settings.director_stat(model, action, eff) if paid else None
             inp, out, basis = estimate_tokens(action, eff, images, measured=measured)
             one = (call_cost(model, inp, out) if paid else 0.0)
             cost = None if one is None else round(one * count, 4)
+            worst = call_cost(model, inp, DIRECTOR_MAX_TOKENS) if paid else 0.0
+            if worst is not None:
+                max_call = max(max_call, worst)
             lines.append({"action": action, "label": self.ESTIMATE_LABELS.get(action, action), "count": count,
                           "images_per_call": images, "effort": eff, "basis": basis,
                           "input_tokens": inp * count, "output_tokens": out * count, "cost_usd": cost})
@@ -1460,10 +1471,12 @@ class Studio:
                        + (" or keep to your monthly budget: the director won't be asked while a budget is set."
                           if budget["limited"] else "."))
             budget["fits"] = not budget["limited"]
-        elif budget["limited"] and not budget["fits"]:
+        elif budget["limited"] and (not budget["fits"] or max_call > (budget["remaining_usd"] or 0.0) + 1e-9):
+            budget["fits"] = False
             message = (f"This would cost about ${total:.2f}, but only ${budget['remaining_usd']:.2f} of your "
-                       f"${budget['monthly_budget_usd']:.2f} monthly budget is left. The director stops before "
-                       f"a call that would go over it.")
+                       f"${budget['monthly_budget_usd']:.2f} monthly budget is left, and one step could cost up to "
+                       f"${max_call:.2f} if the director writes a long answer. The director stops before a call "
+                       f"that could go over the budget.")
         else:
             message = f"About ${total:.2f} for the director" + (
                 f"; ${budget['remaining_usd']:.2f} of your ${budget['monthly_budget_usd']:.2f} monthly budget is left."
@@ -1473,6 +1486,7 @@ class Studio:
                 "plan_look": plan_needed and step in ("images", "video"),
                 "calls": lines, "total_calls": sum(x["count"] for x in lines),
                 "input_tokens": total_in, "output_tokens": total_out, "cost_usd": total if paid else 0.0,
+                "max_call_cost_usd": round(max_call, 4) if priced else None,
                 "rough": True, "budget": budget, "message": message}
 
     # -- copy & export -------------------------------------------------------------

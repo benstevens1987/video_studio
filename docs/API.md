@@ -368,31 +368,37 @@ put them on screen). Estimates change nothing and send nothing.
  "priced": true,                 // false: no known price for the model (cost_usd is null)
  "auto_review": true, "plan_look": true,      // this step plans the look first (same call)
  "calls": [{"action": "plan_image_prompts", "label": "Plan the look + image prompts", "count": 1,
-            "images_per_call": 0, "effort": "high",
+            "images_per_call": 0, "effort": "high",   // reference pictures really sent (uploaded images/videos whose file is there)
             "basis": "typical | measured",    // measured = average of this model's real calls of that kind
             "input_tokens": 2300, "output_tokens": 4500, "cost_usd": 0.124}],
  "total_calls": 2, "input_tokens": 6800, "output_tokens": 6250, "cost_usd": 0.17,   // 0.0 offline; null if unpriced
+ "max_call_cost_usd": 0.42,      // the most one of these calls can cost (its input + 16000 output tokens); null if unpriced
  "rough": true,                  // thinking makes output length vary: treat it as "about"
- "budget": Budget,               // with fits = this estimate fits in what is left
+ "budget": Budget,               // fits: false when the estimate, or the most one call can cost, passes what is left
  "message": "About $0.17 for the director; $19.40 of your $20.00 monthly budget is left."}
 
 // Budget (this calendar month, local time)
 {"month": "2027-01", "monthly_budget_usd": 20.0, "limited": true,   // limited false = budget 0, no limit
- "spent_usd": 0.6, "in_progress_usd": 0.0,      // calls being sent right now are held at their estimate
+ "spent_usd": 0.6, "in_progress_usd": 0.0,      // calls being sent right now, held at the most they can cost
  "remaining_usd": 19.4,                          // null when there is no limit
  "calls": 12, "unpriced_calls": 0, "fits": true}
 ```
 `action` values: `concepts`, `plan_image_prompts`, `image_prompts`, `review`, `video_prompts`, `refine`, `ad_copy`.
 
-**The limit.** Before every paid call the director estimates it (the real prompt, its images, and the
-measured or typical answer length). When this month's spend plus calls already under way plus that
-estimate would pass `monthly_budget_usd`, the call is **not sent**: the step fails with
-`last_error.reason: "budget"` and a plain message, e.g. "Stopped before asking the director: this step
-costs about $0.09, and only $0.05 of your $1.05 monthly budget is left ($1.00 spent this month). Nothing
-was sent or charged. Raise the budget in Settings, switch to the free offline director, or wait until next
-month." With a budget set, a model the studio has no price for is stopped the same way (set the budget
-to 0 to use it without a limit). The month's count starts again on the 1st. What a call really cost is
-counted when it ends, so one call can end a little over the limit; the next one is stopped.
+**The limit.** Before every paid call the director works out two amounts from the real prompt and its
+images: the typical cost (the measured or typical answer length), which is what people are shown, and
+the most the call can cost (its known input plus `max_tokens`, 16000, of output). The most is held
+while the call runs. When this month's spend plus calls already under way plus that most would pass
+`monthly_budget_usd`, the call is **not sent**: the step fails with `last_error.reason: "budget"` and a
+plain message, e.g. "Stopped before asking the director: this step usually costs about $0.13, but a long
+answer could cost up to $0.42, and only $0.20 of your $1.00 monthly budget is left ($0.80 spent this
+month), so the studio won't risk going over it. Nothing was sent or charged. Raise the budget in
+Settings, switch to the free offline director, or wait until next month." With a budget set, a model the
+studio has no price for is stopped the same way (set the budget to 0 to use it without a limit). The
+month's count starts again on the 1st. What a call really cost is counted when it ends, and it is never
+more than what was held, so the limit is never passed. When a refusal fallback model with no known price
+answers, the amount held is counted as spent (and the call as `unpriced_calls`), never nothing. Measured
+averages are kept under the model that was asked for, so estimates find them even when a fallback answered.
 
 **Prices.** `PRICING` in `studio/director.py`: Anthropic's standard API prices per million tokens,
 checked against the pricing page on 2027-01-02 (Fable 5.2 $8/$40, Fable 5.1 $10/$50, Opus 5.6 and 5.5
