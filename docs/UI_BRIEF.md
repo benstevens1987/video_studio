@@ -512,19 +512,32 @@ Plan (states 03–06): "Check what’s in the video before you make any pictures
 Name, Description, "Your photo · Optional", bin), stacked rows at 1023 px and under. Rows keep their inputs
 across live updates, so typing and focus survive; every edit sends the whole list as it is on screen, so a
 second edit never undoes the first. The bin removes with Undo in a toast. "Add another" adds a blank row, up
-to 6 ("The list is full: up to 6 things. Remove one to add another."). The image model chooser sits in
-"Image models for these pictures" under the list; the bottom bar has the one "Make pictures" button with
-"N pictures · about X min on this Mac" and "Upload a photo and we’ll use it instead." The count and time
-come from the server for the ticked models (`GET things/pictures?models=`), which makes at most two per
-thing, quick ones first; until it answers the bar says "Working out the time…". The old "Make images"
-chooser and its button are hidden while the list is shown.
+to 6 ("The list is full: up to 6 things. Remove one to add another."). The model choice is open under the
+list, headed "Image models for these pictures" ("Each ticked model makes one picture of each thing."): the
+quick models, then "Stronger models" (marked "Stronger, slower"), each with its time per picture, and a line
+naming the chosen models with the count and time, e.g. "With Z-Image Turbo and FLUX.2 klein (two quick
+models; tick others to change): 4 pictures · about 6 min on this Mac". Every ticked model is used. Without a
+choice of the person's own it is two quick ones (or the choice remembered for this video, leaving out models no
+longer installed; none left: two quick ones). A ticked model that isn't installed is named "(missing)" in the
+line, and "Make pictures" then says plainly which to untick. The bottom bar has
+the one "Make pictures" button with "N pictures · about X min on this Mac" and "Upload a photo and we’ll use
+it instead." The count and time come from the server (`GET things/pictures?models=`); until it answers the
+bar says "Working out the time…". If the server can't answer, the bar says "Couldn’t work out the time
+(<reason>). Trying again…", the button stays usable, and it asks again after 2 s, 4 s, 8 s… (at most a
+minute apart), never on every update. The old "Make images" chooser and its button are hidden while the list
+is shown.
 
 Choose (07–11): summary cards link to each group ("Choose one", "Approved", "Your photo"), "N of M chosen".
 Each group: title, description, state, then picture cards (model name, "Reject" with Undo, "Approve" /
 "Approved", "Ask for a change" opening a field with "Send": a new picture with the change, the original
 kept; the words go to the director as feedback, the prompt isn't lengthened by them) and an "Upload your own" drop tile (wrong type: "That file type can’t be used. Choose a JPG, PNG, GIF,
 WebP, HEIC or AVIF photo."; over 25 MB: "Choose a photo up to 25 MB."; any earlier approval stays). A failed
-picture says "Picture failed" with "Try again" for that picture alone. A thing whose words changed after
+picture says "Picture failed" with the reason in plain words, "Remove" (with Undo, as scene and whole-idea
+pictures have) and "Try again" for that picture alone. A missing model's Terminal command is not in the
+card's words: it is behind "How to get this model" (the command with Copy). "Make more" (a thing with no
+picture approved and none on its way) opens the same model choice for that thing, stronger models
+(Qwen-Image) included with their time, the line with its count and time, "Make N pictures" and "Cancel";
+the choice is remembered for this video, so the next "Make more" starts from it. A thing whose words changed after
 approval says "You changed the words after approving this picture, so it may no longer match." with "Make
 new pictures". Three columns at 1440, two with the upload tile first at 768, one at 375.
 
@@ -543,3 +556,13 @@ only in the dark theme. In the light theme every yellow text, link ("Add another
 change"), selection border and the step bar's current step use `--primary-text`, a dark amber (#7A5C00,
 5.8:1 on the canvas, 6.3:1 on white: WCAG AA). The things panel uses the theme's own tokens, so the thing
 icons are dark on a light square in the light theme and light on a dark square in the dark one.
+
+## ComfyUI off (task 06g)
+
+While ComfyUI can't be reached nothing starts. The images page (list and groups included) and the clips
+page show a warning notice above the work: "ComfyUI isn’t running. Open it, and this carries on by itself."
+with "N pictures or clips of this video are waiting. Nothing has started yet." and "Check again".
+Each waiting card says "Waiting for ComfyUI" ("Starts once ComfyUI is open" on image and clip cards). When
+ComfyUI answers, the notice goes and the work starts by itself. A picture that had to use another model says
+so in its note ("FLUX.1 schnell isn't installed in your ComfyUI, so this was made with Z-Image Turbo
+instead.").

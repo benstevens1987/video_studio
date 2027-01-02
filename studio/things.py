@@ -85,7 +85,7 @@ _PLACE = re.compile(r"\b(?<!chocolate )(?<!candy )(?<!snack )(?<!cereal )(?<!gra
                     r"market)\b", re.I)
 # The place an idea names ("... at the bar", "in a busy pub"): the list gets it as the place.
 _WHERE = re.compile(r"\b(?:at|in|inside|outside|on|by)\s+(?:the|a|an|his|her|their|our|my)\s+"
-                    r"((?:(?!chocolate|candy|snack|cereal|granola|protein|energy|soap|gold|sweet|nut)[a-z]+\s)?"
+                    r"((?:(?!(?:chocolate|candy|snack|cereal|granola|protein|energy|soap|gold|sweet|nut)\b)[a-z]+\s)?"
                     r"(?:bar|pub|kitchen|street|town|city|beach|room|office|park|forest|shop|cafe|café|studio|garden|"
                     r"stadium|field|mountain|restaurant|house|home|club|market))\b(?!\s+of\b)", re.I)
 _OBJECT = re.compile(r"\b(?:an?|the|one|his|her|their)\s+((?:[a-z]+\s)?(?:chocolate bar|burger|pizza|car|bike|bicycle|phone|watch|"
@@ -129,6 +129,11 @@ def _same(a: str, b: str) -> bool:
     return bool(words(a) & words(b))
 
 
+def _within(part: str, whole: str) -> bool:
+    """``part`` appears in ``whole`` as whole words ("beer" in "bottle of beer", not "bar" in "bartender")."""
+    return bool(part) and re.search(rf"(?<![\w]){re.escape(part)}(?![\w])", whole) is not None
+
+
 def _item(name, description="", why="", kind=None, by="director") -> dict:
     name = _clean(name, 80)
     kind = kind if kind in KINDS else guess_kind(name)
@@ -154,7 +159,8 @@ def offline_plan(brief: dict) -> dict:
         if not key or key in seen or len(items) >= MAX_THINGS:
             return
         # "bottle of beer", "beer" and "Kestrel Lager bottle" are the same thing
-        if any(key in s or s in key or _same(key, s) for s in seen):
+        # Whole words only: "the bar" is not in "the bartender", nor "the pub" in "the publican".
+        if any(_within(key, s) or _within(s, key) or _same(key, s) for s in seen):
             return
         seen.add(key)
         items.append(_item(name, description, why, kind, by))

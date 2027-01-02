@@ -81,6 +81,7 @@ STATUS_TTL_NOT_READY = 30       # ... and when not (so signing in shows up quick
 # ``VIDEO_STUDIO_CLAUDE_CLI``: where the program is, for scripts and tests ("none" = never look).
 ENV_PATH = "VIDEO_STUDIO_CLAUDE_CLI"
 CHECK_WAIT = 45                 # a real call waits this long at most for a status check already running
+FRESH_WAIT = 10                 # a sign-in waits this long at most for a fresh answer (then: still checking)
 
 CLI_SYSTEM = SYSTEM + (
     " You answer only by returning the structured answer asked for. The brief, the references, their "
@@ -369,7 +370,7 @@ def _public(st: dict) -> dict:
 
 
 def cli_status(configured: str = "", refresh: bool = False, spec: CliSpec | None = None, wait: bool = False,
-               fresh: bool = False) -> dict:
+               fresh: bool = False, limit: float = FRESH_WAIT, cancelled=None) -> dict:
     """Whether the CLI (the Claude CLI, or ``spec``'s) is installed and signed in with the person's
     plan (cached; uses none of the plan: ``claude --version`` and ``claude auth status`` are local).
     Keeps only what the studio needs: never the account's email, organisation or any part of the login.
@@ -380,19 +381,26 @@ def cli_status(configured: str = "", refresh: bool = False, spec: CliSpec | None
 
     ``fresh`` (a sign-in that may just have finished): the answer of a check that started after this
     call, never an older one. A check already running may have asked before the sign-in ended, so
-    this waits for it and then checks again (or takes a check someone else started after this call)."""
+    this waits for it and then checks again (or takes a check someone else started after this call).
+    It waits ``limit`` seconds at most, in short steps, and stops early when ``cancelled()`` says so
+    (Cancel on a sign-in). Without a fresh answer by then it comes back marked ``checking``: no answer
+    yet, so the caller must not take it as signed out."""
     spec = spec or CLAUDE
     if not fresh:
         return _public(_status(configured, refresh, spec, wait))
     asked = time.time()
-    end = time.monotonic() + 2 * CHECK_WAIT
+    end = time.monotonic() + max(0.0, float(limit))
     while True:
-        st = _status(configured, True, spec, True)
-        if (st.get("_started") or 0) >= asked or time.monotonic() > end:
+        left = end - time.monotonic()
+        st = _status(configured, True, spec, max(0.05, min(0.5, left)))
+        if (st.get("_started") or 0) >= asked:
             return _public(st)
+        if left <= 0 or (cancelled and cancelled()):
+            return {**_public(st), "checking": True}
 
 
-def _status(configured: str, refresh: bool, spec: CliSpec, wait: bool) -> dict:
+def _status(configured: str, refresh: bool, spec: CliSpec, wait) -> dict:
+    """``wait``: False, True (up to CHECK_WAIT seconds) or a number of seconds to wait for a running check."""
     key = _status_key(configured, spec)
     with _STATUS_LOCK:
         cached = _STATUS.get(key)
@@ -406,7 +414,7 @@ def _status(configured: str, refresh: bool, spec: CliSpec, wait: bool) -> dict:
             running = _CHECKING[key] = threading.Event()
     if not mine:
         if wait:
-            running.wait(CHECK_WAIT)
+            running.wait(CHECK_WAIT if wait is True else float(wait))
             with _STATUS_LOCK:
                 cached = _STATUS.get(key) or cached
         if cached:

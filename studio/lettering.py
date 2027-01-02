@@ -96,12 +96,14 @@ def _layout(text: str, width: int, scale: int, max_lines: int,
             return s, lines, False
     s = min_scale
     per_line = max(4, int(width * 0.88) // ((COLS + 1) * s))
-    return s, _shorten(text, per_line, max_lines), True
+    lines, dropped = _shorten(text, per_line, max_lines)
+    return s, lines, dropped
 
 
-def _shorten(text: str, per_line: int, max_lines: int) -> list[str]:
-    """As many whole words as fit in ``max_lines`` lines of ``per_line`` letters, then "...".
-    Only a single word longer than a whole line is cut inside the word."""
+def _shorten(text: str, per_line: int, max_lines: int) -> tuple[list[str], bool]:
+    """As many whole words as fit in ``max_lines`` lines of ``per_line`` letters, then "...":
+    ``(lines, dropped)``. Only a single word longer than a whole line is cut inside the word (carried on
+    to the next line). When every word fits after all, nothing is dropped and no "..." is added."""
     lines, cur = [], ""
     for word in text.split(" "):
         while len(word) > per_line:            # one word wider than a line: cut, then go on
@@ -121,6 +123,8 @@ def _shorten(text: str, per_line: int, max_lines: int) -> list[str]:
             cur = word
     if cur:
         lines.append(cur)
+    if len(lines) <= max_lines:
+        return lines, False                    # all there, only a long word wrapped: no dots
     kept = lines[:max_lines]
     last = kept[-1]
     while len(last) + 3 > per_line and " " in last:
@@ -128,7 +132,7 @@ def _shorten(text: str, per_line: int, max_lines: int) -> list[str]:
     if len(last) + 3 > per_line:
         last = last[:per_line - 3]
     kept[-1] = last.rstrip(" .,;:-") + "..."
-    return kept
+    return kept, True
 
 
 def _hex(color: str) -> bytes:

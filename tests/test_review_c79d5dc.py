@@ -103,7 +103,8 @@ class EstimateModelsTests(Base):
         pid, p = self.planned()
         ticked = ["realvis_xl", "juggernaut_xl", "flux2_klein_4b", "dreamshaper_xl_lightning"]
         plan = self.s.thing_plan(pid, ticked)
-        self.assertLessEqual(len(plan["model_ids"]), 2)
+        # Task 06g: every ticked model is used (it used to keep only two).
+        self.assertEqual(sorted(plan["model_ids"]), sorted(ticked))
         self.assertEqual(plan["picture_count"], len(plan["model_ids"]) * plan["to_make"])
         p = self.s.start_thing_pictures(pid, {"models": ticked})
         made = sorted({c["model_id"] for c in p["things"]["images"]})

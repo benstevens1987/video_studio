@@ -682,6 +682,9 @@ class LongJobTests(unittest.TestCase):
                 super().__init__("http://127.0.0.1:1", timeout=60)
                 self.limits = []
 
+            def health(self):
+                return {"ok": True}   # it "answers": jobs only start while ComfyUI does (task 06g)
+
             def installed_files(self, folders):
                 return None
 

@@ -478,11 +478,56 @@
     // "Make pictures" on the things list: the count and time the server gives for the ticked models (it
     // makes at most two per thing, quick ones first), never a guess from the chooser's own numbers.
     // ``ticked``: how many models are ticked, or null when the chooser hasn't loaded (the server's default).
+    // A plan the server couldn't give (``plan.error``) never leaves the footer on "Working out the time…":
+    // the reason is shown and the button stays usable (the server checks again when it is pressed).
     function thingEstimate(plan, todo, ticked) {
       if (!todo) return { n: 0, seconds: 0, waiting: false };
       if (ticked === 0) return { n: 0, seconds: 0, waiting: false };
+      if (plan && plan.error) return { n: 0, seconds: 0, waiting: false, error: plan.error };
       if (!plan) return { n: 0, seconds: 0, waiting: true };
       return { n: plan.picture_count || 0, seconds: plan.estimate_seconds || 0, waiting: false, model_ids: plan.model_ids || [] };
+    }
+    // How long to wait before asking again after a failed request: 2 s, 4 s, 8 s … at most a minute.
+    function retryDelay(failures) {
+      const n = Math.max(1, failures | 0);
+      return Math.min(60000, 1000 * 2 ** n);
+    }
+    // "A", "A and B", "A, B and C".
+    function joinNames(names) {
+      const list = (names || []).filter(Boolean);
+      if (list.length < 2) return list[0] || "";
+      return `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+    }
+    // The line under the model choice for pictures of things: which models, how many pictures, how long.
+    // ``plan``: the server's answer (GET /things/pictures) for the ticked models.
+    function thingModelsLine(plan) {
+      if (!plan || plan.error) return "";
+      const gone = new Set(plan.missing || []);
+      const names = joinNames((plan.models || []).map((m) => (m.missing || gone.has(m.name) ? `${m.name} (missing)` : m.name)));
+      if (!names) return "";
+      const n = plan.picture_count || 0;
+      const count = `${n} ${n === 1 ? "picture" : "pictures"}`;
+      const how = plan.chosen_by === "default" ? " (two quick models; tick others to change)" : "";
+      return `With ${names}${how}: ${count} · about ${mins(plan.estimate_seconds || 0)} on this Mac`;
+    }
+    const COMFY_OFF = "ComfyUI isn’t running. Open it, and this carries on by itself.";
+    // ComfyUI can't be reached and this video has pictures or clips waiting for it: the notice to show
+    // (they start by themselves once it answers), else null.
+    function comfyOff(queue, p) {
+      const st = queue && queue.comfyui;
+      if (st && st.ok === true && st.checked) return null;      // it answers: nothing to say
+      const off = !!(st && st.ok === false);
+      const groups = p ? [...(p.shots || []), ...(p.things && typeof p.things === "object" ? [p.things] : [])] : [];
+      const waiting = groups.flatMap((s) => [...(s.images || []), ...(s.videos || [])])
+        .filter((c) => c.status === "queued" && (off || c.waiting_for_comfy)).length;
+      return waiting ? { message: COMFY_OFF, waiting } : null;
+    }
+    // What a failed picture's card says: the words without the Terminal command, and the command (behind
+    // "How to get this model"), from the server's error_short / fix_command.
+    function failedCardText(c) {
+      const command = (c && c.fix_command) || null;
+      const text = plainError(command && c.error_short ? c.error_short : (c && c.error), "Something went wrong making this picture.");
+      return { text, command };
     }
     // Who reads the idea, in the words the design uses: ChatGPT for the Codex CLI, Claude for the Claude CLI
     // and the Claude API director ("claude"), else "The director".
@@ -584,7 +629,8 @@
       errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
       notifyStep, shouldFetch, watchAfterCancel, imagesNeedingClips, bootstrapStep, runBootstrap,
       nameFrom, newProjectBody, plainError, chooserPlan, perImageText, imageOffer, strongerLine, mins, heroShot,
-      thingEstimate, directorLabel, thingsSummary, changeRequestBody,
+      thingEstimate, directorLabel, thingsSummary, changeRequestBody, retryDelay, joinNames, thingModelsLine, comfyOff,
+      COMFY_OFF, failedCardText,
       connectNeeded, aiButton, aiNowLine, AI_CHOICE_HELP, aiCardText, aiSignInResult, aiPollDelay,
     };
   })();
@@ -727,6 +773,22 @@
     return close;
   }
   const toastError = (e) => toast(e && e.message ? e.message : String(e), { tone: "error", timeout: 8000 });
+  // ComfyUI is off and this video's pictures or clips wait for it: they start by themselves once it answers;
+  // "Check again" asks it now (and starts them at once if it answers).
+  function comfyNotice(p) {
+    const off = Logic.comfyOff(state.queue, p);
+    if (!off) return null;
+    const check = async (e) => {
+      const btn = e.currentTarget; btn.disabled = true;
+      try { state.queue = await api("POST", "/api/comfyui/check"); } catch (err) { toastError(err); }
+      finally { btn.disabled = false; }
+      refreshAll().catch(() => {});
+    };
+    return h("div", { class: "notice", "data-tone": "warn", role: "status", style: { marginBottom: "20px" } }, icon("alert"), h("div", null,
+      h("strong", { text: off.message }),
+      h("p", { class: "muted", text: `${plural(off.waiting, "picture or clip", "pictures or clips")} of this video ${off.waiting === 1 ? "is" : "are"} waiting. Nothing has started yet.` }),
+      h("div", { class: "actions" }, h("button", { type: "button", class: "btn", onclick: check }, icon("retry"), "Check again"))));
+  }
 
   // ---------------------------------------------------------------------------------------------
   // top bar: theme, menu, connection
@@ -794,7 +856,12 @@
       const d = safeJson(e.data);
       if (!d) return;
       lastSeq = d.seq;
-      if (d.queue) state.queue = d.queue;
+      if (d.queue) {
+        // ComfyUI went away or came back: the connection label follows.
+        const was = state.queue && state.queue.comfyui, now = d.queue.comfyui;
+        state.queue = d.queue;
+        if (now && now.checked && (!was || was.ok !== now.ok)) loadHealth();
+      }
       onChange(d.project_ids || []);
     });
     es.onerror = () => {
@@ -1828,7 +1895,9 @@
           h("div", { class: "small-t eta", text: Logic.runningText(cand, q, left) }));
       } else if (cand.status === "queued") {
         const starts = q ? Math.max(0, (q.finishes_in_seconds || 0) - (q.eta_seconds || 0)) : null;
-        overlay.replaceChildren(icon("clock"), h("div", { class: "big", text: "Next in line" }),
+        if (cand.waiting_for_comfy) overlay.replaceChildren(icon("clock"), h("div", { class: "big", text: "Waiting for ComfyUI" }),
+          h("div", { class: "small-t eta", text: "Starts once ComfyUI is open" }));
+        else overlay.replaceChildren(icon("clock"), h("div", { class: "big", text: "Next in line" }),
           h("div", { class: "small-t eta", text: starts == null ? "Waiting for the Mac" : starts < 45 ? "Starting soon" : `Starts in about ${fmtDuration(starts)}` }));
       } else if (cand.status === "failed") {
         overlay.replaceChildren(icon("alert"), h("div", { class: "big", text: "This one stopped" }),
@@ -2212,7 +2281,6 @@
     const groupErr = new Map();        // thing id -> a photo error shown in its group
     const changeOpen = new Set();      // picture ids whose "Ask for a change" field is open
     const changeFields = new Map();    // picture id -> its field, kept so typing survives updates
-    const modelsBox = h("details", { class: "thing-models" });
     let saveChain = Promise.resolve();
     let planWanted = false;
     const thingsActive = (p) => !!(p && p.things && ["planning", "unread", "planned", "pictures"].includes(p.things.status));
@@ -2293,15 +2361,24 @@
       const chosen = x.approved_id === c.id;
       const ar = arCss(p.brief.aspect_ratio);
       let media;
+      const failed = c.status === "failed" ? Logic.failedCardText(c) : null;
       if (c.status === "done" && c.file_url) media = h("img", { src: c.file_url, alt: `${x.name}, ${modelName(c.model_id)}`, loading: "lazy" });
-      else if (c.status === "failed") media = h("div", { class: "thing-failed", role: "alert" }, icon("alert"), h("strong", { text: "Picture failed" }),
-        h("span", { class: "muted small", text: Logic.plainError(c.error, "Something went wrong making this picture.") }));
+      else if (failed) media = h("div", { class: "thing-failed", role: "alert" }, icon("alert"), h("strong", { text: "Picture failed" }),
+        h("span", { class: "muted small", text: failed.text }));
       else media = h("div", { class: "thing-making" }, h("span", { class: "spinner", "aria-hidden": "true" }),
-        h("span", { class: "muted small", text: c.status === "running" ? `Making… ${Math.round((c.progress || 0) * 100)}%` : "Waiting its turn" }));
+        h("span", { class: "muted small", text: c.status === "running" ? `Making… ${Math.round((c.progress || 0) * 100)}%` : c.waiting_for_comfy ? "Waiting for ComfyUI" : "Waiting its turn" }));
       const kids = [h("div", { class: "thing-media", style: `aspect-ratio:${ar}` }, media),
         h("strong", { class: "thing-model", text: c.source === "upload" ? "Your photo" : modelName(c.model_id) })];
-      if (c.status === "failed") {
-        kids.push(h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-selected", onclick: () => retryCandidate(p, c) }, icon("retry"), "Try again")));
+      if (c.model_note) kids.push(h("p", { class: "muted small", text: c.model_note }));
+      if (failed) {
+        if (failed.command) {
+          kids.push(h("details", { class: "thing-help" }, h("summary", { text: "How to get this model" }),
+            h("p", { class: "muted small", text: "Run this in Terminal, then restart ComfyUI. Video Studio won’t download it for you." }),
+            commandBlock(failed.command)));
+        }
+        kids.push(h("div", { class: "thing-buttons" },
+          h("button", { type: "button", class: "btn", onclick: () => rejectCandidate(p, c, `The ${x.name} picture`) }, icon("x"), "Remove"),
+          h("button", { type: "button", class: "btn btn-selected", onclick: () => retryCandidate(p, c) }, icon("retry"), "Try again")));
       } else if (c.status === "done") {
         kids.push(h("div", { class: "thing-buttons" },
           c.source === "upload" ? uploadButton(x, "btn", "Replace")
@@ -2379,7 +2456,7 @@
           onclick: () => saveList([...rowItems(t), { name: "New thing", description: "" }]) }, icon("plus"), "Add another"),
           full ? h("span", { class: "muted small", text: "The list is full: up to 6 things. Remove one to add another." }) : null));
         if (combine && !combine.available) kids.push(missingNotice(combine));
-        else if (choices) { modelsBox.replaceChildren(h("summary", { text: "Image models for these pictures" }), chooserPanel()); kids.push(modelsBox); }
+        else kids.push(thingModelsPanel(t));
       } else {
         // Choosing: the summary links to each group.
         const done = t.items.filter((x) => x.approved_id).length;
@@ -2394,8 +2471,11 @@
           const stale = x.stale ? h("div", { class: "notice", "data-tone": "warn" }, icon("alert"), h("div", null,
             h("p", { text: "You changed the words after approving this picture, so it may no longer match." }),
             h("div", { class: "actions" }, h("button", { type: "button", class: "btn", onclick: () => tpost(`/api/projects/${pid}/things/pictures`, { thing_id: x.id }) }, icon("retry"), "Make new pictures")))) : null;
-          const again = !pics.some((c) => ACTIVE.has(c.status)) && !x.approved_id
-            ? h("button", { type: "button", class: "link-btn", onclick: () => tpost(`/api/projects/${pid}/things/pictures`, { thing_id: x.id }) }, icon("retry"), "Make more") : null;
+          const canMore = !pics.some((c) => ACTIVE.has(c.status)) && !x.approved_id;
+          if (!canMore) moreOpen.delete(x.id);
+          const again = !canMore ? null : moreOpen.has(x.id) ? morePanel(p, t, x)
+            : h("button", { type: "button", class: "link-btn", "aria-expanded": "false",
+              onclick: () => { moreOpen.set(x.id, new Set((thingInfo && thingInfo.model_ids) || [])); update(); } }, icon("retry"), "Make more");
           kids.push(h("section", { class: "thing-group", id: `thing-${x.id}`, "aria-labelledby": `thing-h-${x.id}` },
             h("div", { class: "thing-group-head" }, h("div", null, h("h2", { id: `thing-h-${x.id}`, text: x.name }), h("p", { class: "muted small", text: x.description })),
               h("span", { class: `thing-state${x.approved_id ? " ok" : ""}`, text: groupState(t, x) })),
@@ -2411,7 +2491,7 @@
         m && m.command ? commandBlock(m.command) : null,
         h("div", { class: "actions" },
           m && m.url ? h("a", { class: "btn", href: m.url, target: "_blank", rel: "noopener", text: "View download" }) : null,
-          h("button", { type: "button", class: "btn", text: "Check again", onclick: () => { thingKey = null; update(); } }),
+          h("button", { type: "button", class: "btn", text: "Check again", onclick: () => { forgetPlans(); update(); } }),
           h("button", { type: "button", class: "btn btn-primary", text: "Carry on with one picture of the whole scene", onclick: () => tpost(`/api/projects/${pid}/things/whole-scene`) })),
         h("p", { class: "muted small", text: "We’ll use your words alone. The picture may look different." })));
     }
@@ -2426,34 +2506,117 @@
             h("span", null, h("strong", { text: x.name }), h("span", { class: "muted small", text: "Change" })));
         })));
     }
-    let thingInfo = null, thingKey = null;
-    // The server's own count and time for the ticked models: it picks at most two of them, quick ones first.
+    // The server's count and time (GET /things/pictures) for the models chosen for pictures of things, per
+    // question asked. A failed answer is kept with its reason and asked again after 2 s, 4 s, 8 s… (never on
+    // every update), so the footer says what went wrong and "Make pictures" stays usable.
+    const plans = new Map();   // key -> {data, error, failures, timer, inflight}
+    function planFor(key, query) {
+      let e = plans.get(key);
+      if (!e) {
+        if (plans.size > 40) { for (const old of plans.values()) clearTimeout(old.timer); plans.clear(); }
+        e = { data: null, error: null, failures: 0, timer: null, inflight: false };
+        plans.set(key, e);
+      }
+      if (e.data || e.inflight || e.timer) return e;
+      e.inflight = true;
+      const q = new URLSearchParams(query).toString();
+      api("GET", `/api/projects/${pid}/things/pictures` + (q ? `?${q}` : ""))
+        .then((out) => { e.data = out; e.error = null; e.failures = 0; })
+        .catch((err) => {
+          e.failures += 1;
+          e.error = (err && err.message) || "The studio didn’t answer.";
+          e.timer = setTimeout(() => { e.timer = null; if (plans.get(key) === e && view && view.update) view.update(); }, Logic.retryDelay(e.failures));
+        })
+        .finally(() => { e.inflight = false; if (plans.get(key) === e && view && view.update) view.update(); });
+      return e;
+    }
+    const forgetPlans = () => { for (const e of plans.values()) clearTimeout(e.timer); plans.clear(); };
+    // The models for pictures of things: shown openly on the list. Until the person ticks something, the
+    // server's choice (the one remembered for this video, else two quick ones) is what is shown and used.
+    let thingTicked = null, thingTouched = false, thingInfo = null;
+    const tickedModels = () => (thingTouched && thingTicked ? [...thingTicked] : []);
+    function thingPlanKey(t, models, thingId) {
+      return `${t.items.map((x) => x.id + (x.approved_id || "")).join(",")}|${t.status}|${models.join(",")}|${thingId || ""}|${(t.models || []).join(",")}`;
+    }
     function refreshThingInfo(p) {
       const t = p.things;
-      if (!t || !["planned", "pictures"].includes(t.status)) return;
+      if (!t || !["planned", "pictures"].includes(t.status)) return null;
       const models = tickedModels();
-      const key = `${t.items.map((x) => x.id + (x.approved_id || "")).join(",")}|${t.status}|${models.join(",")}`;
-      if (key === thingKey) return;
-      thingKey = key;
-      const q = models.length ? `?${new URLSearchParams({ models: models.join(",") })}` : "";
-      api("GET", `/api/projects/${pid}/things/pictures` + q).then((out) => { if (thingKey === key) { thingInfo = { ...out, key }; update(); } })
-        .catch(() => { if (thingKey === key) thingKey = null; });   // asked again at the next update
+      const e = planFor(thingPlanKey(t, models), models.length ? { models: models.join(",") } : {});
+      if (e.data) {
+        thingInfo = e.data;
+        if (!thingTouched) thingTicked = new Set(e.data.model_ids || []);
+      }
+      return e;
     }
-    const tickedModels = () => (choices && ticked ? Logic.chooserPlan(choices, [...ticked]).model_ids : []);
-    // The one "Make pictures" of the plan: the models ticked in the chooser, quick ones first.
+    // The one "Make pictures" of the plan: every model chosen, with the count and time before it starts.
     function thingFooter(p) {
       const t = p.things;
       const todo = t.items.filter((x) => !x.approved_id).length;
       const models = tickedModels();
-      refreshThingInfo(p);
-      const fresh = thingInfo && thingInfo.key === thingKey ? thingInfo : null;   // the server's plan for these models
-      const f = Logic.thingEstimate(fresh, todo, choices && ticked ? models.length : null);
+      const e = refreshThingInfo(p) || {};
+      const f = Logic.thingEstimate(e.data || (e.error ? { error: e.error } : null), todo, thingTouched ? models.length : null);
       const n = f.n, secs = f.seconds;
       const combine = thingInfo && thingInfo.combine;
-      if (f.waiting) return { text: "Working out the time…", note: "Upload a photo and we’ll use it instead.", disabled: true, models, allPhotos: false };
+      const note = "Upload a photo and we’ll use it instead.";
+      if (f.waiting) return { text: "Working out the time…", note, disabled: true, models, allPhotos: false };
+      if (f.error) {
+        return { text: `Couldn’t work out the time (${f.error}). Trying again…`, note, disabled: !!p.busy || (combine && !combine.available),
+          models: models.length ? models : null, allPhotos: false };
+      }
       return { text: n ? `${plural(n, "picture")} · about ${Logic.mins(secs)} on this Mac` : todo ? "Tick at least one image model." : "Every thing has your photo.",
-        note: "Upload a photo and we’ll use it instead.", disabled: (!n && todo > 0) || (combine && !combine.available) || !!p.busy,
+        note, disabled: (!n && todo > 0) || (combine && !combine.available) || !!p.busy,
         models: models.length ? models : null, allPhotos: !todo };
+    }
+    // One model row of the choice for pictures of things (quick and stronger ones, each with its time).
+    function thingModelRow(r, set, onChange, scope) {
+      const box = h("input", { type: "checkbox", checked: set.has(r.id), "aria-label": r.name, "data-focus-key": `${scope}:${r.id}` });
+      box.onchange = () => { if (box.checked) set.add(r.id); else set.delete(r.id); onChange(); };
+      return h("label", { class: "model-row" }, box,
+        h("span", { class: "model-text" }, h("span", { class: "model-name" }, r.name, r.heavy ? h("span", { class: "muted small", text: " · Stronger, slower" }) : null),
+          h("span", { class: "muted small", text: r.tagline })),
+        h("span", { class: "eta model-eta", text: Logic.perImageText(r) }));
+    }
+    // The choice, open on the list: which models make the pictures, the count and the time before anything starts.
+    function thingModelsPanel(t) {
+      const rows = (thingInfo && thingInfo.choices) || [];
+      if (!thingInfo || !thingTicked) return h("section", { class: "thing-models" }, h("h2", { text: "Image models for these pictures" }), h("p", { class: "muted", text: "Loading your image models…" }));
+      const e = plans.get(thingPlanKey(t, tickedModels())) || {};
+      const line = e.data ? Logic.thingModelsLine(e.data) : e.error ? `Couldn’t work out the time (${e.error}). Trying again…` : "Working out the time…";
+      const changed = () => { thingTouched = true; update(); };
+      const quick = rows.filter((r) => !r.heavy), heavy = rows.filter((r) => r.heavy);
+      return h("section", { class: "thing-models", "aria-labelledby": "thing-models-h" },
+        h("h2", { id: "thing-models-h", text: "Image models for these pictures" }),
+        h("p", { class: "muted small", text: "Each ticked model makes one picture of each thing." }),
+        quick.length ? h("div", { class: "model-list" }, quick.map((r) => thingModelRow(r, thingTicked, changed, "list"))) : null,
+        heavy.length ? h("h3", { class: "model-group", text: "Stronger models" }) : null,
+        heavy.length ? h("div", { class: "model-list" }, heavy.map((r) => thingModelRow(r, thingTicked, changed, "list"))) : null,
+        h("p", { class: "thing-models-line", role: "status", text: thingTicked.size ? line : "Tick at least one image model." }));
+    }
+    // "Make more" on a thing: the same choice for that thing (stronger models too), its count and time; the
+    // choice is remembered for this video.
+    const moreOpen = new Map();   // thing id -> Set of ticked model ids
+    function morePanel(p, t, x) {
+      const set = moreOpen.get(x.id);
+      const rows = (thingInfo && thingInfo.choices) || [];
+      const models = [...set];
+      const e = models.length ? planFor(thingPlanKey(t, models, x.id), { models: models.join(","), thing_id: x.id }) : {};
+      const n = e.data ? e.data.picture_count : 0;
+      const line = !models.length ? "Tick at least one image model." : e.data ? Logic.thingModelsLine(e.data)
+        : e.error ? `Couldn’t work out the time (${e.error}). Trying again…` : "Working out the time…";
+      const changed = () => update();
+      const send = () => {
+        moreOpen.delete(x.id);
+        tpost(`/api/projects/${pid}/things/pictures`, { thing_id: x.id, models });
+      };
+      return h("div", { class: "thing-more", role: "group", "aria-label": `More pictures of ${x.name}` },
+        h("strong", { text: `More pictures of ${x.name}` }),
+        h("div", { class: "model-list" }, rows.map((r) => thingModelRow(r, set, changed, `more-${x.id}`))),
+        h("p", { class: "thing-models-line", role: "status", text: line }),
+        h("div", { class: "actions" },
+          h("button", { type: "button", class: "btn btn-primary", disabled: !models.length || !!p.busy, onclick: send },
+            n ? `Make ${plural(n, "picture")}` : "Make pictures"),
+          h("button", { type: "button", class: "btn btn-quiet", text: "Cancel", onclick: () => { moreOpen.delete(x.id); update(); } })));
     }
     // The model chooser (before the first images) and the offers after a round, from the server.
     let choices = null, choicesKey = null, ticked = null, starting = false;
@@ -2643,8 +2806,13 @@
       // Rows and fields are reused, so typing survives; moving them would drop the focus, so it is put back.
       const ae = document.activeElement;
       const keep = ae && thingsBox.contains(ae) && ae.tagName === "INPUT" ? { el: ae, a: ae.selectionStart, b: ae.selectionEnd } : null;
+      const focusKey = ae && thingsBox.contains(ae) ? ae.getAttribute("data-focus-key") : null;   // a model checkbox
       const tp = thingPanel(p);
       thingsBox.replaceChildren(...(tp ? [tp] : []));
+      if (focusKey) {
+        const again = [...thingsBox.querySelectorAll("[data-focus-key]")].find((n) => n.getAttribute("data-focus-key") === focusKey);
+        if (again) again.focus({ preventScroll: true });
+      }
       if (keep && keep.el.isConnected && document.activeElement !== keep.el) {
         keep.el.focus({ preventScroll: true });
         try { keep.el.setSelectionRange(keep.a, keep.b); } catch (_) { /* not a text field */ }
@@ -2652,6 +2820,8 @@
       if (thingsActive(p)) {
         // Page two's list and groups: the chooser belongs to the things' pictures, and the bar has one action.
         refreshChoices(p);
+        const off = comfyNotice(p);
+        status.replaceChildren(...(off ? [off] : []));
         grid.hidden = true; emptyBox.replaceChildren(); offerBox.replaceChildren(); ask.hidden = true;
         make.hidden = true; next.hidden = true;
         const t = p.things;
@@ -2709,6 +2879,8 @@
       if (look) parts.push(h("span", { class: "status-line muted" }, `The look: ${look}.`));
       sub.textContent = doneImgs.length ? "Approve one or more to try in motion." : "Images appear here as each model finishes.";
       const statusKids = [];
+      const comfyOffNotice = comfyNotice(p);
+      if (comfyOffNotice) statusKids.push(comfyOffNotice);
       const errorShown = isErrorFresh(p);
       if (errorShown) {
         const retry = Logic.errorRetry(p, setup);
@@ -2794,7 +2966,7 @@
           card.el.style.setProperty("--ar", ar);
           const c = it.c;
           card.update(c, it.q, { title: modelName(c.model_id), by: c.upscale_of ? "2× upscale" : (c.parent_id ? "Variation" : ""), note: [c.review && c.review.strengths ? `Director: ${c.review.strengths}` : "",
-            ...Logic.sceneCheckLines(c.review)].filter(Boolean).join("\n") });
+            ...Logic.sceneCheckLines(c.review), c.model_note || ""].filter(Boolean).join("\n") });
         },
       };
     }
@@ -3050,6 +3222,8 @@
       }
       const strong = strongerNotice(p);
       if (strong) kids.push(strong);
+      const off = comfyNotice(p);
+      if (off) kids.unshift(off);
       status.replaceChildren(...kids);
 
       // Cards grouped by the still they animate.
@@ -3109,7 +3283,7 @@
           card.el.style.setProperty("--ar", ar);
           const c = it.c;
           const p = state.project;
-          card.update(c, it.q, { title: modelName(c.model_id), note: Logic.clipNote(c), flag: Logic.clipMotionFlag(c),
+          card.update(c, it.q, { title: modelName(c.model_id), note: [Logic.clipNote(c), c.model_note || ""].filter(Boolean).join("\n"), flag: Logic.clipMotionFlag(c),
             morePending: Logic.moreMovementPending(p, c), full: Logic.fullQualityOffer(p, c) });
         },
       };

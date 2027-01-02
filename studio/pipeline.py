@@ -17,6 +17,7 @@ from .errors import NotFound
 
 import copy
 import os
+import re
 import threading
 import time
 import traceback
@@ -64,6 +65,19 @@ EXT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", "
 
 
 MAX_SHOTS = 30
+# ComfyUI can't be reached: nothing is started; queued pictures and clips wait and start by themselves once
+# it answers (checked every COMFY_RECHECK_SECONDS while work waits).
+COMFY_OFF_MESSAGE = "ComfyUI isn't running. Open it, and this carries on by itself."
+COMFY_RECHECK_SECONDS = 3.0
+# A job during which ComfyUI stopped answering is put back once; the second time it fails (it may be what
+# makes ComfyUI crash, e.g. by running out of memory).
+COMFY_DROPS_LIMIT = 2
+
+
+def comfy_crashed_message(model: dict | None) -> str:
+    name = (model or {}).get("name") or "this model"
+    return (f"ComfyUI stopped answering twice while making this with {name}, so it wasn't tried again. It may "
+            f"have run out of memory. Try a smaller or quicker model.")
 
 
 def plan_shot_count(brief: dict, clip_seconds: float) -> int:
@@ -108,6 +122,19 @@ def out_of_memory_message(model: dict, seconds: float) -> str:
             f"and start it again yourself (the studio never restarts it) so it starts with all its memory free.")
 
 
+_FIX = re.compile(r"\s*To get it: (python3 scripts/download_models\.py --models [\w.,-]+)"
+                  r"(?: \(or map a file you already have with the file_overrides setting\))?\.?")
+
+
+def split_fix(message: str) -> tuple[str, str | None]:
+    """``(message without the Terminal command, the command)`` for a card: the command goes behind
+    "How to get this model". ``(message, None)`` when there is none."""
+    m = _FIX.search(message or "")
+    if not m:
+        return message, None
+    return (message[:m.start()] + message[m.end():]).strip(), m.group(1)
+
+
 OOM_WORDS = ("out of memory", "mps backend out of memory", "outofmemory", "not enough memory")
 
 
@@ -145,6 +172,9 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         self._last_kind: str | None = None
         self._warm_model: str | None = None   # loaded by the last job, nothing freed since (warm)
         self._qcond = threading.Condition()
+        # Is ComfyUI answering? {"ok", "error", "checked_at", "since"}; None until first asked (comfy_state).
+        self._comfy_seen: dict | None = None
+        self._comfy_lock = threading.Lock()
         self._installed_cache: tuple[float, dict | None] = (0.0, None)
         self._install_info: dict = {}
         self._local_cache: tuple[float, dict | None] = (0.0, None)
@@ -180,6 +210,85 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         if self.settings.get("mock_mode"):
             return MockComfy(installed=self._demo_installed())
         return ComfyClient(self.settings.get("comfy_url"))
+
+    def _demo_offline(self) -> bool:
+        """Demo mode pretending ComfyUI is off while the file named by ``VIDEO_STUDIO_DEMO_COMFY_OFF`` exists
+        (to try the "ComfyUI isn't running" notice, and it coming back, without a Mac)."""
+        flag = (os.environ.get("VIDEO_STUDIO_DEMO_COMFY_OFF") or "").strip()
+        return bool(flag) and Path(flag).exists()
+
+    # -- is ComfyUI answering? ------------------------------------------------
+    def comfy_state(self, max_age: float = COMFY_RECHECK_SECONDS) -> dict:
+        """``{"ok", "error", "checked_at", "since"}``: whether ComfyUI answers now (asked at most every
+        ``max_age`` seconds). When it stops or starts answering, the queued work is marked (or no longer
+        marked) as waiting for it, and once it answers again the installed models are looked at afresh."""
+        st = self._comfy_seen
+        if st is not None and time.time() - st["checked_at"] < max_age:
+            return st
+        with self._comfy_lock:
+            st = self._comfy_seen
+            if st is not None and time.time() - st["checked_at"] < max_age:
+                return st
+            try:
+                h = self.backend.health()
+            except Exception as e:  # noqa: BLE001 - a health check never breaks the worker
+                h = {"ok": False, "error": str(e)}
+            if isinstance(self.backend, MockComfy) and self._demo_offline():
+                h = {"ok": False, "error": "Demo mode: ComfyUI is pretending to be off."}
+            ok = bool(h.get("ok"))
+            was = st["ok"] if st else None
+            now_ = time.time()
+            self._comfy_seen = st = {"ok": ok, "error": None if ok else h.get("error"), "checked_at": now_,
+                                     "since": st["since"] if st and was == ok else now_}
+        if was != ok:
+            if ok:   # back (or first seen): what it has installed may differ from what was assumed
+                self._installed_cache = (0.0, None)
+                self._local_cache = (0.0, None)
+            self._mark_waiting(not ok)
+            with self._qcond:
+                self._qcond.notify_all()
+        return st
+
+    def comfy_ready(self) -> bool:
+        return self.comfy_state()["ok"]
+
+    def check_comfy(self) -> dict:
+        """Ask ComfyUI now ("Check again"); queued work starts at once when it answers. Returns the queue."""
+        self.comfy_state(max_age=0)
+        return self.queue()
+
+    def _mark_waiting(self, waiting: bool, items=None) -> None:
+        """Queued pictures and clips say "Waiting for ComfyUI" while it is off (in memory: not saved).
+
+        One call at a time (under the projects lock, which every caller may already hold, so the lock
+        order stays projects → queue), and it marks what ComfyUI's latest answer says: a call for an older
+        change that runs late can't undo a newer one."""
+        with self.projects.lock:
+            st = self._comfy_seen
+            if items is None and st is not None:
+                waiting = not st["ok"]
+            with self._qcond:
+                items = list(items if items is not None else self._queue)
+            by_pid: dict[str, list[str]] = {}
+            for pid, cid in items:
+                by_pid.setdefault(pid, []).append(cid)
+            for pid, cids in by_pid.items():
+                def fn(p, cids=cids):
+                    changed = False
+                    for cid in cids:
+                        _, c = find_candidate(p, cid)
+                        if c and c["status"] == "queued" and bool(c.get("waiting_for_comfy")) != waiting:
+                            if waiting:
+                                c["waiting_for_comfy"] = True
+                            else:
+                                c.pop("waiting_for_comfy", None)
+                            changed = True
+                    return changed
+                try:
+                    if any(find_candidate(self.projects.raw(pid), cid)[1] is not None for cid in cids):
+                        self.projects.mutate(pid, fn, persist=False)
+                except KeyError:
+                    continue
 
     def _demo_installed(self) -> dict | None:
         """Demo mode with ``VIDEO_STUDIO_DEMO_MODELS=id,id`` set: pretend only those models are installed
@@ -362,8 +471,10 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         out = {"key": key, "install": None, "folders": {}, "why": "", "ambiguous": []}
         if comfy_dir or not (self._backend_override is not None or self.settings.get("mock_mode")):
             try:
+                # Several installs and none running: the one last seen running (data/comfy_launch.json).
                 out["install"], _, out["why"] = local_comfy.pick_install(
-                    comfy_dir, key[2] or "", installs=None if comfy_dir else self.found_installs())
+                    comfy_dir, key[2] or "", installs=None if comfy_dir else self.found_installs(),
+                    launch_file=self.data_dir / local_comfy.LAUNCH_FILE)
             except local_comfy.AmbiguousInstall as e:
                 out["ambiguous"] = [i["base_dir"] for i in e.installs]
                 out["why"] = "several installs found and none is running; set comfy_dir to choose"
@@ -2694,6 +2805,26 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
 
     # -- GPU queue -------------------------------------------------------------------
     def _enqueue(self, pid: str, cids: list[str]) -> None:
+        # Chosen while ComfyUI didn't answer (it was off), so it couldn't say which models it has: when it
+        # answers, a model whose files are missing is swapped for an installed one (see _stand_in) instead
+        # of failing, and the card says so. Chosen while it answered: the person saw what is installed, so
+        # the model is never swapped (a missing one fails in plain words). Off right now: they say they wait.
+        answered = bool(self.comfy_state()["ok"])   # asked at most every few seconds
+        unchecked = not answered and not isinstance(self.backend, MockComfy)
+        off = not answered
+        if unchecked or off:
+            with self.projects.lock:
+                try:
+                    p = self.projects.raw(pid)
+                except KeyError:
+                    p = None
+                for cid in cids if p else []:
+                    _, c = find_candidate(p, cid)
+                    if c:
+                        if unchecked:
+                            c["models_unchecked"] = True
+                        if off:
+                            c["waiting_for_comfy"] = True
         with self._qcond:
             for cid in cids:
                 self._queue.append((pid, cid))
@@ -2701,7 +2832,8 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
 
     def queue(self) -> dict:
         with self._qcond:
-            items = ([self._running] if self._running else []) + list(self._queue)
+            # Once each: a job put back after "Can't reach ComfyUI" is briefly both running and queued.
+            items = list(dict.fromkeys(([self._running] if self._running else []) + list(self._queue)))
         out, total = [], 0.0
         with self.projects.lock:
             for pid, cid in items:
@@ -2733,7 +2865,12 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                             "eta_seconds": round(remaining), "finishes_in_seconds": round(total),
                             "expected_seconds": round(eta), "elapsed_seconds": round(elapsed) if elapsed is not None else None,
                             "over_estimate": over, "tier": self.model_tier(m), "quality": c.get("quality")})
-        return {"items": out, "total_eta_seconds": round(total), "running": bool(self._running)}
+        st = self._comfy_seen   # as last asked (the worker asks every few seconds while work waits)
+        off = bool(st and not st["ok"])
+        comfy = {"ok": not off, "checked": st is not None,
+                 "message": COMFY_OFF_MESSAGE if off else None,
+                 "waiting": sum(1 for x in out if x["status"] == "queued") if off else 0}
+        return {"items": out, "total_eta_seconds": round(total), "running": bool(self._running), "comfyui": comfy}
 
     def cancel_all(self, pid: str | None = None) -> dict:
         with self._qcond:
@@ -2754,6 +2891,14 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                     self._qcond.wait(5)
                 if self._stop:
                     return
+            if not self.comfy_ready():
+                # ComfyUI is off: nothing starts. The work waits (marked so) and starts once it answers.
+                with self._qcond:
+                    self._qcond.wait(COMFY_RECHECK_SECONDS)
+                continue
+            with self._qcond:
+                if not self._queue or self._stop:
+                    continue
                 item = self._queue.pop(0)
                 self._running = item
             try:
@@ -2766,7 +2911,13 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                     self._cancel.discard(item[1])
 
     def process_next(self) -> bool:
-        """Run one queued job synchronously (used by tests / when the worker is off)."""
+        """Run one queued job synchronously (used by tests / when the worker is off). ComfyUI off: nothing
+        runs (False), as with the worker."""
+        with self._qcond:
+            if not self._queue:
+                return False
+        if not self.comfy_state(max_age=0)["ok"]:
+            return False
         with self._qcond:
             if not self._queue:
                 return False
@@ -2800,6 +2951,12 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             s, c = find_candidate(p, cid)
             if not c or c["status"] != "queued":
                 return
+            # Models the other pictures of the same round (or of the same thing) already use, so a stand-in
+            # for a missing model is a different one where possible.
+            taken = {x.get("model_id") for x in (s.get("images", []) + s.get("videos", []))
+                     if x is not c and x["status"] not in ("failed", "cancelled")
+                     and x.get("round_id") == c.get("round_id") and x.get("thing_id") == c.get("thing_id")
+                     and x.get("source_image_id") == c.get("source_image_id")}
             c = dict(c)
             brief = dict(p["brief"])
             source_file = init_file = None
@@ -2828,6 +2985,24 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             model, missing, _ = self.resolve_model(model)
             if missing:  # files may have been added in the last minute: look again before giving up
                 model, missing, _ = self.resolve_model(self.registry.get(c["model_id"]), self.installed(refresh=True))
+            if missing and c.get("models_unchecked"):
+                # Chosen while ComfyUI couldn't say what it has (e.g. it was off): an installed model of the
+                # same kind stands in, and the card says so. Never a model whose files are missing.
+                alt = self._stand_in(model, c, taken)
+                if alt is None and self._stand_in(model, c):
+                    # Every installed model already makes one of these: this one is left out, not doubled.
+                    note = (f"{model['name']} isn't installed in your ComfyUI, and each installed model already "
+                            f"makes one of these, so this one was left out.")
+                    self._update(pid, cid, status="cancelled", stage="cancelled", model_note=note, finished_at=now())
+                    self._log_note(pid, note)
+                    return
+                if alt:
+                    note = (f"{model['name']} isn't installed in your ComfyUI, so this was made with "
+                            f"{alt['name']} instead.")
+                    self._update(pid, cid, model_id=alt["id"], swapped_from=c["model_id"], model_note=note)
+                    self._log_note(pid, note)
+                    c["model_id"] = alt["id"]
+                    model, missing, _ = self.resolve_model(alt)
             if missing:
                 raise ProjectError(missing_message(model, missing))
             kind = model["kind"]
@@ -2966,6 +3141,21 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             self._after_done(pid, cid)
         except Exception as e:  # noqa: BLE001
             was_cancelled = cid in self._cancel or str(e) == "Cancelled."
+            if (not was_cancelled and isinstance(e, ComfyError) and str(e).startswith("Can't reach ComfyUI")
+                    and not self.comfy_state(max_age=0)["ok"]):
+                # ComfyUI went away (closed, or restarting): the job waits for it instead of failing. Counted
+                # on the job: one that makes ComfyUI crash (out of memory) would crash it each time it opens
+                # again, so the second time it fails in plain words.
+                self._warm_model = None
+                drops = int(c.get("comfy_drops") or 0) + 1
+                if drops < COMFY_DROPS_LIMIT:
+                    self._update(pid, cid, status="queued", stage="queued", progress=0.0, started_ts=None,
+                                 started_at=None, error=None, waiting_for_comfy=True, comfy_drops=drops)
+                    with self._qcond:
+                        self._queue.insert(0, (pid, cid))
+                    return
+                e = ProjectError(comfy_crashed_message(model))
+                self._update(pid, cid, comfy_drops=drops)
             if not isinstance(e, (ComfyError, ProjectError)):
                 traceback.print_exc()
             self._warm_model = None   # a failed or stopped job may have left a model half loaded
@@ -2974,13 +3164,45 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                     backend.free()   # a stopped or failed heavy job (image or video) leaves its memory behind too
                 except Exception:  # noqa: BLE001
                     pass
+            short, command = (None, None) if was_cancelled else split_fix(str(e))
             self._update(pid, cid, status="cancelled" if was_cancelled else "failed",
                          stage="cancelled" if was_cancelled else "failed",
                          error=None if was_cancelled else str(e), finished_at=now(),
+                         # For the card: the words without the Terminal command, and the command itself
+                         # (shown behind "How to get this model").
+                         error_short=short if command else None, fix_command=command,
                          elapsed_seconds=round(time.time() - started, 1))
         if c.get("build_id"):   # the whole-video build takes its next step
             self._build_tick(pid)
             self._advance(pid)
+
+    def _stand_in(self, model: dict, c: dict, taken=()) -> dict | None:
+        """An installed model of the same kind to use instead of ``model`` (whose files are missing): the
+        usual choice first (quick ones), then any installed one, quick before heavy, and none in ``taken``
+        (already used by the round's other pictures). A scene made from approved pictures needs a model
+        that takes pictures too. None when nothing fits."""
+        inst = self.installed()
+        if inst is None:
+            return None
+        kind = model["kind"]
+        order = list(self._default_models(kind)) if kind in ("image", "video") else []
+        rest = sorted(self.registry.list(kind), key=lambda m: self.is_heavy_model(m))
+        order += [m["id"] for m in rest if m["id"] not in order]
+        for mid in order:
+            m = self.registry.get(mid)
+            if not m or m["id"] == model["id"] or m["kind"] != kind or m["id"] in taken:
+                continue
+            if c.get("reference_image_ids") and not m.get("references"):
+                continue
+            if self._model_status(m, inst)["installed"]:
+                return m
+        return None
+
+    def _log_note(self, pid: str, text: str) -> None:
+        try:
+            self.projects.mutate(pid, lambda p: self.projects.log(p, text))
+        except KeyError:
+            pass
 
     def check_memory(self, backend, model: dict) -> dict | None:
         """Before a job of a model that needs a lot of memory (``min_free_gb``): ask ComfyUI to free its

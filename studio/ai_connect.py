@@ -224,7 +224,7 @@ class SignIns:
         if not path:
             raise ConnectError(f"{info['program']} isn't installed on this Mac yet. Install it first with the "
                                f"command in the panel, then sign in.")
-        if cli.cli_status(configured, spec=spec, fresh=True).get("ready"):
+        if cli.cli_status(configured, spec=spec, fresh=True, cancelled=run["_cancel"].is_set).get("ready"):
             self._end(run, "done", f"{info['name']} is already signed in with your plan.")
             return None, None
         folder = tempfile.mkdtemp(prefix="video-studio-sign-in-")
@@ -285,7 +285,14 @@ class SignIns:
                     self._end(run, "cancelled", "Sign-in stopped: the studio was closing.")
                     return
                 if code is not None:
-                    st = cli.cli_status(configured, spec=spec, fresh=True)
+                    st = cli.cli_status(configured, spec=spec, fresh=True, cancelled=run["_cancel"].is_set)
+                    if run["_cancel"].is_set():
+                        continue                  # Cancel while it checked: the top of the loop ends it
+                    if st.get("checking"):
+                        # No fresh answer within the short limit: not an answer at all, so the sign-in is
+                        # not ended as failed. Ask again shortly (Cancel and the time limit still hold).
+                        run["_cancel"].wait(0.2)
+                        continue
                     if st.get("ready"):
                         self._end(run, "done", f"Signed in to {info['name']} with your plan.")
                     elif st.get("signed_in"):
