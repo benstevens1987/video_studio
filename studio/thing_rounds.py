@@ -229,6 +229,7 @@ class ThingsMixin:
         return {"things": len(t["items"]), "to_make": len(todo), "picture_count": n,
                 "model_ids": [m["id"] for m in chosen], "chosen_by": how,
                 "models": [{"id": m["id"], "name": m["name"], "heavy": self.is_heavy_model(m),
+                            "missing": m["name"] in missing,
                             "pictures": len(todo), **self.image_time(m)} for m in chosen],
                 "missing": missing,
                 "estimate_seconds": round(secs), "thing_id": thing_id,
@@ -259,18 +260,23 @@ class ThingsMixin:
         t = p.get("things") if isinstance(p.get("things"), dict) else {}
         for how, ids in (("you", named), ("remembered", t.get("models")),
                          ("video", (p.get("options") or {}).get("image_models"))):
-            if ids:
-                models = self._resolve_models("image", list(dict.fromkeys(ids)))
-                if check:
-                    gone = [m["name"] for m in models if self._thing_model_missing(m)]
-                    if gone:
-                        raise ProjectError(f"{' and '.join(gone)} {'isn’t' if len(gone) == 1 else 'aren’t'} "
-                                           f"installed in your ComfyUI, so no pictures were started. Untick "
-                                           f"{'it' if len(gone) == 1 else 'them'}, or add "
-                                           f"{'it' if len(gone) == 1 else 'them'} (see How to get this model).")
-                elif how != "you":
-                    models = [m for m in models if not self._thing_model_missing(m)] or models
+            if not ids:
+                continue
+            models = self._resolve_models("image", list(dict.fromkeys(ids)))
+            if how == "you":
+                gone = [m["name"] for m in models if self._thing_model_missing(m)]
+                if check and gone:
+                    raise ProjectError(f"{' and '.join(gone)} {'isn’t' if len(gone) == 1 else 'aren’t'} "
+                                       f"installed in your ComfyUI, so no pictures were started. Untick "
+                                       f"{'it' if len(gone) == 1 else 'them'}, or add "
+                                       f"{'it' if len(gone) == 1 else 'them'} (see How to get this model).")
                 return models, how
+            # A remembered or video choice: the person can't see it to untick a model that has gone since,
+            # so leave those out (the same for the plan and the start); none left → the usual quick ones.
+            models = [m for m in models if not self._thing_model_missing(m)]
+            if models:
+                return models, how
+            break
         models = self._resolve_models("image", None)
         quick = [m for m in models if not self.is_heavy_model(m)] or models
         return quick[:self.THING_DEFAULT_MODELS], "default"

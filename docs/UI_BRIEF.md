@@ -517,7 +517,9 @@ list, headed "Image models for these pictures" ("Each ticked model makes one pic
 quick models, then "Stronger models" (marked "Stronger, slower"), each with its time per picture, and a line
 naming the chosen models with the count and time, e.g. "With Z-Image Turbo and FLUX.2 klein (two quick
 models; tick others to change): 4 pictures · about 6 min on this Mac". Every ticked model is used. Without a
-choice of the person's own it is two quick ones (or the choice remembered for this video). The bottom bar has
+choice of the person's own it is two quick ones (or the choice remembered for this video, leaving out models no
+longer installed; none left: two quick ones). A ticked model that isn't installed is named "(missing)" in the
+line, and "Make pictures" then says plainly which to untick. The bottom bar has
 the one "Make pictures" button with "N pictures · about X min on this Mac" and "Upload a photo and we’ll use
 it instead." The count and time come from the server (`GET things/pictures?models=`); until it answers the
 bar says "Working out the time…". If the server can't answer, the bar says "Couldn’t work out the time

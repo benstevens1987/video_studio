@@ -38,6 +38,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -438,6 +439,11 @@ def remember_launch(path, launch: dict | None) -> bool:
     if not launch or not launch.get("code_dir"):
         return False
     p = Path(path)
+    with _launch_lock(p):
+        return _remember_launch(p, launch)
+
+
+def _remember_launch(p: Path, launch: dict) -> bool:
     data = _read_launches(p)
     key = os.path.realpath(launch["code_dir"])
     entry = {"base_directory": launch.get("base_directory"),
@@ -460,6 +466,27 @@ def remember_launch(path, launch: dict | None) -> bool:
     data[key] = entry
     _write_launches(p, data)
     return True
+
+
+def running_other(comfy_url: str, chosen, launch: dict | None = None) -> str | None:
+    """A plain note when the ComfyUI answering at ``comfy_url`` is a different install from ``chosen`` (its
+    code and/or data folders), else None (the same one, or it can't be told which it is). The install is told
+    by its --base-directory when it has one (the desktop app's code is shared by its installs), else by the
+    folder its main.py is in."""
+    chosen = [c for c in (chosen or []) if c]
+    if launch is None:
+        url = comfy_url.rstrip("/")
+        stats = _get_json(url + "/system_stats")   # exactly that address, not the other usual port
+        ok = isinstance(stats, dict) and isinstance(stats.get("system"), dict)
+        launch = running_launch(url, stats=stats) if ok else None
+    if not launch or not chosen:
+        return None
+    ident = launch.get("base_directory") or launch.get("code_dir")
+    if not ident or any(_same(ident, c) for c in chosen):
+        return None
+    return (f"Note: the ComfyUI answering on :{_port(launch.get('url') or comfy_url)} is {ident}, not the one "
+            f"chosen ({chosen[0]}). The studio will use the one that answered. To use {chosen[0]} instead, quit "
+            f"that ComfyUI and run ./scripts/start.sh again.")
 
 
 def started_by(launch: dict | None) -> str:
@@ -501,13 +528,39 @@ def _read_launches(p: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+_LAUNCH_THREAD_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _launch_lock(p: Path):
+    """Held while data/comfy_launch.json is read, changed and written, so two writers (the studio and
+    start.sh, or two threads) never lose each other's entries. A lock (flock) on its folder plus a lock for
+    this process's threads."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with _LAUNCH_THREAD_LOCK:
+        try:
+            import fcntl
+        except ImportError:   # not macOS/Linux: the thread lock alone
+            yield
+            return
+        fd = os.open(str(p.parent), os.O_RDONLY)   # the folder itself, so no lock file is left behind
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)   # releases the lock
+
+
 def _write_launches(p: Path, data: dict) -> None:
-    """Write ``data`` to ``p`` through a temporary file of its own, so two writers never share one."""
+    """Write ``data`` to ``p`` atomically: a temporary file of its own, flushed to disk, then renamed over
+    it, so a reader sees the old file or the new one, never half of one."""
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
     try:
         with os.fdopen(fd, "w") as f:
             f.write(json.dumps(data, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, p)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -523,14 +576,15 @@ def remember_fresh_install(path, code_dir) -> bool:
     if not code_dir or not is_comfy_dir(Path(code_dir).expanduser()):
         return False
     p = Path(path)
-    data = _read_launches(p)
-    key = os.path.realpath(str(Path(code_dir).expanduser()))
-    if isinstance(data.get(key), dict):
+    with _launch_lock(p):
+        data = _read_launches(p)
+        key = os.path.realpath(str(Path(code_dir).expanduser()))
+        if isinstance(data.get(key), dict):
+            return True
+        data[key] = {"base_directory": None, "models_directory": None, "extra_model_paths_config": [],
+                     "fresh_install": True}
+        _write_launches(p, data)
         return True
-    data[key] = {"base_directory": None, "models_directory": None, "extra_model_paths_config": [],
-                 "fresh_install": True}
-    _write_launches(p, data)
-    return True
 
 
 def remembered_launch(path, code_dir) -> dict | None:
@@ -837,6 +891,10 @@ def main(argv=None) -> int:
                     help="record in FILE that --comfy-dir (just installed) starts with no model-folder options")
     ap.add_argument("--launch-file", metavar="FILE",
                     help="with several installs and none running, use the one last seen running in FILE")
+    ap.add_argument("--running-other", metavar="URL",
+                    help="say so if the ComfyUI answering at URL is not the install in --chosen (start.sh)")
+    ap.add_argument("--chosen", action="append", default=[], metavar="DIR",
+                    help="with --running-other: a folder of the install that was chosen (code or data folder)")
     ap.add_argument("--launch-flags", metavar="FILE",
                     help="print LAUNCH_KNOWN / LAUNCH_ARGS / LAUNCH_MODELS_DIR (shell) for --comfy-dir from FILE; "
                          "exit 4 if never seen")
@@ -864,6 +922,7 @@ def main(argv=None) -> int:
             print("LAUNCH_ARGS=()")
             print("LAUNCH_MODELS_DIR=''")
             print("LAUNCH_BY=''")
+            print("LAUNCH_PORT=''")
             return 4
         print("LAUNCH_KNOWN=1")
         # Who started it last time: "desktop" (the ComfyUI app) or "terminal".
@@ -872,6 +931,14 @@ def main(argv=None) -> int:
         # The models folder it starts with: --models-directory, else <--base-directory>/models, else ''
         # (its own models/ folder).
         print("LAUNCH_MODELS_DIR=" + shlex.quote(launch_models_dir(got) or ""))
+        # The port in the address it answered on last time (the desktop app may use 8188 or 8000).
+        print("LAUNCH_PORT=" + shlex.quote(str(_port(got["url"])) if got.get("url") else ""))
+        return 0
+    if args.running_other:
+        msg = running_other(args.running_other, args.chosen)
+        if msg:
+            print(msg)
+            return 5
         return 0
     try:
         best, installs, why = pick_install(args.comfy_dir, args.comfy_url, search_depth=0 if args.no_search else 3,

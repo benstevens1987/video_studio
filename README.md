@@ -164,7 +164,12 @@ status is still shown. A ComfyUI answering on port 8188 (a git checkout) or 8000
 
 `./scripts/start.sh` then starts the studio against that ComfyUI: it uses a running ComfyUI as is (and remembers
 how it was started), otherwise starts the recorded install with its own venv and the options it was last seen
-with (or opens the desktop app, which uses port 8000, so the studio moves to 8010). **If it has never seen your
+with (or opens the desktop app, called "ComfyUI" or "Comfy Desktop"; if neither is there it starts the install
+from Terminal). The desktop app may answer on 8188 (as "Personal Video" does on Ben's Mac) or 8000: `start.sh` waits
+for `COMFY_PORT` if you pass one, else for the port that install answered on last time (`data/comfy_launch.json`) or
+whichever of 8188 and 8000 answers as ComfyUI first, and points the studio at that one (on 8000 the studio moves to
+8010). If none answers within two minutes it says what to do, and if the ComfyUI that answered is a different
+install from the one chosen it says so. **If it has never seen your
 ComfyUI running, it won't start it without your shared models folder:** it asks you to start ComfyUI the way you
 usually do once, then run `./scripts/start.sh` again. (`COMFY_START=plain ./scripts/start.sh` starts it with no
 extra options.) A ComfyUI installed by `setup_mac.sh --install-comfyui` is recorded as started with no extra

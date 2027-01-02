@@ -502,7 +502,8 @@
     // ``plan``: the server's answer (GET /things/pictures) for the ticked models.
     function thingModelsLine(plan) {
       if (!plan || plan.error) return "";
-      const names = joinNames((plan.models || []).map((m) => m.name));
+      const gone = new Set(plan.missing || []);
+      const names = joinNames((plan.models || []).map((m) => (m.missing || gone.has(m.name) ? `${m.name} (missing)` : m.name)));
       if (!names) return "";
       const n = plan.picture_count || 0;
       const count = `${n} ${n === 1 ? "picture" : "pictures"}`;

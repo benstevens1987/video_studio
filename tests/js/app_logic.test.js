@@ -695,3 +695,11 @@ test("06b review: quick checks while signing in or Terminal is watched, also wit
   assert.equal(L.aiPollDelay(null, 1), 2000);
   assert.equal(L.aiPollDelay(progs("ready", "signed_out"), 1), 8000);
 });
+
+test("PR 17 review 1: a ticked model that isn't installed says missing in the models line", () => {
+  const plan = { models: [{ name: "FLUX.1 schnell", missing: true }, { name: "Z-Image Turbo", missing: false }],
+    missing: ["FLUX.1 schnell"], picture_count: 4, estimate_seconds: 120, chosen_by: "you" };
+  assert.match(L.thingModelsLine(plan), /^With FLUX\.1 schnell \(missing\) and Z-Image Turbo: 4 pictures/);
+  // An older answer with only the plan's "missing" list.
+  assert.match(L.thingModelsLine({ ...plan, models: [{ name: "FLUX.1 schnell" }] }), /^With FLUX\.1 schnell \(missing\):/);
+});

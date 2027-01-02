@@ -69,6 +69,15 @@ MAX_SHOTS = 30
 # it answers (checked every COMFY_RECHECK_SECONDS while work waits).
 COMFY_OFF_MESSAGE = "ComfyUI isn't running. Open it, and this carries on by itself."
 COMFY_RECHECK_SECONDS = 3.0
+# A job during which ComfyUI stopped answering is put back once; the second time it fails (it may be what
+# makes ComfyUI crash, e.g. by running out of memory).
+COMFY_DROPS_LIMIT = 2
+
+
+def comfy_crashed_message(model: dict | None) -> str:
+    name = (model or {}).get("name") or "this model"
+    return (f"ComfyUI stopped answering twice while making this with {name}, so it wasn't tried again. It may "
+            f"have run out of memory. Try a smaller or quicker model.")
 
 
 def plan_shot_count(brief: dict, clip_seconds: float) -> int:
@@ -249,30 +258,37 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         return self.queue()
 
     def _mark_waiting(self, waiting: bool, items=None) -> None:
-        """Queued pictures and clips say "Waiting for ComfyUI" while it is off (in memory: not saved)."""
-        with self._qcond:
-            items = list(items if items is not None else self._queue)
-        by_pid: dict[str, list[str]] = {}
-        for pid, cid in items:
-            by_pid.setdefault(pid, []).append(cid)
-        for pid, cids in by_pid.items():
-            def fn(p, cids=cids):
-                changed = False
-                for cid in cids:
-                    _, c = find_candidate(p, cid)
-                    if c and c["status"] == "queued" and bool(c.get("waiting_for_comfy")) != waiting:
-                        if waiting:
-                            c["waiting_for_comfy"] = True
-                        else:
-                            c.pop("waiting_for_comfy", None)
-                        changed = True
-                return changed
-            try:
-                with self.projects.lock:
+        """Queued pictures and clips say "Waiting for ComfyUI" while it is off (in memory: not saved).
+
+        One call at a time (under the projects lock, which every caller may already hold, so the lock
+        order stays projects → queue), and it marks what ComfyUI's latest answer says: a call for an older
+        change that runs late can't undo a newer one."""
+        with self.projects.lock:
+            st = self._comfy_seen
+            if items is None and st is not None:
+                waiting = not st["ok"]
+            with self._qcond:
+                items = list(items if items is not None else self._queue)
+            by_pid: dict[str, list[str]] = {}
+            for pid, cid in items:
+                by_pid.setdefault(pid, []).append(cid)
+            for pid, cids in by_pid.items():
+                def fn(p, cids=cids):
+                    changed = False
+                    for cid in cids:
+                        _, c = find_candidate(p, cid)
+                        if c and c["status"] == "queued" and bool(c.get("waiting_for_comfy")) != waiting:
+                            if waiting:
+                                c["waiting_for_comfy"] = True
+                            else:
+                                c.pop("waiting_for_comfy", None)
+                            changed = True
+                    return changed
+                try:
                     if any(find_candidate(self.projects.raw(pid), cid)[1] is not None for cid in cids):
                         self.projects.mutate(pid, fn, persist=False)
-            except KeyError:
-                continue
+                except KeyError:
+                    continue
 
     def _demo_installed(self) -> dict | None:
         """Demo mode with ``VIDEO_STUDIO_DEMO_MODELS=id,id`` set: pretend only those models are installed
@@ -2789,11 +2805,13 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
 
     # -- GPU queue -------------------------------------------------------------------
     def _enqueue(self, pid: str, cids: list[str]) -> None:
-        # Chosen while the studio couldn't ask ComfyUI which models it has (it was off, or only the folders
-        # on disk were read): when it answers, a model whose files are missing is swapped for an installed
-        # one (see _stand_in) instead of failing. Off right now: they say they wait for it.
-        unchecked = self._install_info.get("source") != "comfyui" and not isinstance(self.backend, MockComfy)
-        off = self._comfy_seen is not None and not self._comfy_seen["ok"]
+        # Chosen while ComfyUI didn't answer (it was off), so it couldn't say which models it has: when it
+        # answers, a model whose files are missing is swapped for an installed one (see _stand_in) instead
+        # of failing, and the card says so. Chosen while it answered: the person saw what is installed, so
+        # the model is never swapped (a missing one fails in plain words). Off right now: they say they wait.
+        answered = bool(self.comfy_state()["ok"])   # asked at most every few seconds
+        unchecked = not answered and not isinstance(self.backend, MockComfy)
+        off = not answered
         if unchecked or off:
             with self.projects.lock:
                 try:
@@ -2814,7 +2832,8 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
 
     def queue(self) -> dict:
         with self._qcond:
-            items = ([self._running] if self._running else []) + list(self._queue)
+            # Once each: a job put back after "Can't reach ComfyUI" is briefly both running and queued.
+            items = list(dict.fromkeys(([self._running] if self._running else []) + list(self._queue)))
         out, total = [], 0.0
         with self.projects.lock:
             for pid, cid in items:
@@ -3124,13 +3143,19 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             was_cancelled = cid in self._cancel or str(e) == "Cancelled."
             if (not was_cancelled and isinstance(e, ComfyError) and str(e).startswith("Can't reach ComfyUI")
                     and not self.comfy_state(max_age=0)["ok"]):
-                # ComfyUI went away (closed, or restarting): the job waits for it instead of failing.
+                # ComfyUI went away (closed, or restarting): the job waits for it instead of failing. Counted
+                # on the job: one that makes ComfyUI crash (out of memory) would crash it each time it opens
+                # again, so the second time it fails in plain words.
                 self._warm_model = None
-                self._update(pid, cid, status="queued", stage="queued", progress=0.0, started_ts=None,
-                             started_at=None, error=None, waiting_for_comfy=True)
-                with self._qcond:
-                    self._queue.insert(0, (pid, cid))
-                return
+                drops = int(c.get("comfy_drops") or 0) + 1
+                if drops < COMFY_DROPS_LIMIT:
+                    self._update(pid, cid, status="queued", stage="queued", progress=0.0, started_ts=None,
+                                 started_at=None, error=None, waiting_for_comfy=True, comfy_drops=drops)
+                    with self._qcond:
+                        self._queue.insert(0, (pid, cid))
+                    return
+                e = ProjectError(comfy_crashed_message(model))
+                self._update(pid, cid, comfy_drops=drops)
             if not isinstance(e, (ComfyError, ProjectError)):
                 traceback.print_exc()
             self._warm_model = None   # a failed or stopped job may have left a model half loaded
