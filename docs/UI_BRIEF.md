@@ -137,6 +137,36 @@ Never keep waiting steps in the browser.
   (shown, dismissed or on a cancelled round) or waiting for the director again belongs to that round:
   never show it a second time as the general notice (`Logic.errorOnClipRound` in `app.js`).
 
+### 3b2. Agree the theme (after the example clips; screens in task 09)
+When the hero shot has at least one approved image **and** one approved clip, `project.stage` is
+`"theme"`: the next step is agreeing the theme of the whole video. The API is ready (see "Theme" in
+`docs/API.md`); the screens don't show it yet. Design decisions (layout, wording, visuals) are ChatGPT's.
+- **Ask for it**: a primary button "Propose the theme" → `POST /api/projects/<id>/theme`. The server
+  keeps the request (`project.pending`, `t: "theme"`), so after a reload show `theme.status: "writing"`
+  ("The director is writing the theme…") and never keep a waiting step in the browser. Show the estimate
+  first: `GET …/director/estimate?step=theme` (free with the offline director).
+- **What to show** (`project.theme`): the look (`visual_style`, `palette`, `mood`, `setting`, `idea`),
+  `lighting`, `camera_style`, the recurring people or objects (`recurring[]`: name + description), the
+  image and video model for the rest (`image_model`, `video_model`, chosen from `model_choices`, which
+  lists installed models only: never offer others), and the full shot list (`shots[]`, shot 1 = the hero
+  shot already made), with the approved images and clips beside it. `note` is the director's one-line
+  summary.
+- **Edit any part** in place → `PATCH /api/projects/<id>/theme` with just the changed fields. Edits are
+  allowed while the director is writing a revision and are never overwritten by it.
+- **Ask for changes in words** → `POST …/theme/changes {text}`; `theme.requests[]` lists what was asked.
+- **Approve** → `POST …/theme/approve {approved: true}`. Only the person approves; never send it
+  automatically or as a side effect of another button. It is refused while `status` is `writing`: disable
+  the button then. `approved: false` withdraws an approval.
+- **Status badge** from `theme.status`: `proposed` "Waiting for your approval", `approved` "Approved",
+  `needs_approval` "Changed since you approved it: approve again", `failed` with `theme.error.message`
+  and "Try again" (`POST …/theme`), `writing`. A budget stop has `last_error.reason: "budget"` as elsewhere.
+- **The rest of the video is locked until the theme is approved**: starting images or clips on any shot
+  after the hero shot answers 400 with a plain message. Lock those steps in the stepper while
+  `stage` is `theme`, and say why. After approval the project's shots follow the theme's shot list.
+- `GET /api/projects` summaries have `theme_status` for the home cards.
+  Today's home-card chip (`STAGE_CHIP` in `app.js`) has no entry for the `theme` stage yet, so it
+  shows the raw word: give it a label (e.g. "Theme to agree") when the theme screen is built.
+
 ### 3c. The planned look, the director's cost and the monthly limit (tasks 09 and 10)
 The data is ready; the current screens only show the look (one muted line on the images screen).
 Details in `docs/API.md` ("Look", "Director cost").
@@ -148,7 +178,7 @@ Details in `docs/API.md` ("Look", "Director cost").
   `busy.message` is "Planning the look and writing image prompts". The images screen shows
   "The look: <style> · <mood> · palette: … · <setting>." (`Logic.lookSummary`); a palette of colour
   names or hex values could become swatches.
-- **Estimate before starting** (task 09): `GET /api/projects/<id>/director/estimate?step=images|clips|video`
+- **Estimate before starting** (task 09): `GET /api/projects/<id>/director/estimate?step=images|clips|theme|video`
   (or `POST /api/director/estimate {step, brief}` before the video exists). Show `message`, or
   `cost_usd` as "about $0.17" with `total_calls`; `calls[]` has a `label`, `count` and `cost_usd` per
   kind of call for a "what's included" list. `provider: "offline"` costs nothing. `priced: false` means
@@ -158,7 +188,7 @@ Details in `docs/API.md` ("Look", "Director cost").
   `monthly_budget_usd` this `month`, `remaining_usd` (null = no limit), `in_progress_usd`. An estimate's
   `budget.fits: false` means starting would be stopped: say it in plain words before the person
   clicks. Show the typical `cost_usd` as the estimate; each call is held at the most it can cost
-  (`max_call_cost_usd`), so a step can be stopped while the typical total would still fit. When a call is stopped, `last_error.reason` is `"budget"` and `last_error.message` already
+  (`max_call_cost_usd`), so a step can be stopped while the typical total would still fit (`worst_case_usd` is what it needs: the typical total plus the most the last call can cost above its typical cost). The limit can be passed slightly when a dearer fallback model answers or the real input is longer than counted; say "about" rather than promising it is never passed. When a call is stopped, `last_error.reason` is `"budget"` and `last_error.message` already
   says what happened and what to do (raise the budget in Settings, use the offline director, or wait for
   next month); offer a link to Settings instead of "Try again" until the budget is raised. Settings:
   `monthly_budget_usd` input (0 = no limit) and a meter; `director_model_priced: false` warns that the

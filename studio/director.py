@@ -399,7 +399,8 @@ class ClaudeDirector(BaseDirector):
                       max_tokens: int = DIRECTOR_MAX_TOKENS) -> dict:
         """Tokens and USD for this call, worked out before it is sent (cost None if unpriced).
         ``cost_usd`` is the typical cost; ``max_cost_usd`` the most it can cost: its known input
-        plus ``max_tokens`` of output (the budget holds this, so the limit can't be passed)."""
+        plus ``max_tokens`` of output. The budget holds this; a dearer refusal fallback or a
+        longer real input than counted can still cost slightly more (see docs/API.md, "The limit")."""
         eff = FIXED_EFFORT.get(action, effort or self.effort)
         chars = sum(len(b.get("text", "")) for b in content if b.get("type") == "text")
         images = sum(b.get("type") == "image" for b in content)

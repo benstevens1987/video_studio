@@ -54,7 +54,7 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
 {
   "id": "a1b2c3d4e5f6", "name": "A short film about a lighthouse keeper",
   "created_at": "2027-01-01T16:00:00+00:00", "updated_at": "…", "version": 42,
-  "stage": "brief | concepts | images_needed | generating_images | pick_image | videos_needed | generating_videos | pick_video | done | finish",
+  "stage": "brief | concepts | images_needed | generating_images | pick_image | videos_needed | generating_videos | pick_video | theme | done | finish",
   "brief": {
     "description": "A short film about a lighthouse keeper",  // the video in plain words (alias on input: "idea")
     "video_type": "short_film",       // see /api/presets video_types; inferred if left out (below)
@@ -80,6 +80,8 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
   "pending": [PendingItem],         // director work waiting its turn (clip rounds, change requests)
   "clip_rounds": [ClipRound],       // example-clip rounds from approved images, oldest first
   "exploration": Exploration,       // computed on GET: the exploration round on the hero shot
+  "theme": Theme | null,            // the theme of the whole video (below); null until it is asked for
+  "theme_required": true,           // false only for projects saved before the theme step with work on later shots
   "activity": [{"at": "…", "text": "Queued 5 images across 5 models."}],   // newest last, max 200
   "director_usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "calls": 0,
                      "unpriced_calls": 0},   // calls on a model with no known price: counted, never priced
@@ -88,10 +90,14 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
 ```
 `stage` is the project's overall stage, derived from the **first (hero) shot** until every
 shot has a chosen clip (`finish`). A hero shot with example clips from a clip round is at
-`generating_videos` / `pick_video` even without a chosen image.
+`generating_videos` / `pick_video` even without a chosen image. Once the hero shot has an approved
+image **and** an approved clip, the stage is `theme` until the theme is approved (and again whenever
+the approved theme changes); then it goes on as before.
 
 Projects saved before approvals existed open as before: `pending` and `clip_rounds` start empty, and a
-candidate with `favorite: true` reads as `approval: "approved"`.
+candidate with `favorite: true` reads as `approval: "approved"`. Projects saved before the theme step open
+with `theme: null`; if their later shots already had images or clips they get `theme_required: false` and
+carry on as before, otherwise they agree a theme like a new video.
 
 ### Exploration round (approve several images, clips from all of them)
 The exploration round works on the **hero (first) shot**, before the full shot list:
@@ -114,6 +120,7 @@ the first take (`directed`) follows the director.
 // PendingItem: waits until the director is free, then runs; removed when its director call ends
 {"id": "…", "t": "clips", "image_id": "…", "round_id": "…", "created_at": "…", "running": false}
 {"id": "…", "t": "changes", "candidate_id": "…", "text": "slower, less shake", "created_at": "…", "running": true}
+{"id": "…", "t": "theme", "text": "more fog at sea | null", "base_version": 2, "created_at": "…", "running": false}
 
 // ClipRound (stored)
 {"id": "…", "shot_id": "…", "created_at": "…", "status": "active | cancelled",
@@ -178,7 +185,59 @@ ever has an empty piece. The offline director plans the same way, for free. Conc
 `POST …/concepts` already have a full look (`stage: "start"`, their logline as the `idea`), so they are
 not planned again. Later rounds reuse the look. Task 04 can replace it with
 `projects.apply_look(concept, look, stage="theme", source="clips")`, which keeps the old one in
-`look_history`.
+`look_history`. The theme step (below) does exactly that.
+
+### Theme (agreed after the images and example clips)
+When the person has approved images and example clips on the hero shot, the director proposes the
+**theme of the whole video** from the idea and the approved work (up to 4 approved stills and the middle
+frames of up to 4 approved clips are shown to it). The person edits any part, asks for changes in words,
+or approves it. **Approving is only ever the person's step**: nothing approves a theme by itself.
+1. `POST /api/projects/<id>/theme` asks for it. It waits in `pending` (`t: "theme"`) until the director is
+   free, and the **server** keeps it: it carries on after a reload, with the page closed and after a restart.
+2. `PATCH /api/projects/<id>/theme` edits any field. `POST …/theme/changes {text}` asks for a revision.
+3. `POST …/theme/approve` approves it. The approved version is saved in `theme.approved`.
+4. Change it later (edit or revision) and `status` becomes `needs_approval` until it is approved again.
+
+Until the theme is approved, making the rest of the video is refused (400, "Approve the theme first…"):
+`…/shots/<sid>/images` and `…/shots/<sid>/videos` for any shot after the hero shot. The hero shot and the
+exploration round keep working. Everything already approved stays approved.
+
+The theme's look is **the concept's look in force** (`visual_style`, `palette`, `mood`, `setting`, `idea`,
+set with `apply_look(stage="theme")`, the earlier look kept in `look_history`), so every prompt follows it
+and there is one place for the look. `project.theme` shows those fields next to its own.
+
+```jsonc
+// Theme (GET /api/projects/<id> → theme)
+{"status": "none | writing | failed | proposed | approved | needs_approval",
+ "version": 3,                     // +1 each time the director or the person changes it
+ "visual_style": "…", "palette": ["slate", "lamp amber"], "mood": "…", "setting": "…", "idea": "…",  // the look in force
+ "lighting": "lamp light against storm blue", "camera_style": "slow push-ins, patient handheld",
+ "recurring": [{"name": "the keeper", "description": "grey beard, yellow oilskin"}],   // people or objects in several shots
+ "image_model": "juggernaut_xl", "video_model": "ltxv_2b_distilled",   // installed models only (null when none is)
+ "model_choices": {"image": [{"id": "juggernaut_xl", "name": "Juggernaut XL", "approved": 1}], "video": […]},
+                                   // what may be chosen: installed models, those with approved work first
+ "shots": [{"description": "…", "camera": "…"}],   // the full shot list for brief.duration_seconds; shot 1 is the hero shot
+ "note": "Kept the storm light of the approved clip.", "source": "claude | offline", "model": "claude-opus-5 | null",
+ "proposed_at": "…", "edited_at": "… | null",
+ "edited": {"mood": 3},            // fields the person changed, and at which version
+ "requests": [{"text": "more fog at sea", "at": "…"}],   // changes asked for in words, newest last
+ "error": {"message": "…", "at": "…"} | null,              // the last director failure for the theme
+ "approved": {"version": 2, "look_version": 4, "concept_id": "…", "at": "…",
+              "theme": {…every field above as approved…}} | null,
+ "look_version": 4, "writing": false, "pending": [PendingItem]}
+```
+`status`: `writing` while a theme item waits or runs; `failed` when the first proposal failed (ask again);
+`proposed` = waiting for the person; `approved`; `needs_approval` = changed after approval (or another
+concept was chosen). Approving saves the version, makes its shot list the video's shots (the hero shot
+and any shot with images or clips stay as they are; empty shots take the theme's wording; empty extra
+shots go) and sets `options.image_models` / `options.video_models` to the theme's models.
+
+**A change made while the director writes is kept.** Edits sent while a revision is being written win over
+what the director returns for those fields (`edited` records them; the activity log says "Kept your
+changes to …"). Approving while it is being written is refused (400). The free offline director writes the
+theme from templates: the look in force, lighting and camera for the kind of video, the subject as the
+recurring element, the models the approved work came from and a shot list starting with the hero shot; a
+change in words is added to the visual style.
 
 ### Shot
 ```jsonc
@@ -307,7 +366,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 ### Projects
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/projects` | Summaries: `[{id, name, created_at, updated_at, stage, aspect_ratio, product, video_type, thumbnail_url, shots, busy, failed, director_cost_usd}]`. `failed` is `{step: "images"\|"clips", error}` when the hero shot's work all stopped (every image failed, every clip of the chosen image failed, or the director failed before any image was made), else `null`. |
+| GET | `/api/projects` | Summaries: `[{id, name, created_at, updated_at, stage, aspect_ratio, product, video_type, thumbnail_url, shots, busy, failed, theme_status, director_cost_usd}]`. `failed` is `{step: "images"\|"clips", error}` when the hero shot's work all stopped (every image failed, every clip of the chosen image failed, or the director failed before any image was made), else `null`. |
 | POST | `/api/projects` | `{name?, brief: {...Brief fields}, image_models?, video_models?, auto_concepts?: bool}` → 201 Project. The smallest brief is `{"description": "…"}`. `name` defaults to the product, else the start of the description. With `auto_concepts: true` the director starts on concepts right away. |
 | GET | `/api/projects/<id>` | Full Project. |
 | PATCH | `/api/projects/<id>` | `{name?, brief?: {partial brief}, image_models?, video_models?}`. Changing `video_type` to a different kind without sending `end_card` / `ad_copy` resets those to the new type's defaults; sending the same type again, or an empty/`null` one, leaves them as they are. |
@@ -350,6 +409,10 @@ See "Exploration round" above for the flow. The per-shot routes keep working alo
 | POST | `/api/projects/<id>/candidates/<cid>/changes` | *async (queued)*. `{text: "slower, less camera shake"}` Ask for a change in words. Waits in `pending` until the director is free, then works like `regenerate` with `feedback`: a new take with `parent_id`. Not for queued/running work, a rejected one (400: undo the rejection first) or your own photo. |
 | GET | `/api/projects/<id>/clips/plan?image_ids=a,b&models=x,y&clips_per_image=2` | Changes nothing. How many clips a round makes and how long it takes (see the `clips/plan` example above). Default images: approved, finished ones without clips (an image whose clips all failed or were cancelled counts as without). Default models: the project's `options.video_models`, else the installed default video models. |
 | POST | `/api/projects/<id>/clips` | *async (queued)*. `{image_ids?: [ids], models?: [ids], clips_per_image?: 1-4}` → 202 Project with a new `clip_rounds` entry and one `pending` item per image. Defaults as for the plan; 400 if no image needs clips. Images in `image_ids` that are already waiting for the director or have round clips queued/running are skipped (a second click, a second tab or a retry makes no duplicates); if all are skipped, 202 with the project unchanged. An image whose clips are finished may get new ones. Asking again for an image clears its old round failure. The chosen image is not needed or changed. |
+| POST | `/api/projects/<id>/theme` | *async (queued)*. Ask the director for the theme (see Theme). 400 until the hero shot has an approved image and clip. A second request while one waits adds nothing. |
+| PATCH | `/api/projects/<id>/theme` | Edit any of `visual_style`, `palette` (list or comma string), `mood`, `setting`, `idea`, `lighting`, `camera_style`, `recurring` ([{name, description}] or [names]), `image_model` / `video_model` (one of `model_choices`, else 400), `shots` ([{description, camera}] or [descriptions], 1–30). 400 before there is a theme. An approved theme that changes needs approving again. |
+| POST | `/api/projects/<id>/theme/changes` | *async (queued)*. `{text: "more fog at sea"}` The director revises the theme, keeping what the text doesn't mention and any edits sent meanwhile. Joined to a revision still waiting. |
+| POST | `/api/projects/<id>/theme/approve` | `{approved?: true\|false}` (default true; anything else → 400). Approves the current version (400 while it is being written, or when its model isn't installed any more); `false` withdraws the approval. |
 | POST | `/api/projects/<id>/clips/cancel` | Drops clip work still waiting for the director, cancels queued and running clips of the hero shot, marks active rounds `cancelled`, and drops clips a director call already under way would add. Finished clips are kept. |
 
 ### Director cost: estimate before starting, and the monthly limit
@@ -358,7 +421,7 @@ put them on screen). Estimates change nothing and send nothing.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/projects/<id>/director/estimate?step=images&models=a,b&variations=1` | Estimate (below). `step`: `images` (the next image round on the hero shot; includes planning the look when there is none yet, and the automatic review), `clips` (a clip round: `image_ids`, `models`, `clips_per_image` as for `clips/plan`; 400 when no image needs clips), `video` (the whole video: every shot's image prompts, reviews and motion prompts, plus the copy when `brief.ad_copy`), `concepts`. Other values → 400. |
+| GET | `/api/projects/<id>/director/estimate?step=images&models=a,b&variations=1` | Estimate (below). `step`: `images` (the next image round on the hero shot; includes planning the look when there is none yet, and the automatic review), `clips` (a clip round: `image_ids`, `models`, `clips_per_image` as for `clips/plan`; 400 when no image needs clips), `theme` (writing the theme or one revision: one vision call with the approved stills and clip frames; 400 before an image and a clip are approved), `video` (the whole video: the theme while it isn't approved, then every shot of the theme's shot list: image prompts, reviews and motion prompts, plus the copy when `brief.ad_copy`), `concepts`. Other values → 400. |
 | POST | `/api/director/estimate` | `{step, brief: {...Brief fields}, models?, variations?}` Same, for a video not created yet (nothing is saved). |
 | GET | `/api/director/budget` | Budget (below). |
 
@@ -373,8 +436,9 @@ put them on screen). Estimates change nothing and send nothing.
             "input_tokens": 2300, "output_tokens": 4500, "cost_usd": 0.124}],
  "total_calls": 2, "input_tokens": 6800, "output_tokens": 6250, "cost_usd": 0.17,   // 0.0 offline; null if unpriced
  "max_call_cost_usd": 0.42,      // the most one of these calls can cost (its input + 16000 output tokens); null if unpriced
+ "worst_case_usd": 0.45,         // every call but the last at its typical cost + the most the last can cost; null if unpriced
  "rough": true,                  // thinking makes output length vary: treat it as "about"
- "budget": Budget,               // fits: false when the estimate, or the most one call can cost, passes what is left
+ "budget": Budget,               // fits: false when worst_case_usd passes what is left
  "message": "About $0.17 for the director; $19.40 of your $20.00 monthly budget is left."}
 
 // Budget (this calendar month, local time)
@@ -383,7 +447,13 @@ put them on screen). Estimates change nothing and send nothing.
  "remaining_usd": 19.4,                          // null when there is no limit
  "calls": 12, "unpriced_calls": 0, "fits": true}
 ```
-`action` values: `concepts`, `plan_image_prompts`, `image_prompts`, `review`, `video_prompts`, `refine`, `ad_copy`.
+`action` values: `concepts`, `plan_image_prompts`, `image_prompts`, `review`, `video_prompts`, `refine`, `ad_copy`, `theme`.
+
+**Does a step fit?** The calls of a step run one after another, and each one is held at the most it can
+cost while it runs. So by the time the last call is sent, the earlier ones have usually cost their
+typical amount, and the last one needs its most held on top. A step fits only when `worst_case_usd` (the
+typical total plus the largest gap between one call's most and its typical cost, since any call may be
+the last) fits in what is left; otherwise `budget.fits` is false and the message says so.
 
 **The limit.** Before every paid call the director works out two amounts from the real prompt and its
 images: the typical cost (the measured or typical answer length), which is what people are shown, and
@@ -395,8 +465,13 @@ answer could cost up to $0.42, and only $0.20 of your $1.00 monthly budget is le
 month), so the studio won't risk going over it. Nothing was sent or charged. Raise the budget in
 Settings, switch to the free offline director, or wait until next month." With a budget set, a model the
 studio has no price for is stopped the same way (set the budget to 0 to use it without a limit). The
-month's count starts again on the 1st. What a call really cost is counted when it ends, and it is never
-more than what was held, so the limit is never passed. When a refusal fallback model with no known price
+month's count starts again on the 1st. What a call really cost is counted when it ends. **The limit can
+be passed slightly**, in two cases: a refusal fallback (`fallbacks: "default"`) can be answered by a dearer
+model than the one the studio held for, and the real input can be a little longer than the studio's
+count (it estimates tokens from characters, about 3.2 per token, plus about 1600 per picture). Either can
+make one call cost a little more than was held, typically cents. New calls are still stopped against the held
+amounts, so the month goes over only by what those calls cost above what was held. When a
+refusal fallback model with no known price
 answers, the amount held is counted as spent (and the call as `unpriced_calls`), never nothing. Measured
 averages are kept under the model that was asked for, so estimates find them even when a fallback answered.
 
