@@ -23,6 +23,8 @@ Mixed into ``Studio`` (task 06c), the way ``build.py`` is:
 """
 from __future__ import annotations
 
+from .errors import NotFound
+
 from . import ideas, tiers
 from .projects import ACTIVE, ProjectError, hero_shot, is_rejected, now
 
@@ -90,7 +92,7 @@ class ImageRoundsMixin:
         """What the chooser shows before a video's first images. Changes nothing."""
         p = self.projects.get(pid) if pid else {"brief": brief or {}, "shots": []}
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         needs = ideas.needs(*ideas.idea_texts(p))
         inst = self.installed()
         rows, missing = [], []
@@ -272,7 +274,7 @@ class ImageRoundsMixin:
         ``why``: why an offer isn't made."""
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         s = hero_shot(p)
         if not s or not s.get("images"):
             return {"stage": "choose", "choices": self.image_choices(pid), "verdict": None, "fixes": None,
@@ -344,7 +346,7 @@ class ImageRoundsMixin:
         payload = payload or {}
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         s = hero_shot(p)
         self._check_offer(p, s)
         offer = self._stronger_offer(p, s, set(self._last_round_models(s)), self._variations(payload),
@@ -368,7 +370,7 @@ class ImageRoundsMixin:
         payload = payload or {}
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         s = hero_shot(p)
         self._check_offer(p, s)
         last = [m for m in (self.registry.get(i) for i in self._last_round_models(s)) if m]

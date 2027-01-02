@@ -11,6 +11,8 @@ import argparse
 import json
 import re
 import signal
+import sys
+import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,6 +22,7 @@ from .comfy import ComfyError
 from .cli_director import CLI_MODELS
 from .codex_director import CODEX_EFFORTS
 from .director import DirectorError
+from .errors import NotFound
 from .jobs import JobStore
 from .pipeline import Studio
 from .projects import PLATFORMS, TONES, VIDEO_TYPES, ProjectError
@@ -28,6 +31,7 @@ from .settings import SettingsError
 
 STATIC_DIR = Path(__file__).parent / "static"
 CHUNK = 1024 * 1024
+DRAIN_LIMIT = 64 * 1024 * 1024   # an unread body up to this size is read and dropped
 ID = r"([0-9a-f]+)"
 
 ROUTES: list[tuple[str, re.Pattern, str]] = []
@@ -70,7 +74,26 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
             length = int(self.headers.get("Content-Length") or 0)
             if length > limit:
                 raise ReferenceError(f"Upload is too large (limit {limit // (1024 * 1024)} MB).")
+            self._unread = 0
             return self.rfile.read(length) if length else b""
+
+        def _drain(self) -> None:
+            """Read a body the route didn't need, before answering. The connection is kept alive, so a
+            body left in the stream would be read as the start of the next request (a 501)."""
+            left, self._unread = getattr(self, "_unread", 0), 0
+            if left > DRAIN_LIMIT:   # too big to read for nothing: answer, then close the connection
+                self.close_connection = True
+                return
+            while left > 0:
+                chunk = self.rfile.read(min(CHUNK, left))
+                if not chunk:
+                    break
+                left -= len(chunk)
+
+        def send_response(self, code, message=None):
+            self._drain()
+            self._answered = True
+            super().send_response(code, message)
 
         def _json_body(self) -> dict:
             """The request's JSON body, read once (a second read would wait for bytes that never come)."""
@@ -137,6 +160,11 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         # -- dispatch --------------------------------------------------------
         def _dispatch(self, method: str):
             self._json_cache = None   # one handler may serve several requests on a kept-alive connection
+            self._answered = False
+            try:
+                self._unread = max(0, int(self.headers.get("Content-Length") or 0))
+            except ValueError:
+                self._unread, self.close_connection = 0, True
             path = urlparse(self.path).path
             for m, pattern, name in ROUTES:
                 if m != method:
@@ -145,7 +173,7 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
                 if match:
                     try:
                         return getattr(self, name)(*match.groups())
-                    except KeyError:
+                    except NotFound:   # a missing project, shot, candidate or reference
                         return self._error(404, "Not found.")
                     except (ReferenceError, ProjectError, SettingsError) as e:
                         return self._error(400, str(e))
@@ -155,6 +183,13 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
                         return self._error(502, str(e))
                     except (BrokenPipeError, ConnectionResetError):
                         return None
+                    except Exception:  # noqa: BLE001  a bug (a stray KeyError too): 500, traceback in the log
+                        print(f"Error in {method} {path}:", file=sys.stderr)
+                        traceback.print_exc()
+                        if self._answered:
+                            self.close_connection = True   # half an answer went out: don't reuse the line
+                            return None
+                        return self._error(500, "Something went wrong inside the studio. The log has the details.")
             if method in ("GET", "HEAD"):
                 return self._static(path)
             self._error(404, "Not found.")

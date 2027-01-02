@@ -32,6 +32,8 @@ or because the theme is no longer approved) | joining (the MP4 is being made) | 
 """
 from __future__ import annotations
 
+from .errors import NotFound
+
 from .director import OfflineDirector, first_takes, needs_look, normalise_prompts
 from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, end_card_choice, find_candidate, hero_shot, is_rejected,
                        new_candidate, new_id, now, theme_status, wants_end_card)
@@ -191,7 +193,7 @@ class BuildMixin:
         payload = payload or {}
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         self._build_gate(p)
         img_m, vid_m = self._build_models(p)
         denoise = self._build_denoise(payload)
@@ -323,7 +325,7 @@ class BuildMixin:
     def resume_build(self, pid: str) -> dict:
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
 
         def fn(p):
             b = self._build(p)
@@ -478,7 +480,7 @@ class BuildMixin:
         """The build with its progress and the time left (GPU work, one job at a time)."""
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         b = p.get("build")
         if not b:
             return {"status": "none", "message": "The rest of the video hasn't been started yet."}

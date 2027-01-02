@@ -6,6 +6,8 @@ sequence so the server can push live updates (Server-Sent Events).
 """
 from __future__ import annotations
 
+from .errors import NotFound
+
 import copy
 import json
 import re
@@ -634,7 +636,7 @@ class ProjectStore:
     def raw(self, pid: str) -> dict:
         p = self._projects.get(pid)
         if not p:
-            raise KeyError(pid)
+            raise NotFound(pid)
         return p
 
     def view(self, p: dict) -> dict:

@@ -6,6 +6,8 @@ agent) can read them without running the web server.
 """
 from __future__ import annotations
 
+from .errors import NotFound
+
 import json
 import mimetypes
 import os
@@ -241,7 +243,7 @@ class ReferenceStore:
                role: Optional[str] = None) -> Reference:
         ref = self._refs.get(ref_id)
         if not ref:
-            raise KeyError(ref_id)
+            raise NotFound(ref_id)
         with self._lock:
             if notes is not None:
                 ref.notes = notes.strip()

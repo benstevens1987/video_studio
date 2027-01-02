@@ -13,6 +13,8 @@ Director calls run in their own threads and mark the project ``busy``.
 """
 from __future__ import annotations
 
+from .errors import NotFound
+
 import copy
 import os
 import threading
@@ -1113,7 +1115,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             raise ProjectError("Unknown reference for the starting image.")
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         shot0 = self._shot(p0, sid)
         self._check_theme(p0, sid)
         reuse = bool(payload.get("reuse_prompts")) and not notes
@@ -1289,6 +1291,8 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                 raise ProjectError("Unknown candidate.")
             if c["status"] != "done":
                 raise ProjectError("That one hasn't finished yet.")
+            if s is p.get("things"):
+                raise ProjectError("A thing's picture is approved, not picked: press Choose one.")
             if c["kind"] == "image":
                 if s["chosen_image_id"] != cid:
                     s["chosen_image_id"] = cid
@@ -1409,7 +1413,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         asked_at = time.time()
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         s0, c0 = find_candidate(p0, cid)
         if not c0 or c0.get("source") == "upload":
             raise ProjectError("That candidate can't be regenerated.")
@@ -1547,10 +1551,12 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             s[c["kind"] + "s"].remove(c)
             p["pending"] = [x for x in p.get("pending", []) if x.get("running")
                             or (x.get("candidate_id") != cid and x.get("image_id") != cid)]
-            if s["chosen_image_id"] == cid:
+            if s.get("chosen_image_id") == cid:   # the things group has no picked image (task 06f)
                 s["chosen_image_id"] = s["chosen_video_id"] = None
-            if s["chosen_video_id"] == cid:
+            if s.get("chosen_video_id") == cid:
                 s["chosen_video_id"] = None
+            if c.get("thing_id"):
+                self._thing_rejected(p, c, True)   # its approval goes with it
             if c.get("file"):
                 path = self.projects.asset_path(pid, c["file"])
                 if path and path.exists():
@@ -1565,7 +1571,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         given = payload.get("prompts") or {}
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         s0 = self._shot(p0, sid)
         self._check_theme(p0, sid)
         image_id = s0.get("chosen_image_id")
@@ -1617,7 +1623,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         payload = payload or {}
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         if not p.get("concept_id"):
             if len(p["concepts"]) > 1:
                 raise ProjectError("This video has more than one concept. Choose the one to explore first.")
@@ -1737,7 +1743,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         payload = payload or {}
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         s = self._hero(p)
         ids = payload.get("image_ids")
         if isinstance(ids, str):
@@ -2281,7 +2287,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             raise ProjectError("Send the theme fields to change.")
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         choices = self.theme_models(p0)
 
         def fn(p):
@@ -2317,7 +2323,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         its shot list the video's shots (shots with work are kept) and its models the project's models."""
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         choices = self.theme_models(p0)
 
         def fn(p):
@@ -2424,7 +2430,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         else:
             p = self.projects.get(pid)
             if p is None:
-                raise KeyError(pid)
+                raise NotFound(pid)
         try:
             d = self.director(pid)
         except DirectorError:
@@ -2608,7 +2614,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         end_card_choice(payload)
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         shot_ids = payload.get("shot_ids") or [s["id"] for s in p0["shots"] if s.get("chosen_video_id")]
         clips = []
         for sid in shot_ids:
@@ -2702,7 +2708,13 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                 total += remaining if not over else max(eta * (1 - min(1.0, float(c.get("progress") or 0))),
                                                         eta * OVER_ESTIMATE_SHARE)
                 m = self.registry.get(c["model_id"]) or {"name": c["model_id"]}
-                out.append({"project_id": pid, "project_name": p["name"], "shot_id": s["id"], "shot_index": s["index"],
+                if s is p.get("things"):   # a picture of one thing the video needs (task 06f): no shot number
+                    thing = next((x for x in s.get("items") or [] if x["id"] == c.get("thing_id")), None)
+                    where = {"shot_id": None, "shot_index": None, "thing_id": c.get("thing_id"),
+                             "thing_name": (thing or {}).get("name") or "a thing"}
+                else:
+                    where = {"shot_id": s["id"], "shot_index": s["index"]}
+                out.append({"project_id": pid, "project_name": p["name"], **where,
                             "candidate_id": cid, "kind": c["kind"], "model_id": c["model_id"], "model_name": m["name"],
                             "status": c["status"], "progress": c.get("progress"), "stage": c.get("stage"),
                             "eta_seconds": round(remaining), "finishes_in_seconds": round(total),

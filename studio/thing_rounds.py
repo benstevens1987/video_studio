@@ -3,6 +3,8 @@
 rules and prompts are in things.py."""
 from __future__ import annotations
 
+from .errors import NotFound
+
 from . import media
 from .projects import ACTIVE, ProjectError, hero_shot, is_rejected, new_candidate, now
 from . import things as T
@@ -26,7 +28,7 @@ class ThingsMixin:
         """The one-shot concept and hero shot a new video gets from its description (as explore does)."""
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         if not p.get("concept_id"):
             if len(p["concepts"]) > 1:
                 raise ProjectError("This video has more than one concept. Choose the one to explore first.")
@@ -203,7 +205,7 @@ class ThingsMixin:
         an approved picture (or own photo)."""
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         t = self._things(p)
         models = self._thing_models(p)
         todo = [x for x in t["items"] if not x.get("approved_id")]
