@@ -106,7 +106,7 @@ class PlanTests(Base):
 
     def test_estimate_counts_the_plan_call(self):
         pid = self.s.projects.create({"brief": BEER})["id"]
-        est = self.s.director_estimate(pid, {"step": "images"})
+        est = self.s.director_estimate(pid, {"step": "things"})
         self.assertIn("things_plan", [c.get("action") for c in est.get("calls", [])] or str(est))
 
 

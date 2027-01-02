@@ -1897,7 +1897,7 @@
       }
       if (t.status === "planning") return h("p", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Reading your idea…");
       if (t.status === "single" || t.status === "whole_scene") return null;
-      const post = (path, body) => api("POST", `/api/projects/${pid}/things${path}`, body || {})
+      const post = (path, body) => api("POST", path, body || {})
         .then((out) => { state.project = out; update(); }).catch(toastError);
       const rows = t.items.map((x) => {
         const name = h("input", { class: "input", type: "text", value: x.name, "aria-label": "Name" });
@@ -1919,7 +1919,7 @@
           xhr.setRequestHeader("Content-Type", f.type || "application/octet-stream");
           xhr.onload = () => {
             const body = safeJson(xhr.responseText) || {};
-            if (xhr.status === 201) post(`/${x.id}/photo`, { reference_id: body.id });
+            if (xhr.status === 201) post(`/api/projects/${pid}/things/${x.id}/photo`, { reference_id: body.id });
             else toast(body.error || "Use a JPG, PNG, GIF, WebP, HEIC or AVIF photo.", { tone: "error" });
           };
           xhr.send(f);
@@ -1931,14 +1931,14 @@
             : h("span", { class: "muted small", text: c.status === "failed" ? "Picture failed" : "Making…" });
           return h("div", { class: `thing-pic${chosen ? " chosen" : ""}` }, img,
             c.status === "done" ? h("button", { type: "button", class: chosen ? "btn" : "btn btn-primary", text: chosen ? (c.source === "upload" ? "Your photo" : "Approved") : "Approve",
-              onclick: () => post(`/${x.id}/approve`, { candidate_id: chosen ? null : c.id }) }) : null);
+              onclick: () => post(`/api/projects/${pid}/things/${x.id}/approve`, { candidate_id: chosen ? null : c.id }) }) : null);
         }));
         return h("div", { class: "thing-row", "data-thing": x.id },
           h("div", { class: "thing-fields" }, name, descr, x.why ? h("p", { class: "muted small", text: x.why }) : null,
             x.kind === "person" ? h("p", { class: "muted small", text: "Only use a photo of someone who has agreed to it." }) : null),
           h("div", { class: "actions" },
             h("button", { type: "button", class: "btn", onclick: () => file.click() }, icon("upload"), x.approved_id ? "Replace" : "Upload your own"), file,
-            t.status !== "planned" && !x.approved_id ? h("button", { type: "button", class: "btn btn-quiet", text: "Try again", onclick: () => post("/pictures", { thing_id: x.id }) }) : null,
+            t.status !== "planned" && !x.approved_id ? h("button", { type: "button", class: "btn btn-quiet", text: "Try again", onclick: () => post(`/api/projects/${pid}/things/pictures`, { thing_id: x.id }) }) : null,
             remove), picRow);
       });
       const add = h("button", { type: "button", class: "btn btn-quiet", onclick: () =>
@@ -1951,13 +1951,13 @@
         kids.push(h("div", { class: "notice", "data-tone": "warn" }, icon("alert"), h("div", null,
           h("strong", { text: "No combining model is installed" }), h("p", { text: combine.message }),
           h("div", { class: "actions" }, h("button", { type: "button", class: "btn", text: "Check again", onclick: () => { thingKey = null; update(); } }),
-            h("button", { type: "button", class: "btn btn-primary", text: "Carry on with one picture of the whole scene", onclick: () => post("/whole-scene") })))));
+            h("button", { type: "button", class: "btn btn-primary", text: "Carry on with one picture of the whole scene", onclick: () => post(`/api/projects/${pid}/things/whole-scene`) })))));
       } else if (t.status === "planned" || !allChosen) {
         const n = thingInfo ? thingInfo.picture_count : 0;
         kids.push(h("div", { class: "actions" }, thingInfo ? h("span", { class: "muted small", text: `${plural(n, "picture")} · about ${Logic.mins(thingInfo.estimate_seconds)}` }) : null,
-          t.status === "planned" ? h("button", { type: "button", class: "btn btn-primary", text: "Make pictures", onclick: () => post("/pictures") }) : null));
+          t.status === "planned" ? h("button", { type: "button", class: "btn btn-primary", text: "Make pictures", onclick: () => post(`/api/projects/${pid}/things/pictures`) }) : null));
       }
-      if (allChosen && t.status !== "scenes") kids.push(h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-primary", text: "Make scenes", onclick: () => post("/scenes") })));
+      if (allChosen && t.status !== "scenes") kids.push(h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-primary", text: "Make scenes", onclick: () => post(`/api/projects/${pid}/things/scenes`) })));
       return h("section", { class: "things-panel", "aria-label": "What the video needs" }, kids);
     }
     let thingInfo = null, thingKey = null;

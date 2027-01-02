@@ -872,15 +872,15 @@ every director call gets them: `must_show` (list of names: "Who or what must be 
 
 | Method | Path | What it does |
 | --- | --- | --- |
-| POST | `/api/projects/{id}/things/plan` | One director call (`things_plan`, strict `THINGS_SCHEMA`; offline: word rules) lists `p.things.items`: `{id, name, description, why, kind: person\|object\|place, by, approved_id}` and `p.things.scene`. One thing only → `status: "single"` (no list, no scenes). Everything in `must_show` is on the list, with the person's name for it. |
-| PATCH | `/api/projects/{id}/things` | `{things: [{id?, name, description, kind?}], scene?}`: rename, edit, remove or add. |
-| GET | `/api/projects/{id}/things/pictures` | `{picture_count, to_make, model_ids, estimate_seconds, combine}` before "Make pictures". |
-| POST | `/api/projects/{id}/things/pictures` | A picture of every thing without a choice, one per quick image model, each alone on a plain background, in `p.things.images` (each with `thing_id`). `{thing_id}`: try again for that thing only. Refused (409) when no combining model is installed. |
-| POST | `/api/projects/{id}/things/{tid}/photo` | `{reference_id}` of an uploaded photo: approved at once for that thing, replaces the earlier choice; no pictures are made for it. |
-| POST | `/api/projects/{id}/things/{tid}/approve` | `{candidate_id}` (null un-approves): one approved picture per thing. |
-| POST | `/api/projects/{id}/things/scenes` | When every thing is approved: `{count}` (default 2) scene pictures on the hero shot, made by the combining model from the approved pictures (`reference_image_ids`, `scene: true`). Approve them as images; clips start from them. |
-| POST | `/api/projects/{id}/things/whole-scene` | No combining model: carry on as before with one whole-scene prompt that describes every thing. |
-| POST | `/api/projects/{id}/things/skip` | Treat the idea as one thing. |
+| POST | `/api/projects/<id>/things/plan` | One director call (`things_plan`, strict `THINGS_SCHEMA`; offline: word rules) lists `p.things.items`: `{id, name, description, why, kind: person\|object\|place, by, approved_id}` and `p.things.scene`. One thing only → `status: "single"` (no list, no scenes). Everything in `must_show` is on the list, with the person's name for it. |
+| PATCH | `/api/projects/<id>/things` | `{things: [{id?, name, description, kind?}], scene?}`: rename, edit, remove or add. |
+| GET | `/api/projects/<id>/things/pictures` | `{picture_count, to_make, model_ids, estimate_seconds, combine}` before "Make pictures". |
+| POST | `/api/projects/<id>/things/pictures` | A picture of every thing without a choice, one per quick image model, each alone on a plain background, in `p.things.images` (each with `thing_id`). `{thing_id}`: try again for that thing only. Refused (409) when no combining model is installed. |
+| POST | `/api/projects/<id>/things/<tid>/photo` | `{reference_id}` of an uploaded photo: approved at once for that thing, replaces the earlier choice; no pictures are made for it. |
+| POST | `/api/projects/<id>/things/<tid>/approve` | `{candidate_id}` (null un-approves): one approved picture per thing. |
+| POST | `/api/projects/<id>/things/scenes` | When every thing is approved: `{count}` (default 2) scene pictures on the hero shot, made by the combining model from the approved pictures (`reference_image_ids`, `scene: true`). Approve them as images; clips start from them. |
+| POST | `/api/projects/<id>/things/whole-scene` | No combining model: carry on as before with one whole-scene prompt that describes every thing. |
+| POST | `/api/projects/<id>/things/skip` | Treat the idea as one thing. |
 | GET | `/api/combine` | `{available, model, models, message}`: the combining models (FLUX.2 klein 4B: 2 pictures; Qwen-Image-Edit-2511: 3, listed but not wired yet), with licence, size and the command. Nothing is downloaded. |
 
 Candidate routes (`/candidates/{cid}/reject`, `/changes`, `/retry`...) work on thing pictures too. Shots get

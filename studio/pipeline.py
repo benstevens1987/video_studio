@@ -2361,7 +2361,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                 s["things"] = shot_things(s.get("description") or "", items)
 
     # -- director cost estimate ----------------------------------------------------------------
-    ESTIMATE_STEPS = ("concepts", "images", "clips", "theme", "video", "rest")
+    ESTIMATE_STEPS = ("concepts", "things", "images", "clips", "theme", "video", "rest")
     ESTIMATE_LABELS = {"concepts": "Creative concepts", "things_plan": "What the video needs a picture of",
                        "plan_image_prompts": "Plan the look + image prompts",
                        "image_prompts": "Image prompts", "review": "Review the candidates (vision)",
@@ -2405,8 +2405,6 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         calls: list[tuple[str, int, int]] = []   # (action, count, images per call)
 
         def image_round(n_images: int, plan: bool) -> None:
-            if p is None or not (p.get("things") or {}).get("status"):
-                calls.append(("things_plan", 1, len(refs)))   # reading the idea (task 06f), once
             calls.append(("plan_image_prompts" if plan else "image_prompts", 1, len(refs)))
             if auto_review and n_images >= 2:
                 calls.append(("review", 1, min(REVIEW_IMAGES, n_images)))
@@ -2428,6 +2426,8 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             raise ProjectError("variations must be a number.")
         if step == "concepts":
             calls.append(("concepts", 1, len(refs)))
+        elif step == "things":   # reading the idea into the things it needs (task 06f): one call
+            calls.append(("things_plan", 1, len(refs)))
         elif step == "images":
             image_round(len(img_models) * variations, plan_needed)
         elif step == "clips":
