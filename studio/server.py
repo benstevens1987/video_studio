@@ -435,6 +435,26 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
                 body["models"] = [m for m in q["models"].split(",") if m]
             self._json(200, self._need_studio().clip_plan(pid, body))
 
+        # -- director cost: estimate before a round or a whole video, and the monthly budget ------
+        @route("GET", rf"/api/projects/{ID}/director/estimate")
+        def director_estimate(self, pid):
+            q = self._query()
+            body = {k: q[k] for k in ("step", "image_ids", "clips_per_image", "variations") if q.get(k)}
+            if q.get("models"):
+                body["models"] = [m for m in q["models"].split(",") if m]
+            self._json(200, self._need_studio().director_estimate(pid, body))
+
+        @route("POST", r"/api/director/estimate")
+        def director_estimate_new(self):
+            body = self._json_body() or {}
+            if not isinstance(body.get("brief") or {}, dict):
+                raise ProjectError("brief must be an object.")
+            self._json(200, self._need_studio().director_estimate(None, body))
+
+        @route("GET", r"/api/director/budget")
+        def director_budget(self):
+            self._json(200, self._need_studio().settings.budget_state())
+
         @route("POST", rf"/api/projects/{ID}/clips")
         def start_clips(self, pid):
             self._json(202, self._need_studio().start_clips(pid, self._json_body()))

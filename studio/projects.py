@@ -277,6 +277,32 @@ def upgrade_project(p: dict) -> dict:
     return p
 
 
+# The look of a video, kept on its concept: planned from the description before the first images
+# (stage "start"); the theme agreed after the first clips replaces it (stage "theme", task 04).
+LOOK_FIELDS = ("visual_style", "palette", "mood", "setting", "idea")
+LOOK_STAGES = ("start", "theme")
+MAX_LOOK_HISTORY = 20
+
+
+def apply_look(concept: dict, look: dict, stage: str = "start", source: str = "director",
+               model: str | None = None, note: str | None = None) -> dict:
+    """Make ``look`` the concept's look in force. The flat fields (visual_style, palette, mood,
+    setting, idea) that every prompt reads are set from it; ``concept["look"]`` records where it came
+    from; the look it replaces is kept in ``concept["look_history"]`` (oldest first)."""
+    if stage not in LOOK_STAGES:
+        raise ProjectError(f"stage must be one of: {', '.join(LOOK_STAGES)}.")
+    prev = concept.get("look")
+    if prev:
+        concept["look_history"] = (concept.get("look_history") or [])[-(MAX_LOOK_HISTORY - 1):] + [prev]
+    entry = {k: (list(look.get(k) or []) if k == "palette" else str(look.get(k) or "")) for k in LOOK_FIELDS}
+    entry.update({"stage": stage, "source": source, "model": model, "note": note, "at": now(),
+                  "version": (prev or {}).get("version", 0) + 1})
+    concept["look"] = entry
+    for k in LOOK_FIELDS:
+        concept[k] = entry[k]
+    return entry
+
+
 def new_shot(index: int, description: str = "", camera: str = "") -> dict:
     return {"id": new_id(), "index": index, "description": description, "camera": camera,
             "image_prompts": {}, "video_prompts": {}, "images": [], "videos": [],

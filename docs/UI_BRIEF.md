@@ -50,7 +50,7 @@ App shell: collapsible **left sidebar** (Projects, Queue with live count badge, 
 Settings, theme toggle) and a **top status bar** showing: ComfyUI status (green "Connected ·
 Apple M1 Max" / amber "Demo mode" / red "ComfyUI offline"), director status ("Claude · claude-opus-5"
 or "Offline director"), queue chip ("3 jobs · ~14 min"; click opens the queue), and director spend
-this month vs `monthly_budget_usd`.
+this month vs `monthly_budget_usd` (`settings.director_budget`, see 3c).
 
 ### 1. First-run / setup checklist
 If `/api/health` shows ComfyUI offline or no models installed or no director key, show a friendly
@@ -133,6 +133,36 @@ Never keep waiting steps in the browser.
   for each failed image; "Try again" sends `POST …/clips {image_ids: [that id]}`. A round whose every
   image failed has `status: "failed"`. Sending the same `image_ids` again while their clips are on the
   way makes no duplicates.
+  A `last_error` with `action: "video_prompts"` and an `image_id` that is on any round's failures
+  (shown, dismissed or on a cancelled round) or waiting for the director again belongs to that round:
+  never show it a second time as the general notice (`Logic.errorOnClipRound` in `app.js`).
+
+### 3c. The planned look, the director's cost and the monthly limit (tasks 09 and 10)
+The data is ready; the current screens only show the look (one muted line on the images screen).
+Details in `docs/API.md` ("Look", "Director cost").
+- **The look**: before a new video's first images the director plans its look from the description
+  (style, palette, mood, setting, idea) in the same call as the image prompts; whatever the person
+  already filled in on the concept is kept and the director only fills the gaps. Read it from the chosen
+  concept: `visual_style`, `palette`, `mood`, `setting`, `idea`, with `look.stage` (`start` = first
+  plan, `theme` = agreed after the clips, task 04) and `look.source`. While it is being planned,
+  `busy.message` is "Planning the look and writing image prompts". The images screen shows
+  "The look: <style> · <mood> · palette: … · <setting>." (`Logic.lookSummary`); a palette of colour
+  names or hex values could become swatches.
+- **Estimate before starting** (task 09): `GET /api/projects/<id>/director/estimate?step=images|clips|video`
+  (or `POST /api/director/estimate {step, brief}` before the video exists). Show `message`, or
+  `cost_usd` as "about $0.17" with `total_calls`; `calls[]` has a `label`, `count` and `cost_usd` per
+  kind of call for a "what's included" list. `provider: "offline"` costs nothing. `priced: false` means
+  the chosen model has no known price (`cost_usd: null`): say so, don't show $0. Refetch when the models,
+  variations or approvals change.
+- **Monthly limit** (task 10): `GET /api/director/budget` or `settings.director_budget`: `spent_usd` of
+  `monthly_budget_usd` this `month`, `remaining_usd` (null = no limit), `in_progress_usd`. An estimate's
+  `budget.fits: false` means starting would be stopped: say it in plain words before the person
+  clicks. Show the typical `cost_usd` as the estimate; each call is held at the most it can cost
+  (`max_call_cost_usd`), so a step can be stopped while the typical total would still fit. When a call is stopped, `last_error.reason` is `"budget"` and `last_error.message` already
+  says what happened and what to do (raise the budget in Settings, use the offline director, or wait for
+  next month); offer a link to Settings instead of "Try again" until the budget is raised. Settings:
+  `monthly_budget_usd` input (0 = no limit) and a meter; `director_model_priced: false` warns that the
+  model can't be estimated or kept to a budget.
 
 ### 4. Project workspace (`#/p/<id>/<step>`)
 Header: editable project name, the **stepper** (Brief · Concept · Hero image · Motion · Finish)
@@ -230,8 +260,8 @@ running the Wan 14B model.
 ### 7. Settings (`#/settings`)
 Sections: **ComfyUI** (URL with "Test connection" using `/api/health`, device and memory info,
 **Demo mode** toggle explaining placeholder outputs), **Director** (provider auto/Claude/offline,
-model select with `claude-opus-5` (best), `claude-sonnet-5` (cheaper), `claude-haiku-4-5`
-(cheapest), effort select, API key password field with "Saved (…abcd)" state and a Replace
+model select with `claude-opus-5` (default), `claude-opus-5-6` (newest Opus, cheaper),
+`claude-sonnet-5-6` (cheaper), `claude-haiku-5-5` (cheapest) and the others in `PRICING`, effort select, API key password field with "Saved (…abcd)" state and a Replace
 button, spend this month vs budget meter, budget input), **Generation defaults** (clip length,
 variations, concepts count, auto-review toggle, free memory between stages
 toggle), **Appearance** (theme). Save each setting optimistically with a subtle "Saved" tick.

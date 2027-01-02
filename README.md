@@ -204,8 +204,17 @@ with `"family": "sdxl"`).
 
 Default: `claude-opus-5` at `high` effort, with adaptive thinking, structured JSON outputs
 and server-side refusal fallbacks. Switch to `claude-sonnet-5` for cheaper runs, or `offline`
-for free template prompts. Spend is tracked per project and in total (Settings shows it
-against a monthly budget). Auto-review after each round can be turned off to save a call.
+for free template prompts. Before a new video's first images the director plans its look
+(style, palette, mood, setting, idea) in the same call as the image prompts, so planning costs
+no extra call. Spend is tracked per project and per month; `monthly_budget_usd` (default $20,
+0 = no limit) is a real limit: before each call the studio holds the most it can cost (its
+input plus the 16000-token answer cap), and a call that could go over the budget is stopped
+before it is sent. What the person already chose for the look (palette, mood…) is kept; the
+director only fills the gaps.
+`GET /api/projects/<id>/director/estimate` says what a round or the whole video should cost
+first. Prices come from Anthropic's pricing page (`PRICING` in `studio/director.py`); a model
+not listed there is never priced as another one. Auto-review after each round can be turned off
+to save a call.
 
 ## Run without the scripts
 

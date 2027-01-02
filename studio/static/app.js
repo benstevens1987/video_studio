@@ -116,6 +116,31 @@
       return img ? { t: "clips", image: img.id } : null;
     }
 
+    // The director's last error belongs to a clip round's image: its notice is the round's own (shown,
+    // dismissed or retried there), so it must never come back as the general notice. Compared with
+    // every failure on every round, not only the ones still shown, and with images waiting for the
+    // director again (a retry while the director was busy clears the round's failure first).
+    function errorOnClipRound(p, waitingImageIds = []) {
+      const err = p && p.last_error;
+      if (!err || !err.image_id || err.action !== "video_prompts") return false;
+      const rounds = [...((p.exploration && p.exploration.clip_rounds) || []), ...(p.clip_rounds || [])];
+      if (rounds.some((r) => (r.failed_images || []).some((f) => f.image_id === err.image_id)
+        || (r.failures && r.failures[err.image_id]))) return true;
+      const waiting = new Set([...waitingImageIds,
+        ...((p.pending || []).filter((x) => x.t === "clips").map((x) => x.image_id))]);
+      return waiting.has(err.image_id);
+    }
+
+    // The look the director planned for the chosen concept, in one short line (null when there is none).
+    function lookSummary(p) {
+      const c = p && (p.concepts || []).find((x) => x.id === p.concept_id);
+      if (!c || !c.look) return null;
+      const clean = (v) => String(v || "").replace(/\s+/g, " ").trim().replace(/[.;]+$/, "");
+      const palette = (Array.isArray(c.palette) ? c.palette : []).map(clean).filter(Boolean).join(", ");
+      const parts = [clean(c.visual_style), clean(c.mood), palette && `palette: ${palette}`, clean(c.setting)].filter(Boolean);
+      return parts.length ? parts.join(" · ") : null;
+    }
+
     // "Cancel clips": drop waiting clip work, cancel the active clips, and keep watching so clips a
     // planning request already in progress adds afterwards are cancelled too.
     function planCancelClips(p, steps) {
@@ -294,7 +319,7 @@
     return {
       clipsMadeFrom, rejectImageWarning, sourceImageToSelect, pickFailure, pickBlocked, clipToReconcile,
       needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
-      planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
+      errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
       notifyStep, shouldFetch, watchAfterCancel, imagesNeedingClips, bootstrapStep, runBootstrap,
       nameFrom, newProjectBody, plainError,
     };
@@ -1754,6 +1779,8 @@
         parts.push(h("span", { class: "status-line" }, `Your Mac makes one image at a time. ${timeLeft(q.lastFinish || active.reduce((s, c) => s + modelEta(c.model_id), 0))}.${waitBehind}`));
       }
       if (pendingFeedback) parts.push(h("span", { class: "status-line muted" }, `${plural(pendingFeedback, "change")} waiting for the director.`));
+      const look = Logic.lookSummary(p);
+      if (look) parts.push(h("span", { class: "status-line muted" }, `The look: ${look}.`));
       sub.textContent = doneImgs.length ? "Approve one or more to try in motion." : "Images appear here as each model finishes.";
       const statusKids = [];
       const errorShown = isErrorFresh(p);
@@ -1971,8 +1998,8 @@
             .then((fresh) => { state.project = fresh; update(); }).catch(toastError);
         }, () => dismissRoundFailure(pid, f)));
       }
-      const shownFailure = p.last_error && failedImages.some((f) => f.image_id === p.last_error.image_id);
-      if (!shownFailure && isErrorFresh(p)) {
+      const waitingAgain = Steps.list(pid).filter((x) => x.t === "clips").map((x) => x.image);
+      if (!Logic.errorOnClipRound(p, waitingAgain) && isErrorFresh(p)) {
         kids.push(errorNotice(p.last_error.message, p.last_error.action === "video_prompts" ? () => {
           dismissError(p);
           // Retry the round for the image it was for, not whichever image is chosen now.
