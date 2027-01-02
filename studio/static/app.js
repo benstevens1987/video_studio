@@ -81,7 +81,48 @@
       if (!p.concept_id && (p.concepts || []).length > 1) return "choose";
       if (p.busy) return "wait";
       if (!force && (failure || setupError(p))) return "blocked";
+      // Concept and shot ready: the person ticks the image models first (never started by itself).
+      if (!force && p.concept_id && firstShot(p) && (p.concepts || []).some((c) => c.id === p.concept_id)) return "models";
       return "start";
+    }
+
+    // The chooser's footer: of the ticked models, the quick ones run now and the stronger ones wait for
+    // "Try the stronger model"; only stronger ones ticked: they run now (the server's first_round).
+    function chooserPlan(choices, ticked) {
+      const on = new Set(ticked || []);
+      const quick = ((choices && choices.quick) || []).filter((r) => on.has(r.id));
+      const heavy = ((choices && choices.heavy) || []).filter((r) => on.has(r.id));
+      const now = quick.length ? quick : heavy;
+      const n = (choices && choices.variations) || 1;
+      const seconds = now.reduce((t, r) => t + (r.eta_seconds || 0), 0) * n;
+      return { model_ids: now.map((r) => r.id), later: quick.length ? heavy.length : 0, image_count: now.length * n,
+        estimate_seconds: seconds, heavy_only: !quick.length && heavy.length > 0, timed: now.every((r) => r.timed) };
+    }
+    // "About 2 min per image · Not timed on this Mac yet"
+    function perImageText(r) {
+      if (!r) return "";
+      return `About ${mins(r.eta_seconds)} per image` + (r.timed ? " · Measured on this Mac" : " · Not timed on this Mac yet");
+    }
+    // Which notice goes above the images after a round (GET /images/plan): fixes (B: the review found no
+    // picture good enough), stronger (C: nothing approved), busy (stronger images on their way), add (no
+    // stronger model installed: what to add) or null. Never B and C together, never started by itself.
+    function imageOffer(plan) {
+      if (!plan || plan.stage === "choose") return null;
+      const st = plan.stronger || {};
+      if (st.state === "busy") return { kind: "busy", stronger: st };
+      if (plan.stage !== "done" || plan.approved > 0 || !plan.finished) return null;
+      const v = plan.verdict;
+      if (v && !v.good_enough && plan.fixes) return { kind: "fixes", flaw: v.flaw || "", fixes: plan.fixes, stronger: st };
+      if (st.state === "offer") return { kind: "stronger", stronger: st };
+      if (st.state === "add") return { kind: "add", stronger: st };
+      return null;
+    }
+    // "About 5 min per image, 20 min in total" (+ "not timed on this Mac yet").
+    function strongerLine(st) {
+      const m = st && st.model;
+      if (!m) return "";
+      const total = st.image_count > 1 ? `, ${mins(st.estimate_seconds)} in total` : "";
+      return `About ${mins(m.eta_seconds)} per image${total}` + (m.timed ? "" : " (not timed on this Mac yet)");
     }
 
     // Which concept to use when starting: the one asked for, the only one there is, a new one made from
@@ -245,7 +286,9 @@
     // fresh project. Each kind of request is sent at most once, so this always ends. `stuck` is set
     // when the project would still start by itself afterwards (nothing was sent, or what was sent
     // didn't start anything): the caller records it so the start isn't retried until asked.
-    async function runBootstrap(p, { conceptId = null, send }) {
+    // `models`: the ticked image models (sent with remember), or null to stop before the images so the
+    // person chooses them first; left out, the server uses the remembered choice.
+    async function runBootstrap(p, { conceptId = null, send, models } = {}) {
       let cur = p;
       const sent = new Set();
       let none = null;
@@ -254,6 +297,7 @@
         const kind = step.custom ? "custom" : step.select ? "select" : step.images ? "images" : null;
         if (!kind) { none = step.none || null; break; }
         if (sent.has(kind)) break; // the same request again would change nothing
+        if (kind === "images" && models === null) break;   // the chooser comes first
         sent.add(kind);
         if (step.custom) {
           const before = (cur.concepts || []).map((c) => c.id);
@@ -266,10 +310,11 @@
         } else if (step.select) {
           cur = await send("POST", `/api/projects/${cur.id}/concepts/${step.select}/select`);
         } else {
-          cur = await send("POST", `/api/projects/${cur.id}/shots/${step.images}/images`, {});
+          cur = await send("POST", `/api/projects/${cur.id}/shots/${step.images}/images`,
+            models ? { models: [...models], remember: true } : {});
         }
       }
-      const stuck = setupAction(cur) === "start"
+      const stuck = setupAction(cur, { force: models !== null }) === "start"
         ? (none && !sent.size ? none : "The images didn't start. Try again.") : null;
       return { p: cur, sent: [...sent], stuck };
     }
@@ -423,7 +468,7 @@
       needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
       errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
       notifyStep, shouldFetch, watchAfterCancel, imagesNeedingClips, bootstrapStep, runBootstrap,
-      nameFrom, newProjectBody, plainError,
+      nameFrom, newProjectBody, plainError, chooserPlan, perImageText, imageOffer, strongerLine, mins,
     };
   })();
   if (typeof document === "undefined") {
