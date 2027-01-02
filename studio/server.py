@@ -462,6 +462,47 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def stronger_images(self, pid):
             self._json(202, self._need_studio().stronger_images(pid, self._json_body()))
 
+        # -- the things an idea needs, then scenes (task 06f) ---------------------------------------------
+        @route("POST", rf"/api/projects/{ID}/things/plan")
+        def plan_things(self, pid):
+            self._json(202, self._need_studio().plan_things(pid))
+
+        @route("PATCH", rf"/api/projects/{ID}/things")
+        def update_things(self, pid):
+            self._json(200, self._need_studio().update_things(pid, self._json_body()))
+
+        @route("GET", rf"/api/projects/{ID}/things/pictures")
+        def thing_plan(self, pid):
+            self._json(200, self._need_studio().thing_plan(pid))
+
+        @route("POST", rf"/api/projects/{ID}/things/pictures")
+        def thing_pictures(self, pid):
+            self._json(202, self._need_studio().start_thing_pictures(pid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/things/{ID}/photo")
+        def thing_photo(self, pid, tid):
+            self._json(201, self._need_studio().thing_photo(pid, tid, self._json_body().get("reference_id", "")))
+
+        @route("POST", rf"/api/projects/{ID}/things/{ID}/approve")
+        def approve_thing(self, pid, tid):
+            self._json(200, self._need_studio().approve_thing(pid, tid, self._json_body().get("candidate_id")))
+
+        @route("POST", rf"/api/projects/{ID}/things/scenes")
+        def thing_scenes(self, pid):
+            self._json(202, self._need_studio().start_scenes(pid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/things/whole-scene")
+        def whole_scene(self, pid):
+            self._json(200, self._need_studio().whole_scene(pid))
+
+        @route("POST", rf"/api/projects/{ID}/things/skip")
+        def skip_things(self, pid):
+            self._json(200, self._need_studio().skip_things(pid))
+
+        @route("GET", "/api/combine")
+        def combine_status(self):
+            self._json(200, self._need_studio().combine_status())
+
         @route("GET", rf"/api/projects/{ID}/clips/plan")
         def clip_plan(self, pid):
             q = self._query()

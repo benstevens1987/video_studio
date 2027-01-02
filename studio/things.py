@@ -1,0 +1,278 @@
+"""Every picture an idea needs, then combined into scenes (task 06f).
+
+"I want an advert showing someone drinking a bottle of beer": the director lists the things the video
+needs (the drinker, the bottle, perhaps the bar), the app makes a picture of each thing alone on a
+plain background (or the person uploads their own), and once each thing has an approved picture a
+combining model puts them together into scene pictures: the person drinking from that bottle. The
+approved pictures are kept with the theme and given to every later shot of the whole-video build that
+shows that thing, so the same person and the same bottle appear throughout.
+
+``p["things"]``::
+
+    {"status": "planning" | "planned" | "single" | "whole_scene",
+     "items": [{"id", "name", "description", "why", "kind": person|object|place, "by": director|person,
+                "approved_id": candidate id | None}],
+     "scene": "the person drinking from the bottle at the bar",
+     "images": [candidates, each with "thing_id"],  "videos": [],
+     "source": "offline" | "claude_cli" | ...}
+
+``status`` "single": the idea needs one thing only (a red fox exploring a snowy town): no list and no
+scene step, the images screen works as before. "whole_scene": no combining model is installed and the
+person carried on as before, with one whole-scene prompt that describes every thing.
+
+Combining models (``COMBINERS``), checked on 2 January 2027 from the publishers' model cards and the
+ComfyUI docs (no weights were downloaded and combining was not tried on the Mac):
+
+* FLUX.2 klein 4B (Black Forest Labs, Apache 2.0: commercial use allowed, no country limits, so UK use
+  is fine). bf16 files 7.75 + 8.04 + 0.34 GB, already in models.py (task 06c); runs on PyTorch MPS in
+  bf16/fp16 (fp8 doesn't run on the Mac). The ComfyUI template image_flux2_klein_image_edit_4b_distilled
+  takes two pictures (one ReferenceLatent each), so it combines 2 things.
+* Qwen-Image-Edit-2511 (Qwen, Apache 2.0: commercial and UK use allowed). Template
+  image_qwen_image_edit_2511, node TextEncodeQwenImageEditPlus: up to 3 pictures. bf16 is about 40.9 GB
+  (too big for most Macs), fp8 about 20.4 GB (doesn't run on MPS); the GGUF Q8_0 (about 21.8 GB, with
+  the 16.6 GB Qwen2.5-VL 7B text encoder and the 0.25 GB VAE) is the Mac route, as for Qwen-Image-2512.
+  An int8-convrot file of it isn't published, so that kind couldn't be checked. It is listed as the
+  stronger option but not wired in yet: its workflow isn't in workflows.py.
+
+More things than a combining model takes: places are left to the words first (the scene prompt
+describes the bar), then any further things are described in words too (``combine_split``).
+"""
+from __future__ import annotations
+
+import re
+
+from . import ideas
+from .projects import ProjectError, new_candidate, new_id
+
+MAX_THINGS = 6
+KINDS = ("person", "object", "place")
+# Each thing alone and whole, so the combining model can see all of it.
+ALONE = ("shown alone and whole, centred, nothing cut off, on a plain even light grey studio background, "
+         "soft even light, no other objects, no text")
+ADULT = "a clearly adult person (over 25)"
+PLAIN_LABEL = "with an invented plain label (no real brand or logo)"
+
+COMBINERS = [
+    {"id": "flux2_klein_4b", "name": "FLUX.2 klein 4B", "pictures": 2, "quick": True, "wired": True,
+     "license": "Apache 2.0: commercial use allowed, including in the UK",
+     "template": "image_flux2_klein_image_edit_4b_distilled", "mac": "bf16 runs on PyTorch MPS; fp8 doesn't",
+     "size_gb": 16.13, "command": "python3 -m studio.server --download flux2_klein_4b"},
+    {"id": "qwen_image_edit_2511", "name": "Qwen-Image-Edit-2511", "pictures": 3, "quick": False, "wired": False,
+     "license": "Apache 2.0: commercial use allowed, including in the UK",
+     "template": "image_qwen_image_edit_2511", "node": "TextEncodeQwenImageEditPlus",
+     "mac": "GGUF Q8_0 is the Mac route (fp8 doesn't run on MPS; bf16 is 40.9 GB); not tried",
+     "size_gb": 38.65, "url": "https://docs.comfy.org/tutorials/image/qwen/qwen-image-edit-2511"},
+]
+
+# Objects worth a picture of their own: "a bottle of beer", "a can of cola", "the red trainers".
+_CONTAINER = re.compile(r"\b(?:an?|the|one|his|her|their|some)?\s*((?:\w+\s)?(?:bottle|can|glass|cup|mug|pint|jar|box|"
+                        r"bag|pack|packet|tin|tub|bar|slice|bowl|plate)s?\s+of\s+(?:\w+\s)?\w+)", re.I)
+_OBJECT = re.compile(r"\b(?:an?|the|one|his|her|their)\s+((?:[a-z]+\s)?(?:burger|pizza|car|bike|bicycle|phone|watch|"
+                     r"trainers|sneakers|shoes|handbag|bag|perfume|lipstick|laptop|headphones|guitar|camera|"
+                     r"sandwich|cake|ice cream|coffee|tea|beer|wine|drink|bottle|umbrella|hat|jacket|dress))\b", re.I)
+_BRANDY = re.compile(r"\b(alcohol|beer|lager|ale|wine|whisky|whiskey|vodka|gin|rum|cider|cocktail|champagne|"
+                     r"gambling|casino|betting|poker|cigarettes?|vape|vaping)\b", re.I)
+_SOLO_SCENE = re.compile(r"\b(exploring|walking|running|flying|sleeping|playing|swimming)\b", re.I)
+
+
+def _clean(v, n: int = 300) -> str:
+    return " ".join(str(v or "").split())[:n]
+
+
+def must_show_list(brief: dict) -> list[str]:
+    v = (brief or {}).get("must_show") or []
+    if isinstance(v, str):
+        v = [x for x in re.split(r"[,\n;]", v)]
+    return [_clean(x, 120) for x in v if _clean(x)][:MAX_THINGS]
+
+
+def guess_kind(name: str) -> str:
+    text = name or ""
+    if ideas._PEOPLE.search(text):
+        return "person"
+    if re.search(r"\b(bar|pub|kitchen|street|town|city|beach|room|office|park|forest|shop|cafe|café|studio|"
+                 r"garden|stadium|field|mountain|restaurant|house|home|club|market)\b", text, re.I):
+        return "place"
+    return "object"
+
+
+def mature(brief: dict) -> bool:
+    """Alcohol, gambling or similar: people shown must be clearly adults."""
+    b = brief or {}
+    return bool(_BRANDY.search(" ".join(str(b.get(k) or "") for k in ("description", "product", "what_happens"))
+                               + " " + " ".join(must_show_list(b))))
+
+
+def _same(a: str, b: str) -> bool:
+    """Two names of one thing: they share a main word ("bottle")."""
+    words = lambda t: {w for w in re.findall(r"[a-z]{4,}", t.lower()) if w not in ("with", "that", "this")}  # noqa: E731
+    return bool(words(a) & words(b))
+
+
+def _item(name, description="", why="", kind=None, by="director") -> dict:
+    name = _clean(name, 80)
+    kind = kind if kind in KINDS else guess_kind(name)
+    return {"id": new_id(), "name": name, "description": _clean(description) or name, "why": _clean(why, 200),
+            "kind": kind, "by": by, "approved_id": None}
+
+
+def _brand_words(brief: dict) -> str:
+    brand = ((brief or {}).get("brand") or {}).get("name") or ""
+    return brand
+
+
+def offline_plan(brief: dict) -> dict:
+    """Simple word rules: a person who does something with an object, the product, the setting the person
+    typed, and everything they named. Falls back to one thing when unsure."""
+    b = brief or {}
+    desc = " ".join(_clean(b.get(k), 600) for k in ("description", "what_happens") if b.get(k))
+    items: list[dict] = []
+    seen = set()
+
+    def add(name, description="", why="", kind=None, by="director"):
+        key = _clean(name).lower()
+        if not key or key in seen or len(items) >= MAX_THINGS:
+            return
+        # "bottle of beer", "beer" and "Kestrel Lager bottle" are the same thing
+        if any(key in s or s in key or _same(key, s) for s in seen):
+            return
+        seen.add(key)
+        items.append(_item(name, description, why, kind, by))
+    for n in must_show_list(b):
+        add(n, n, "You asked for it to be shown.", by="person")
+    action = ideas.person_action(desc)
+    if ideas._PEOPLE.search(desc) or action:
+        who = {"drink": "The drinker", "eat": "The eater"}.get(action or "", "The person")
+        add(who, "an adult in their late twenties, casual clothes, natural look",
+            "They appear in most shots, so they must look the same.", "person")
+    product = _clean(b.get("product"), 120)
+    if product:
+        add(product, product + (f" by {_brand_words(b)}" if _brand_words(b) else f", {PLAIN_LABEL}"),
+            "The product must look right in every shot.", "object")
+    for rx in (_CONTAINER, _OBJECT):
+        for m in rx.finditer(desc):
+            name = _clean(m.group(1))
+            if name and not ideas._PEOPLE.search(name) and guess_kind(name) != "place":
+                add(name[:1].upper() + name[1:], name + f", {PLAIN_LABEL}" if not _brand_words(b) else name,
+                    "It is what the video is about.", "object")
+                break
+    setting = _clean(b.get("setting"), 160)
+    if setting and len(items) >= 2:
+        add(setting[:1].upper() + setting[1:], setting, "Where it happens; keeps the place the same.", "place")
+    if len(items) < 2:
+        # One thing (a red fox exploring a snowy town): no list and no scene step.
+        only = items[0] if items else _item(_clean(b.get("description"), 60) or "The scene", desc, "", "object")
+        return {"things": [only], "single": True, "scene": desc or only["description"]}
+    names = " and ".join(x["name"].lower() for x in items if x["kind"] != "place")
+    place = next((x["description"] for x in items if x["kind"] == "place"), setting)
+    scene = f"{desc.rstrip('.')}" + (f", in {place}" if place and place.lower() not in desc.lower() else "")
+    return {"things": items, "single": False, "scene": scene or names}
+
+
+def merge_person_words(plan: dict, brief: dict) -> dict:
+    """The person's own words always win: everything they named is on the list, with their name for it."""
+    items = list(plan.get("things") or [])
+    for n in must_show_list(brief):
+        low = n.lower()
+        hit = next((x for x in items if low in x["name"].lower() or x["name"].lower() in low
+                    or _same(low, x["name"])), None)
+        if hit:
+            hit["name"], hit["by"] = n, "person"
+        else:
+            items.insert(0, _item(n, n, "You asked for it to be shown.", by="person"))
+    items = items[:MAX_THINGS]
+    single = len(items) < 2
+    return {**plan, "things": items, "single": single}
+
+
+def clean_plan(res: dict, brief: dict) -> dict:
+    """A director's answer (PLAN_SCHEMA), made safe; falls back to the offline rules when it is empty."""
+    things = []
+    for x in (res or {}).get("things") or []:
+        if isinstance(x, dict) and _clean(x.get("name")):
+            t = _item(x.get("name"), x.get("description"), x.get("why"), x.get("kind"))
+            things.append(t)
+    if not things:
+        return offline_plan(brief)
+    plan = {"things": things[:MAX_THINGS], "scene": _clean((res or {}).get("scene"), 600) or _clean(brief.get("description"), 600)}
+    return merge_person_words(plan, brief)
+
+
+def thing_prompt(t: dict, brief: dict) -> str:
+    """The picture of one thing alone, in the look of the video."""
+    look = ", ".join(x for x in (_clean(brief.get("style_notes"), 160), _clean(brief.get("tone"), 80)) if x)
+    desc = t["description"] or t["name"]
+    if t["kind"] == "person":
+        desc = f"{desc}; {ADULT}" if mature(brief) or "adult" not in desc.lower() else desc
+        return f"Full-length photo of {desc}, standing, facing the camera, {ALONE}" + (f". Style: {look}" if look else "")
+    if t["kind"] == "place":
+        return f"Empty establishing photo of {desc}, no people, even light" + (f". Style: {look}" if look else "")
+    brand = _brand_words(brief)
+    label = "" if brand and brand.lower() in desc.lower() else ("" if "label" in desc.lower() else f", {PLAIN_LABEL}")
+    return f"Product photo of {desc}{label}, {ALONE}" + (f". Style: {look}" if look else "")
+
+
+THING_NEGATIVE = "cropped, cut off, busy background, several objects, text, watermark, logo, child, teenager"
+
+
+def combine_split(items: list[dict], limit: int) -> tuple[list[dict], list[dict]]:
+    """Which things go in as pictures and which are left to the words: places first, then the rest."""
+    ordered = [t for t in items if t["kind"] != "place"] + [t for t in items if t["kind"] == "place"]
+    return ordered[:limit], ordered[limit:]
+
+
+def scene_prompt(plan: dict, pictured: list[dict], worded: list[dict], brief: dict) -> str:
+    refs = "; ".join(f"picture {i + 1} is {t['name'].lower()} ({t['description']})" for i, t in enumerate(pictured))
+    words = "; ".join(f"{t['name'].lower()}: {t['description']}" for t in worded)
+    adult = " Every person is a clearly adult person." if mature(brief) else ""
+    return (f"{plan.get('scene') or brief.get('description')}. Use the reference pictures exactly: {refs}. Keep each "
+            f"one's face, clothes, label and shape the same." + (f" Also in the scene: {words}." if words else "")
+            + adult + (f" Style: {brief['style_notes']}." if brief.get("style_notes") else ""))
+
+
+def whole_scene_prompt(plan: dict, brief: dict) -> str:
+    """No combining model: one whole-scene prompt that describes every thing (as before 06f)."""
+    all_ = "; ".join(f"{t['name'].lower()}: {t['description']}" for t in plan.get("items") or [])
+    return f"{plan.get('scene') or brief.get('description')}. In the scene: {all_}."
+
+
+def shot_things(shot_description: str, items: list[dict]) -> list[str]:
+    """Which things a shot of the build shows, from its words: every thing whose name (a word of it) is in
+    the description; a shot that names none shows the people and objects (not the place)."""
+    text = (shot_description or "").lower()
+    hits = []
+    for t in items:
+        words = [w for w in re.findall(r"[a-z]{4,}", t["name"].lower()) if w not in ("the", "with")]
+        if t["name"].lower() in text or any(re.search(rf"\b{re.escape(w)}", text) for w in words):
+            hits.append(t["id"])
+    return hits or [t["id"] for t in items if t["kind"] != "place"]
+
+
+def clean_items(data, old: list[dict]) -> list[dict]:
+    """The person's edit of the list: rename, edit, remove or add. Keeps ids, pictures and approvals of
+    the things that stay."""
+    if not isinstance(data, list):
+        raise ProjectError("things must be a list.")
+    by_id = {t["id"]: t for t in old}
+    out = []
+    for x in data[:MAX_THINGS]:
+        if not isinstance(x, dict):
+            raise ProjectError("Each thing must be an object with a name.")
+        name = _clean(x.get("name"), 80)
+        if not name:
+            continue
+        t = dict(by_id.get(x.get("id")) or _item(name, by="person"))
+        changed = name != t["name"] or (_clean(x.get("description")) and _clean(x.get("description")) != t["description"])
+        t["name"] = name
+        if "description" in x:
+            t["description"] = _clean(x.get("description")) or name
+        if x.get("kind") in KINDS:
+            t["kind"] = x["kind"]
+        if changed:
+            t["by"] = "person"
+        out.append(t)
+    return out
+
+
+def new_thing_candidate(t: dict, model_id: str, brief: dict) -> dict:
+    return new_candidate("image", model_id, thing_prompt(t, brief), THING_NEGATIVE, thing_id=t["id"])

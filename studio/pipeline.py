@@ -32,6 +32,8 @@ from .projects import (ACTIVE, END_CARD_SECONDS, LOOK_FIELDS, end_card_choice, T
                        now, theme_approved, theme_status, wants_end_card)
 from .build import BuildMixin
 from .image_rounds import ImageRoundsMixin
+from .thing_rounds import ThingsMixin
+from .things import shot_things
 from .references import ReferenceStore
 from .settings import Settings
 
@@ -122,7 +124,7 @@ def missing_message(model: dict, missing: list[dict]) -> str:
             + " (or map a file you already have with the file_overrides setting).")
 
 
-class Studio(BuildMixin, ImageRoundsMixin):
+class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
     def __init__(self, data_dir, refs: ReferenceStore | None = None, backend=None, director=None,
                  start_worker: bool = True):
         self.data_dir = Path(data_dir)
@@ -1021,6 +1023,14 @@ class Studio(BuildMixin, ImageRoundsMixin):
                     s[k] = str(data[k] or "")
             if "description" in data:
                 s["description_by"] = "person"     # the person's own words from now on
+            if "things" in data:   # which of the video's things this shot shows (task 06f); None = from its words
+                if data["things"] is None:
+                    s.pop("things", None)
+                else:
+                    known = {x["id"] for x in ((p.get("things") or {}).get("items") or [])}
+                    if not isinstance(data["things"], list) or any(i not in known for i in data["things"]):
+                        raise ProjectError("things must be a list of the video's thing ids.")
+                    s["things"] = list(dict.fromkeys(data["things"]))
             if "index" in data:  # reorder
                 p["shots"].remove(s)
                 p["shots"].insert(to, s)
@@ -1388,7 +1398,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
                 seed = c["seed"] if keep_seed and i == 0 else (
                     int(payload["seed"]) if isinstance(payload.get("seed"), int) and i == 0 else None)
                 keep = ("init_reference_id", "init_image_id", "denoise", "motion_intensity", "source_image_id",
-                        "quality")
+                        "quality", "thing_id", "reference_image_ids", "scene")
                 if not payload.get("feedback"):
                     keep += ("motion_summary", "take", "params")   # the same take again (e.g. after a failure)
                 extra = {k: c.get(k) for k in keep if c.get(k) is not None}
@@ -2344,12 +2354,16 @@ class Studio(BuildMixin, ImageRoundsMixin):
             else:
                 added.append(new_shot(0, x["description"], x["camera"]))
         p["shots"] = [s for s in shots if id(s) in keep or s["images"] or s["videos"]] + added
+        items = ThingsMixin.approved_things(p)
         for i, s in enumerate(p["shots"]):
             s["index"] = i
+            if items and "things" not in s:   # which things each shot shows (the person can change it)
+                s["things"] = shot_things(s.get("description") or "", items)
 
     # -- director cost estimate ----------------------------------------------------------------
     ESTIMATE_STEPS = ("concepts", "images", "clips", "theme", "video", "rest")
-    ESTIMATE_LABELS = {"concepts": "Creative concepts", "plan_image_prompts": "Plan the look + image prompts",
+    ESTIMATE_LABELS = {"concepts": "Creative concepts", "things_plan": "What the video needs a picture of",
+                       "plan_image_prompts": "Plan the look + image prompts",
                        "image_prompts": "Image prompts", "review": "Review the candidates (vision)",
                        "video_prompts": "Motion prompts per image (vision)", "refine": "Rework a prompt",
                        "ad_copy": "Titles, caption and narration",
@@ -2391,6 +2405,8 @@ class Studio(BuildMixin, ImageRoundsMixin):
         calls: list[tuple[str, int, int]] = []   # (action, count, images per call)
 
         def image_round(n_images: int, plan: bool) -> None:
+            if p is None or not (p.get("things") or {}).get("status"):
+                calls.append(("things_plan", 1, len(refs)))   # reading the idea (task 06f), once
             calls.append(("plan_image_prompts" if plan else "image_prompts", 1, len(refs)))
             if auto_review and n_images >= 2:
                 calls.append(("review", 1, min(REVIEW_IMAGES, n_images)))
@@ -2731,6 +2747,13 @@ class Studio(BuildMixin, ImageRoundsMixin):
             if c.get("init_image_id"):
                 _, src = find_candidate(p, c["init_image_id"])
                 init_file = self.projects.asset_path(pid, src["file"]) if src and src.get("file") else None
+            # Pictures to combine (a scene of the approved things, or a later shot that shows them: task 06f).
+            ref_files = []
+            for rid in c.get("reference_image_ids") or []:
+                _, src = find_candidate(p, rid)
+                path = self.projects.asset_path(pid, src["file"]) if src and src.get("file") else None
+                if path and path.exists():
+                    ref_files.append(path)
         model = self.registry.get(c["model_id"])
         started = time.time()
         self._update(pid, cid, status="running", stage="starting", started_at=now(), started_ts=time.time(),
@@ -2782,14 +2805,18 @@ class Studio(BuildMixin, ImageRoundsMixin):
                     if not init_file or not init_file.exists():
                         raise ProjectError("The approved image this shot starts from is gone.")
                     init = backend.upload_image(init_file)
-                need = workflows.image_nodes(model, references=bool(init) and model["family"] == "flux2")
+                refs_up = [backend.upload_image(f) for f in ref_files] if model.get("references") else []
+                if c.get("reference_image_ids") and model.get("references") and not refs_up and not init:
+                    raise ProjectError("The approved pictures this scene is made from are gone.")
+                need = workflows.image_nodes(model, references=bool(init or refs_up) and model["family"] == "flux2")
                 lacking = backend.nodes_missing(need) if need and hasattr(backend, "nodes_missing") else None
                 if lacking:
                     raise ProjectError(f"Your ComfyUI doesn't have the nodes {model['name']} needs "
                                        f"({', '.join(lacking)}). Update ComfyUI (the studio's workflows are "
                                        f"made for ComfyUI 0.42.5), restart it, then press Try again.")
                 graph = workflows.build_image(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
-                                              brief["aspect_ratio"], init_image=init, denoise=c.get("denoise") or 0.65)
+                                              brief["aspect_ratio"], init_image=init, denoise=c.get("denoise") or 0.65,
+                                              reference_images=refs_up or None)
                 outputs = backend.run(graph, progress, cancelled)
             elif kind == "upscale":
                 if not source_file or not source_file.exists():
@@ -3001,7 +3028,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         if not p:
             return
         s, c = find_candidate(p, cid)
-        if not c or c["kind"] not in ("image", "video") or c.get("build_id"):
+        if not c or c["kind"] not in ("image", "video") or c.get("build_id") or c.get("thing_id"):
             return   # a whole-video build makes one take per shot: nothing to compare
         items = s[c["kind"] + "s"]
         if any(x["status"] in ACTIVE for x in items) or sum(x["status"] == "done" for x in items) < 2:

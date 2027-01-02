@@ -1,0 +1,284 @@
+"""The Studio's side of task 06f: read the idea into the things it needs, make a picture of each thing
+(or take the person's own photo), approve one per thing, then combine them into scene pictures. The
+rules and prompts are in things.py."""
+from __future__ import annotations
+
+from . import media
+from .projects import ACTIVE, ProjectError, hero_shot, is_rejected, new_candidate, now
+from . import things as T
+
+
+class ThingsMixin:
+    # -- page two: what the video needs ---------------------------------------------------------
+    def _things(self, p: dict) -> dict:
+        t = p.get("things")
+        if not isinstance(t, dict):
+            raise ProjectError("Read the idea first (POST /api/projects/{id}/things/plan).")
+        return t
+
+    def _thing(self, p: dict, tid: str) -> dict:
+        t = next((x for x in self._things(p)["items"] if x["id"] == tid), None)
+        if t is None:
+            raise ProjectError("Unknown thing.")
+        return t
+
+    def _ensure_hero(self, pid: str) -> dict:
+        """The one-shot concept and hero shot a new video gets from its description (as explore does)."""
+        p = self.projects.get(pid)
+        if p is None:
+            raise KeyError(pid)
+        if not p.get("concept_id"):
+            if len(p["concepts"]) > 1:
+                raise ProjectError("This video has more than one concept. Choose the one to explore first.")
+            if not p["concepts"]:
+                desc = p["brief"].get("description") or p["brief"].get("product") or p["name"]
+                p = self.add_custom_concept(pid, {"title": p["name"], "logline": desc,
+                                                  "shots": [{"description": desc, "camera": ""}]})
+            p = self.select_concept(pid, p["concepts"][-1]["id"])
+        if not p["shots"]:
+            p = self.select_concept(pid, p["concept_id"])
+        return p
+
+    def plan_things(self, pid: str) -> dict:
+        """One director call: the things, which shots each is in and the scene (offline: word rules)."""
+        self._ensure_hero(pid)
+
+        def work(d, p):
+            refs = self._references(p["brief"])
+            res = d.plan_things(p["brief"], refs, self._reference_images(refs))
+            return {"plan": T.clean_plan(res, p["brief"]), "source": getattr(d, "name", "director")}
+
+        def done(p, out):
+            plan = out["plan"]
+            old = p.get("things") if isinstance(p.get("things"), dict) else {}
+            p["things"] = {"status": "single" if plan.get("single") else "planned", "items": plan["things"],
+                           "scene": plan.get("scene") or "", "images": old.get("images", []), "videos": [],
+                           "source": out["source"], "planned_at": now()}
+            names = ", ".join(x["name"] for x in plan["things"])
+            self.projects.log(p, f"Read the idea: it needs {len(plan['things'])} thing(s): {names}.")
+
+        def start(p):
+            p["things"] = {**(p.get("things") or {}), "status": "planning", "items": (p.get("things") or {}).get("items", []),
+                           "images": (p.get("things") or {}).get("images", []), "videos": []}
+        self.projects.mutate(pid, start, persist=False)
+
+        def failed(p, message):
+            if (p.get("things") or {}).get("status") == "planning":
+                plan = T.offline_plan(p["brief"])   # the studio never stops here: simple rules instead
+                p["things"].update(status="single" if plan["single"] else "planned", items=plan["things"],
+                                   scene=plan["scene"], source="offline")
+        self._run_director(pid, "things_plan", "Reading your idea", work, done, on_error=failed)
+        return self.projects.get(pid)
+
+    def update_things(self, pid: str, data: dict) -> dict:
+        """Rename, edit, remove or add things, or change the scene. Pictures of a removed thing stay on disk."""
+        def fn(p):
+            t = self._things(p)
+            if t.get("status") == "planning":
+                raise ProjectError("Wait until the idea has been read.")
+            if "things" in data:
+                items = T.clean_items(data["things"], t["items"])
+                if not items:
+                    raise ProjectError("Keep at least one thing, or carry on with one picture of the whole scene.")
+                t["items"] = items
+                if t.get("status") in ("planned", "single"):
+                    t["status"] = "single" if len(items) < 2 else "planned"
+            if "scene" in data:
+                t["scene"] = T._clean(data["scene"], 600)
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def thing_photo(self, pid: str, tid: str, reference_id: str) -> dict:
+        """The person's own photo of a thing (the real bottle): approved at once, replaces any earlier choice,
+        and no pictures are made for that thing."""
+        ref = self.refs.get(reference_id)
+        if not ref or ref.kind != "image" or ref.source != "upload":
+            raise ProjectError("Pick an uploaded photo (JPG, PNG, GIF, WebP, HEIC or AVIF, up to 25 MB).")
+        src = self.refs.path_for(ref)
+
+        def fn(p):
+            thing = self._thing(p, tid)
+            t = self._things(p)
+            c = new_candidate("image", "upload", ref.notes or ref.title, source="upload", thing_id=tid)
+            name = f"{c['id']}{src.suffix.lower()}"
+            data = src.read_bytes()
+            (self.projects.assets_dir(pid) / name).write_bytes(data)
+            size = media.image_size(data[:65536]) or (None, None)
+            c.update(status="done", progress=1.0, stage="done", file=name, media_type=ref.media_type,
+                     width=size[0], height=size[1], finished_at=now(), title=ref.title, approval="approved")
+            for x in t["images"]:
+                if x.get("thing_id") == tid and x["status"] in ("queued",):
+                    x.update(status="cancelled", stage="cancelled")   # no pictures for this thing now
+            t["images"].append(c)
+            self._set_thing_choice(t, thing, c)
+            self.projects.log(p, f"Using your photo '{ref.title}' for {thing['name']}.")
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    @staticmethod
+    def _set_thing_choice(t: dict, thing: dict, c: dict | None) -> None:
+        for x in t["images"]:
+            if x.get("thing_id") == thing["id"] and x is not c and x.get("approval") == "approved":
+                x["approval"] = None
+        thing["approved_id"] = c["id"] if c else None
+        if c:
+            c["approval"] = "approved"
+
+    def approve_thing(self, pid: str, tid: str, cid: str | None) -> dict:
+        """Approve one picture per thing (replaces the earlier choice); ``cid`` None un-approves."""
+        def fn(p):
+            t = self._things(p)
+            thing = self._thing(p, tid)
+            c = next((x for x in t["images"] if x["id"] == cid), None) if cid else None
+            if cid and (c is None or c.get("thing_id") != tid):
+                raise ProjectError("That picture isn't of this thing.")
+            if c and (c["status"] != "done" or is_rejected(c)):
+                raise ProjectError("That picture hasn't finished, or was rejected.")
+            self._set_thing_choice(t, thing, c)
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    # -- combining ---------------------------------------------------------------------------------
+    def combine_status(self) -> dict:
+        """Which combining model is installed. None: say so before any picture is made, with the download size
+        and the command, and offer to carry on with one whole-scene prompt. Never downloads anything."""
+        rows = []
+        for info in T.COMBINERS:
+            m = self.registry.get(info["id"]) if info.get("wired") else None
+            installed = bool(m) and not self.missing_files(m)
+            rows.append({**info, "installed": installed})
+        use = next((r for r in rows if r["installed"]), None)
+        return {"available": bool(use), "model": use, "models": rows,
+                "message": None if use else (
+                    f"No combining model is installed. {rows[0]['name']} ({rows[0]['size_gb']:.1f} GB, "
+                    f"{rows[0]['license']}) puts the pictures together. To get it: {rows[0]['command']}. "
+                    f"Or carry on with one picture of the whole scene: we'll use your words alone, and the "
+                    f"picture may look different.")}
+
+    def thing_plan(self, pid: str) -> dict:
+        """How many pictures "Make pictures" makes and about how long: one per quick model per thing without
+        an approved picture (or own photo)."""
+        p = self.projects.get(pid)
+        if p is None:
+            raise KeyError(pid)
+        t = self._things(p)
+        models = self._thing_models(p)
+        todo = [x for x in t["items"] if not x.get("approved_id")]
+        n = len(todo) * len(models)
+        secs = self.round_seconds(models, len(todo)) if models and todo else 0
+        return {"things": len(t["items"]), "to_make": len(todo), "picture_count": n,
+                "model_ids": [m["id"] for m in models], "estimate_seconds": round(secs),
+                "combine": self.combine_status()}
+
+    def _thing_models(self, p: dict, named=None) -> list[dict]:
+        named = named or (p.get("options") or {}).get("image_models")
+        models = self._resolve_models("image", named)
+        split = self.first_round([m["id"] for m in models], {})
+        return [m for m in models if m["id"] in split["model_ids"]][:2]
+
+    def start_thing_pictures(self, pid: str, payload: dict | None = None) -> dict:
+        """Pictures of every thing without a choice, one per quick model, one thing at a time. ``thing_id``: try
+        again for that thing only."""
+        payload = payload or {}
+        combine = self.combine_status()
+        if not combine["available"]:
+            raise ProjectError(combine["message"])   # never make separate pictures that can't be used
+        only = payload.get("thing_id")
+
+        def fn(p):
+            t = self._things(p)
+            models = self._thing_models(p, payload.get("models"))
+            todo = [x for x in t["items"] if (x["id"] == only if only else not x.get("approved_id"))]
+            if only and not todo:
+                raise ProjectError("Unknown thing.")
+            new = []
+            for thing in todo:
+                if any(c.get("thing_id") == thing["id"] and c["status"] in ACTIVE for c in t["images"]):
+                    continue
+                for m in models:
+                    c = T.new_thing_candidate(thing, m["id"], p["brief"])
+                    t["images"].append(c)
+                    new.append(c["id"])
+            t["status"] = "pictures"
+            self.projects.log(p, f"Queued {len(new)} pictures of {len(todo)} thing(s).")
+            self._enqueue(pid, new)
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def start_scenes(self, pid: str, payload: dict | None = None) -> dict:
+        """When each thing has an approved picture: combine them into scene pictures in the hero shot, where
+        they are approved as images are today and the clips start from them."""
+        payload = payload or {}
+        combine = self.combine_status()
+        if not combine["available"]:
+            raise ProjectError(combine["message"])
+        model = self.registry.get(combine["model"]["id"])
+        self._ensure_hero(pid)
+        count = max(1, min(4, int(payload.get("count") or 2)))
+
+        def fn(p):
+            t = self._things(p)
+            missing = [x["name"] for x in t["items"] if not x.get("approved_id")]
+            if missing:
+                raise ProjectError(f"Approve a picture of {', '.join(missing)} first.")
+            s = hero_shot(p)
+            if s is None:
+                raise ProjectError("This video has no shots.")
+            pictured, worded = T.combine_split(t["items"], combine["model"]["pictures"])
+            prompt = T.scene_prompt(t, pictured, worded, p["brief"])
+            r = self._new_round(s, "first", [model], [], "scenes")
+            new = []
+            for _ in range(count):
+                c = new_candidate("image", model["id"], prompt, T.THING_NEGATIVE.replace(", several objects", ""),
+                                  reference_image_ids=[x["approved_id"] for x in pictured], scene=True,
+                                  thing_ids=[x["id"] for x in t["items"]], round_id=r["id"])
+                s["images"].append(c)
+                new.append(c["id"])
+            r["candidate_ids"] = list(new)
+            s["image_prompts"][model["id"]] = {"prompt": prompt, "negative_prompt": ""}
+            t["status"] = "scenes"
+            self.projects.log(p, f"Combining {len(pictured)} approved pictures into {count} scenes"
+                              + (f" ({', '.join(x['name'] for x in worded)} from the words)" if worded else "") + ".")
+            self._enqueue(pid, new)
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def whole_scene(self, pid: str) -> dict:
+        """No combining model: carry on as before, one whole-scene prompt that describes every thing."""
+        self._ensure_hero(pid)
+        def fn(p):
+            t = self._things(p)
+            s = hero_shot(p)
+            if s is not None:
+                s["description"] = T.whole_scene_prompt(t, p["brief"])[:1000]
+                s["description_by"] = "person"
+            t["status"] = "whole_scene"
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def skip_things(self, pid: str) -> dict:
+        """One thing (the red fox): no list and no scene step; the images screen works as before."""
+        def fn(p):
+            self._things(p)["status"] = "single"
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    # -- the whole-video build ---------------------------------------------------------------------
+    @staticmethod
+    def approved_things(p: dict) -> list[dict]:
+        t = p.get("things") if isinstance(p.get("things"), dict) else None
+        if not t or t.get("status") not in ("pictures", "scenes"):
+            return []
+        return [x for x in t["items"] if x.get("approved_id")]
+
+    def shot_thing_refs(self, p: dict, s: dict, model: dict) -> list[str]:
+        """The approved pictures of the things a later shot shows (its ``things``), for a model that takes
+        reference pictures; nothing for one that doesn't."""
+        if not model.get("references"):
+            return []
+        items = {x["id"]: x for x in self.approved_things(p)}
+        ids = s.get("things")
+        if ids is None:
+            ids = T.shot_things(s.get("description") or "", list(items.values()))
+        limit = int(model.get("max_references") or 4) - 1   # one place is kept for the approved base image
+        return [items[i]["approved_id"] for i in ids if i in items][:max(1, limit)]
