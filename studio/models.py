@@ -10,8 +10,19 @@ around a MacBook Pro M1 Max, 32-64 GB unified memory, PyTorch MPS backend):
   rules out fp8 names).
 * Big models (FLUX, Wan 14B) use GGUF quantisations via the ComfyUI-GGUF
   custom node, which keeps them inside unified memory.
-* Quick and heavy (``tiers.py``): heavy models (LTX 2.5 22B, Wan 2.1 14B) are
-  never started by themselves; the quick ones make every first round.
+* Quick and heavy (``tiers.py``): heavy video models (LTX 2.5 22B, Wan 2.1 14B) are
+  never started by themselves; the quick ones make every first round. An image model is quick or
+  heavy by its time per picture on this Mac (measured, else ``est_seconds``) against the setting
+  ``heavy_image_seconds`` (3 minutes): Qwen-Image 2512 is heavy on an M1 Max.
+* Precision on the Mac (checked in ComfyUI 0.42.5's code, ``comfy/model_management.py`` and
+  ``comfy/supported_models.py``): for a model that lists bf16 first (FLUX.2, Z-Image, Qwen-Image),
+  ComfyUI runs it in bf16 on macOS 14+, and the M1 to M3 have no bf16 hardware, so it is emulated and
+  several times slower. ``compute_dtype: "fp16"`` adds ComfyUI's core ModelComputeDtype node to the
+  workflow: fp16 for that model only, no restart with --fp16-unet. It is used only where ComfyUI
+  itself lists fp16 as fine for the model (FLUX.2; Z-Image Turbo, whose weights pass ComfyUI's own
+  fp16 check). Qwen-Image lists only bf16/fp32 (fp16 can give black pictures), so it stays bf16.
+  Text encoders already run in fp16 on a Mac (``text_encoder_dtype``). None of this has been run on
+  Ben's Mac yet.
 * ``est_seconds`` are M1 Max timings at the default settings, used for ETAs
   in the UI until the studio has measured its own runs (``Settings.record_time``;
   measured times always win). Measured on a real run, one job at a time:
@@ -37,10 +48,18 @@ T5XXL = {"folder": "text_encoders", "name": "t5xxl_fp16.safetensors", "size_gb":
          "url": f"{HF}/comfyanonymous/flux_text_encoders/resolve/main/t5xxl_fp16.safetensors"}
 CLIP_L = {"folder": "text_encoders", "name": "clip_l.safetensors", "size_gb": 0.25,
           "url": f"{HF}/comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors"}
-FLUX_VAE = {"folder": "vae", "name": "ae.safetensors", "size_gb": 0.33,
+# The FLUX.1 VAE, also Z-Image Turbo's (Comfy-Org/z_image_turbo's ae.safetensors has the same SHA-256).
+FLUX_VAE = {"folder": "vae", "name": "ae.safetensors", "size_gb": 0.34,
             "url": f"{HF}/Comfy-Org/Lumina_Image_2.0_Repackaged/resolve/main/split_files/vae/ae.safetensors"}
 UMT5 = {"folder": "text_encoders", "name": "umt5_xxl_fp16.safetensors", "size_gb": 11.4,
         "url": f"{HF}/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/text_encoders/umt5_xxl_fp16.safetensors"}
+
+# Qwen3 4B: the text encoder of Z-Image Turbo and FLUX.2 klein 4B (the same file: same SHA-256 in
+# Comfy-Org/z_image_turbo, Comfy-Org/flux2-klein and Comfy-Org/flux2-klein-4B), downloaded once.
+QWEN3_4B = {"folder": "text_encoders", "name": "qwen_3_4b.safetensors", "size_gb": 8.04,
+            "url": f"{HF}/Comfy-Org/z_image_turbo/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors"}
+FLUX2_VAE = {"folder": "vae", "name": "flux2-vae.safetensors", "size_gb": 0.34,
+             "url": f"{HF}/Comfy-Org/flux2-klein/resolve/main/split_files/vae/flux2-vae.safetensors"}
 
 GGUF_NODE = {"name": "ComfyUI-GGUF", "repo": "https://github.com/city96/ComfyUI-GGUF",
              "provides": ["UnetLoaderGGUF"]}
@@ -50,13 +69,17 @@ IMAGE_MODELS = [
         "id": "juggernaut_xl",
         "name": "Juggernaut XL v9",
         "family": "sdxl",
-        "tagline": "Photoreal product & lifestyle shots",
+        "tagline": "Photoreal product and lifestyle shots; often gets hands and bites wrong",
         "strengths": ["photorealism", "skin and materials", "studio lighting"],
+        # 1 (weak) to 5 (strong) at people, hands and objects touching (eating, drinking, holding): which
+        # models come first, and are ticked, for an idea with people doing that (Studio.image_choices).
+        "people_skill": 2, "style": "photo",
         "prompt_style": "sdxl",
         "default": True,
         "est_seconds": 120,
         "memory_gb": 9,
         "license": "CreativeML Open RAIL++-M (commercial use allowed)",
+        "license_url": "https://huggingface.co/RunDiffusion/Juggernaut-XL-v9",
         "params": {"steps": 30, "cfg": 4.5, "sampler": "dpmpp_2m_sde", "scheduler": "karras"},
         "files": [{"folder": "checkpoints", "name": "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors", "size_gb": 7.1,
                    "url": f"{HF}/RunDiffusion/Juggernaut-XL-v9/resolve/main/Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors"}],
@@ -65,8 +88,9 @@ IMAGE_MODELS = [
         "id": "realvis_xl",
         "name": "RealVisXL V5",
         "family": "sdxl",
-        "tagline": "Natural, cinematic realism",
+        "tagline": "Natural, cinematic realism; hands and things held often go wrong",
         "strengths": ["people", "natural light", "cinematic colour"],
+        "people_skill": 2, "style": "photo",
         "prompt_style": "sdxl",
         "default": True,
         "est_seconds": 120,
@@ -82,6 +106,7 @@ IMAGE_MODELS = [
         "family": "sdxl",
         "tagline": "Fast, stylised and illustrative",
         "strengths": ["speed", "stylised looks", "bold colour"],
+        "people_skill": 1, "style": "stylised",
         "prompt_style": "sdxl",
         "default": True,
         "est_seconds": 40,
@@ -97,6 +122,7 @@ IMAGE_MODELS = [
         "family": "flux",
         "tagline": "Strong prompt-following, can render text",
         "strengths": ["prompt adherence", "typography", "clean compositions"],
+        "people_skill": 3, "style": "photo",
         "prompt_style": "natural",
         "default": True,
         "est_seconds": 180,
@@ -114,6 +140,7 @@ IMAGE_MODELS = [
         "family": "flux",
         "tagline": "Highest detail; slowest",
         "strengths": ["fine detail", "lighting", "premium look"],
+        "people_skill": 3, "style": "photo",
         "prompt_style": "natural",
         "default": True,
         "est_seconds": 680,
@@ -124,6 +151,123 @@ IMAGE_MODELS = [
         "files": [{"folder": "unet", "name": "flux1-dev-Q8_0.gguf", "size_gb": 12.7, "gguf": True,
                    "url": f"{HF}/city96/FLUX.1-dev-gguf/resolve/main/flux1-dev-Q8_0.gguf"},
                   T5XXL, CLIP_L, FLUX_VAE],
+    },
+    # -- task 06c: newer image models. Each was checked on its official page (January 2027): licence,
+    # commercial use, not gated, exact files and sizes (the Hugging Face file list). None has been run on
+    # Ben's Mac yet, so every time here is a first guess ("not timed on this Mac yet" in the app).
+    {
+        # Z-Image Turbo (Tongyi-MAI, 6B), built from ComfyUI 0.42.5's template image_z_image_turbo: 8 steps,
+        # cfg 1, res_multistep/simple, ModelSamplingAuraFlow shift 3, the negative zeroed (cfg 1 ignores it).
+        "id": "z_image_turbo",
+        "name": "Z-Image Turbo",
+        "family": "zimage",
+        "tagline": "Best of the quick ones at people, hands and things they hold or eat",
+        "strengths": ["photoreal people", "hands", "short text"],
+        "people_skill": 4, "style": "photo",
+        "prompt_style": "zimage",
+        "default": True,
+        # A guess for an M1 Max at 1344x768 in fp16 (8 passes of a 6B model, about one SDXL run); not timed.
+        "est_seconds": 150,
+        "memory_gb": 22,
+        # ComfyUI adds fp16 for Z-Image only when the weights pass its own check (model_detection.py:
+        # allow_fp16, the Turbo weights); it still picks bf16 first on a Mac. ModelComputeDtype fp16 sets it.
+        "compute_dtype": "fp16",
+        "license": "Apache 2.0: free to use, including for paid work",
+        "license_url": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo",
+        "params": {"steps": 8, "cfg": 1.0, "sampler": "res_multistep", "scheduler": "simple", "shift": 3.0},
+        "files": [{"folder": "diffusion_models", "name": "z_image_turbo_bf16.safetensors", "size_gb": 12.31,
+                   "url": f"{HF}/Comfy-Org/z_image_turbo/resolve/main/split_files/diffusion_models/z_image_turbo_bf16.safetensors"},
+                  QWEN3_4B, FLUX_VAE],
+    },
+    {
+        # FLUX.2 [klein] 4B distilled (Black Forest Labs), from the template image_flux2_klein_text_to_image
+        # (its distilled subgraph): 4 steps, CFGGuider at 1, euler, Flux2Scheduler. Reference pictures go in
+        # as the image_flux2_klein_image_edit_4b_distilled template does (ReferenceLatent on both the prompt
+        # and the zeroed negative), so it can start from an approved picture and take several (task 06f).
+        # The ComfyUI tutorial lists fp8 files; these are the bf16 ones from Comfy-Org/flux2-klein.
+        "id": "flux2_klein_4b",
+        "name": "FLUX.2 klein 4B",
+        "family": "flux2",
+        "tagline": "Quick and close to the prompt; good hands; can start from a picture you approved",
+        "strengths": ["prompt adherence", "hands", "reference pictures"],
+        "people_skill": 3, "style": "photo",
+        "prompt_style": "flux2",
+        "default": True,
+        "est_seconds": 75,       # 4 passes of a 4B model plus the text encoder: a guess, not timed
+        "memory_gb": 18,
+        "compute_dtype": "fp16",   # FLUX.2 lists fp16 as fine (supported_models.Flux2)
+        "references": True,      # takes reference pictures (workflows.build_image(reference_images=...))
+        "max_references": 4,
+        "license": "Apache 2.0: free to use, including for paid work",
+        "license_url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
+        "params": {"steps": 4, "cfg": 1.0, "sampler": "euler"},
+        "files": [{"folder": "diffusion_models", "name": "flux-2-klein-4b.safetensors", "size_gb": 7.75,
+                   "url": f"{HF}/Comfy-Org/flux2-klein/resolve/main/split_files/diffusion_models/flux-2-klein-4b.safetensors"},
+                  QWEN3_4B, FLUX2_VAE],
+    },
+    {
+        # Qwen-Image-2512 (Qwen, 20B), from the template image_qwen_Image_2512 with its Lightning LoRA switched
+        # on (8 steps, cfg 1; the template's 4-step LoRA, but the 8-step one for detail), ModelSamplingAuraFlow
+        # 3.1, euler/simple, the official negative. The template's files are fp8 (no use on a Mac) and the
+        # bf16 model is 40.9 GB, so the model is Unsloth's Q8_0 GGUF through ComfyUI-GGUF (which knows
+        # qwen_image) and the text encoder the full Qwen2.5-VL 7B. 50 steps at cfg 4 (the model card's
+        # settings) would take hours on an M1 Max: {"params": {"lora": "", "steps": 50, "cfg": 4}} in
+        # data/models.json does it without the LoRA.
+        "id": "qwen_image_2512",
+        "name": "Qwen-Image 2512",
+        "family": "qwen_image",
+        "tagline": "The strongest at people, hands, eating and drinking, and text; slow on a Mac",
+        "strengths": ["people and hands", "objects in use", "long prompts", "text"],
+        "people_skill": 5, "style": "photo",
+        "prompt_style": "qwen_image",
+        "default": True,
+        # Not timed: from a report of Qwen Image Edit on an M1 Max 64 GB (10 minutes for 4 steps in bf16, about
+        # 2.5 with --fp16-unet), scaled to 8 steps of a text-to-image picture at 1664x928.
+        "est_seconds": 900,
+        "est_range_seconds": [600, 1800],
+        "memory_gb": 40,
+        "min_free_gb": 28,
+        "free_after": True,
+        "time_limit_seconds": 3600,
+        # ComfyUI lists only bf16/fp32 for Qwen-Image (fp16 can make black pictures), so it isn't forced to fp16.
+        # To try it: {"id": "qwen_image_2512", "compute_dtype": "fp16"} in data/models.json (untested).
+        "compute_dtype": None,
+        "license": "Apache 2.0: free to use, including for paid work (the Lightning LoRA too)",
+        "license_url": "https://huggingface.co/Qwen/Qwen-Image-2512",
+        "params": {"steps": 8, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "shift": 3.1,
+                   "lora": "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors", "lora_strength": 1.0},
+        "negative": "低分辨率，低画质，肢体畸形，手指畸形，画面过饱和，蜡像感，人脸无细节，过度光滑，画面具有AI感。构图混乱。文字模糊，扭曲。",
+        "custom_nodes": [GGUF_NODE],
+        "files": [{"folder": "unet", "name": "qwen-image-2512-Q8_0.gguf", "size_gb": 22.35, "gguf": True,
+                   "url": f"{HF}/unsloth/Qwen-Image-2512-GGUF/resolve/main/qwen-image-2512-Q8_0.gguf"},
+                  {"folder": "text_encoders", "name": "qwen_2.5_vl_7b.safetensors", "size_gb": 16.58,
+                   "url": f"{HF}/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b.safetensors"},
+                  {"folder": "vae", "name": "qwen_image_vae.safetensors", "size_gb": 0.25,
+                   "url": f"{HF}/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors"},
+                  {"folder": "loras", "name": "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors", "size_gb": 0.85,
+                   "url": f"{HF}/lightx2v/Qwen-Image-2512-Lightning/resolve/main/Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors"}],
+    },
+    {
+        # Animagine XL 4.0 Opt (Cagliostro Lab) on the SDXL workflow, with the model card's settings:
+        # 28 steps, cfg 5, Euler a, tag prompts ending in its quality tags, its negative.
+        "id": "animagine_xl_4",
+        "name": "Animagine XL 4.0",
+        "family": "sdxl",
+        "tagline": "Anime and illustration; not for photos, and hands can go wrong",
+        "strengths": ["anime style", "illustration", "bold line and colour"],
+        "people_skill": 1, "style": "anime",
+        "prompt_style": "sdxl_anime",
+        "default": False,        # ticked by itself only for ideas that ask for anime, manga or illustration
+        "est_seconds": 115,
+        "memory_gb": 9,
+        "license": "CreativeML Open RAIL++-M: free to use, including for paid work; its list of banned uses applies",
+        "license_url": "https://huggingface.co/cagliostrolab/animagine-xl-4.0",
+        "params": {"steps": 28, "cfg": 5.0, "sampler": "euler_ancestral", "scheduler": "normal"},
+        "negative": ("lowres, bad anatomy, bad hands, text, error, missing finger, extra digits, fewer digits, "
+                     "cropped, worst quality, low quality, low score, bad score, average score, signature, "
+                     "watermark, username, blurry"),
+        "files": [{"folder": "checkpoints", "name": "animagine-xl-4.0-opt.safetensors", "size_gb": 6.94,
+                   "url": f"{HF}/cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors"}],
     },
 ]
 
@@ -355,6 +499,24 @@ ALT_NAMES = {
     "clip_vision_h.safetensors": {"match": ["clip_vision_h*.safetensors"]},
     "wan_2.1_vae.safetensors": {"match": ["wan_2.1_vae*.safetensors", "wan2.1_vae*.safetensors"]},
     "4x-UltraSharp.pth": {"match": ["4x*ultrasharp*"]},
+    # Task 06c. Z-Image Turbo: the bf16 file, or ComfyUI's int8-convrot copy (6.2 GB; untested on a Mac for
+    # pictures: ComfyUI 0.42.5 turns int8 matmul off on MPS, supports_int8_compute, and turns each layer back
+    # to full precision as it runs, as it did for LTX 2.5), never the nvfp4 one.
+    "z_image_turbo_bf16.safetensors": {
+        "match": ["z_image_turbo_bf16*.safetensors", "z_image_turbo*int8*.safetensors", "z-image-turbo*.safetensors"],
+        "avoid": ["nvfp4", "fp4", "lora", "controlnet", "fun"]},
+    "qwen_3_4b.safetensors": {"match": ["qwen_3_4b*.safetensors"], "avoid": ["fp4", "fp8"]},
+    "flux-2-klein-4b.safetensors": {"match": ["flux-2-klein-4b*.safetensors"], "avoid": ["base", "9b", "nvfp4", "fp4"]},
+    "flux2-vae.safetensors": {"match": ["flux2-vae*.safetensors", "flux2_vae*.safetensors"]},
+    "qwen-image-2512-Q8_0.gguf": {"match": ["qwen-image-2512-q8*.gguf", "qwen-image-2512-q6*.gguf",
+                                            "qwen_image_2512*bf16*.safetensors"],
+                                  "avoid": ["edit", "layered", "lora"]},
+    "qwen_2.5_vl_7b.safetensors": {"match": ["qwen_2.5_vl_7b*.safetensors"]},
+    "qwen_image_vae.safetensors": {"match": ["qwen_image_vae*.safetensors"]},
+    "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors": {
+        "match": ["qwen-image-2512-lightning-8steps*.safetensors"]},
+    "animagine-xl-4.0-opt.safetensors": {"match": ["animagine-xl-4.0*.safetensors", "animagine*xl*4*.safetensors"],
+                                         "avoid": ["lora", "inpaint"]},
     # LTX 2.5: the int8-convrot (or bf16) copies, never the nvfp4 one, the dev model or the conv VAE.
     "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors": {
         "match": ["ltx-2.5-22b-distilled*int8*.safetensors", "ltx-2.5-22b-distilled*bf16*.safetensors"],
@@ -367,7 +529,7 @@ ALT_NAMES = {
 }
 
 KINDS = {"image": IMAGE_MODELS, "video": VIDEO_MODELS, "upscale": UPSCALE_MODELS}
-FAMILIES = {"sdxl": "image", "flux": "image", "ltxv": "video", "ltx25": "video", "wan22_5b": "video",
+FAMILIES = {"sdxl": "image", "flux": "image", "zimage": "image", "flux2": "image", "qwen_image": "image", "ltxv": "video", "ltx25": "video", "wan22_5b": "video",
             "svd": "video", "wan21_i2v": "video", "upscale": "upscale"}
 
 

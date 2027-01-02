@@ -217,11 +217,23 @@ class BuildMixin:
         except ProjectError as e:
             cost = {"message": str(e), "cost_usd": None, "budget": {"fits": True}}
         method = "image_to_image" if base_id and denoise < 1.0 else "text"
+        # The theme's image model is used whichever it is; when it is heavy (over heavy_image_seconds a
+        # picture on this Mac), the estimate says so plainly (task 06c).
+        img_tier = self.model_tier(img_m)
+        heavy_note = ""
+        if img_tier == "heavy" and todo["images"]:
+            heavy_note = (f"{img_m['name']} is the theme's image model, and it is a stronger, slow one: about "
+                          f"{max(1, round(img_eta / 60))} min a picture on this Mac"
+                          + ("" if img_basis == "measured" else " (not timed on this Mac yet)")
+                          + f", so the {todo['images']} pictures alone take about "
+                          f"{max(1, round(todo['images'] * img_eta / 60))} min. To go faster, choose a quick image "
+                          f"model in the theme and approve it again.")
         return {
             "shot_count": n, "shots_to_make": sum(not x["kept"] for x in todo["shots"]),
             "shots_kept": sum(x["kept"] for x in todo["shots"]), "images_to_make": todo["images"],
             "clips_to_make": todo["clips"], "shots": todo["shots"],
-            "image_model": {"id": img_m["id"], "name": img_m["name"], "eta_seconds": round(img_eta), "basis": img_basis},
+            "image_model": {"id": img_m["id"], "name": img_m["name"], "eta_seconds": round(img_eta), "basis": img_basis,
+                            "tier": img_tier, "heavy_note": heavy_note},
             "video_model": {"id": vid_m["id"], "name": vid_m["name"], "eta_seconds": round(vid_eta), "basis": vid_basis},
             "director_calls": calls, "estimate_seconds": round(work), "queue_ahead_seconds": round(ahead),
             "finishes_in_seconds": round(work + ahead), "one_at_a_time": True,
@@ -236,7 +248,8 @@ class BuildMixin:
                          "input_tokens": cost.get("input_tokens"), "output_tokens": cost.get("output_tokens"),
                          "message": cost.get("message"), "fits_budget": (cost.get("budget") or {}).get("fits", True)},
             "message": (f"{todo['images']} images and {todo['clips']} clips to make for {n} shots, one job at a "
-                        f"time: about {max(1, round((work + ahead) / 60))} min."),
+                        f"time: about {max(1, round((work + ahead) / 60))} min."
+                        + (f" {heavy_note}" if heavy_note else "")),
         }
 
     def start_build(self, pid: str, payload: dict | None = None) -> dict:

@@ -2,7 +2,16 @@
 
 Each builder returns ``{node_id: {"class_type": ..., "inputs": {...}}}``.
 Links are ``[node_id, output_index]``. Only core ComfyUI nodes are used, plus
-``UnetLoaderGGUF`` from ComfyUI-GGUF for the quantised FLUX / Wan 14B models.
+``UnetLoaderGGUF`` from ComfyUI-GGUF for the quantised FLUX / Wan 14B / Qwen-Image models.
+
+The image families of task 06c follow ComfyUI 0.42.5's own templates (workflow templates 0.11.96), node
+for node apart from the files and the fp16 node (``NEW_IMAGE_NODES`` lists what each needs; all are in
+ComfyUI 0.42.5's core, checked in its code):
+
+* ``zimage``      image_z_image_turbo
+* ``flux2``       image_flux2_klein_text_to_image (distilled), references as in
+                  image_flux2_klein_image_edit_4b_distilled
+* ``qwen_image``  image_qwen_Image_2512 with its Lightning LoRA on
 
 Input images must already be uploaded to ComfyUI (``comfy.upload_image``);
 pass the returned name as ``init_image`` / ``start_image``.
@@ -41,10 +50,55 @@ DEFAULT_VIDEO_NEGATIVE = ("low quality, worst quality, deformed, distorted, disf
 TUNABLE = {"strength": (0.0, 1.0, float), "img_compression": (0, 100, int)}
 PREPROCESS_NODE = "LTXVPreprocess"
 IMAGE_PREFIX = "video_studio/image"
+# Qwen-Image's own sizes (its model card and the template's note), about 1.6 megapixels.
+QWEN_IMAGE_SIZES = {"16:9": (1664, 928), "9:16": (928, 1664), "1:1": (1328, 1328), "4:5": (1184, 1472)}
+# Nodes each newer image family needs beyond the ones every ComfyUI has had for years. The studio asks the
+# running ComfyUI for them before a job (``missing_nodes``), so an older ComfyUI gets a plain message.
+NEW_IMAGE_NODES = {
+    "zimage": ["ModelSamplingAuraFlow", "ModelComputeDtype"],
+    "flux2": ["EmptyFlux2LatentImage", "Flux2Scheduler", "CFGGuider", "SamplerCustomAdvanced", "KSamplerSelect",
+              "RandomNoise", "ModelComputeDtype", "ReferenceLatent", "ImageScaleToTotalPixels"],
+    "qwen_image": ["ModelSamplingAuraFlow", "LoraLoaderModelOnly"],
+}
+# ModelComputeDtype's choices (comfy_extras/nodes_model_advanced.py).
+COMPUTE_DTYPES = ("default", "fp32", "fp16", "bf16")
 
 
-def image_size(aspect: str) -> tuple[int, int]:
-    return IMAGE_SIZES.get(aspect, IMAGE_SIZES["16:9"])
+def image_size(aspect: str, family: str | None = None) -> tuple[int, int]:
+    sizes = QWEN_IMAGE_SIZES if family == "qwen_image" else IMAGE_SIZES
+    return sizes.get(aspect, sizes["16:9"])
+
+
+def image_nodes(model: dict, references: bool = False) -> list[str]:
+    """The newer nodes a job of this image model uses (see ``NEW_IMAGE_NODES``)."""
+    fam = model.get("family")
+    need = list(NEW_IMAGE_NODES.get(fam, []))
+    if fam == "flux2" and not references:
+        need = [n for n in need if n not in ("ReferenceLatent", "ImageScaleToTotalPixels")]
+    if not _compute_dtype(model):
+        need = [n for n in need if n != "ModelComputeDtype"]
+    if fam == "qwen_image" and not (model.get("params") or {}).get("lora"):
+        need = [n for n in need if n != "LoraLoaderModelOnly"]
+    return need
+
+
+def _compute_dtype(model: dict) -> str | None:
+    d = model.get("compute_dtype")
+    return d if d in COMPUTE_DTYPES and d != "default" else None
+
+
+def _diffusion_loader(g: "Graph", model: dict) -> str:
+    """UNETLoader, or UnetLoaderGGUF for a .gguf file, then ModelComputeDtype when the model asks for one
+    (fp16 on a Mac where ComfyUI would pick emulated bf16; see models.py)."""
+    f = next(f for f in model["files"] if f["folder"] in ("unet", "diffusion_models"))
+    if f.get("gguf") or f["name"].lower().endswith(".gguf"):
+        m = g.add("UnetLoaderGGUF", unet_name=f["name"])
+    else:
+        m = g.add("UNETLoader", unet_name=f["name"], weight_dtype="default")
+    dtype = _compute_dtype(model)
+    if dtype:
+        m = g.add("ModelComputeDtype", model=out(m), dtype=dtype)
+    return m
 
 
 def video_size(family: str, aspect: str) -> tuple[int, int]:
@@ -106,18 +160,26 @@ def _save_video(g: Graph, images, fps: float, legacy: bool = False) -> str:
 
 def build_image(model: dict, prompt: str, negative: str, seed: int, aspect: str,
                 init_image: str | None = None, denoise: float = 1.0,
-                overrides: dict | None = None) -> dict:
+                overrides: dict | None = None, reference_images: list[str] | None = None) -> dict:
+    """``init_image``: start from this picture (image to image, ``denoise`` of it redrawn). FLUX.2 klein
+    takes it as a reference picture instead, the way the model is made to use pictures (denoise doesn't
+    apply). ``reference_images``: more reference pictures for models with ``references`` (FLUX.2 klein,
+    up to ``max_references``); other models ignore them."""
+    fam = model["family"]
+    if fam == "flux2":
+        refs = ([init_image] if init_image else []) + list(reference_images or [])
+        return build_flux2(model, prompt, seed, aspect, refs[:int(model.get("max_references") or 4)], overrides)
     p = {**model.get("params", {}), **(overrides or {})}
-    w, h = image_size(aspect)
+    w, h = image_size(aspect, fam)
     g = Graph()
     files = {f["folder"]: f["name"] for f in model["files"]}
-    if model["family"] == "sdxl":
+    if fam == "sdxl":
         ckpt = g.add("CheckpointLoaderSimple", ckpt_name=files["checkpoints"])
         m, clip, vae = out(ckpt, 0), out(ckpt, 1), out(ckpt, 2)
         pos = g.add("CLIPTextEncode", text=prompt, clip=clip)
-        neg = g.add("CLIPTextEncode", text=negative or "", clip=clip)
+        neg = g.add("CLIPTextEncode", text=negative or model.get("negative") or "", clip=clip)
         pos_o, neg_o = out(pos), out(neg)
-    elif model["family"] == "flux":
+    elif fam == "flux":
         unet_file = next(f for f in model["files"] if f["folder"] in ("unet", "diffusion_models"))
         if unet_file.get("gguf") or unet_file["name"].endswith(".gguf"):
             unet = g.add("UnetLoaderGGUF", unet_name=unet_file["name"])
@@ -133,14 +195,31 @@ def build_image(model: dict, prompt: str, negative: str, seed: int, aspect: str,
             pos_o = out(g.add("FluxGuidance", conditioning=pos_o, guidance=float(p["guidance"])))
         # FLUX runs at cfg 1, so the negative is ignored; feed zeroed conditioning.
         neg_o = out(g.add("ConditioningZeroOut", conditioning=out(pos)))
+    elif fam in ("zimage", "qwen_image"):
+        unet = _diffusion_loader(g, model)
+        if fam == "qwen_image" and p.get("lora"):
+            unet = g.add("LoraLoaderModelOnly", model=out(unet), lora_name=str(p["lora"]),
+                         strength_model=float(p.get("lora_strength", 1.0)))
+        sampling = g.add("ModelSamplingAuraFlow", model=out(unet), shift=float(p.get("shift", 3.0)))
+        clip_n = g.add("CLIPLoader", clip_name=files["text_encoders"],
+                       type="lumina2" if fam == "zimage" else "qwen_image", device="default")
+        vae_n = g.add("VAELoader", vae_name=files["vae"])
+        m, clip, vae = out(sampling), out(clip_n), out(vae_n)
+        pos = g.add("CLIPTextEncode", text=prompt, clip=clip)
+        pos_o = out(pos)
+        if fam == "zimage" or float(p["cfg"]) <= 1.0 and not (negative or model.get("negative")):
+            # Z-Image Turbo runs at cfg 1 (its template zeroes the negative).
+            neg_o = out(g.add("ConditioningZeroOut", conditioning=out(pos)))
+        else:
+            neg_o = out(g.add("CLIPTextEncode", text=negative or model.get("negative") or "", clip=clip))
     else:
-        raise ValueError(f"Not an image model family: {model['family']}")
+        raise ValueError(f"Not an image model family: {fam}")
 
     if init_image:
         img = g.add("LoadImage", image=init_image)
         scaled = g.add("ImageScale", image=out(img), upscale_method="lanczos", width=w, height=h, crop="center")
         latent = g.add("VAEEncode", pixels=out(scaled), vae=vae)
-    elif model["family"] == "flux":
+    elif fam in ("flux", "zimage", "qwen_image"):
         latent = g.add("EmptySD3LatentImage", width=w, height=h, batch_size=1)
     else:
         latent = g.add("EmptyLatentImage", width=w, height=h, batch_size=1)
@@ -148,6 +227,39 @@ def build_image(model: dict, prompt: str, negative: str, seed: int, aspect: str,
                sampler_name=p["sampler"], scheduler=p["scheduler"], positive=pos_o, negative=neg_o,
                latent_image=out(latent), denoise=float(denoise if init_image else 1.0))
     dec = g.add("VAEDecode", samples=out(ks), vae=vae)
+    g.add("SaveImage", images=out(dec), filename_prefix=IMAGE_PREFIX)
+    return g.nodes
+
+
+def build_flux2(model: dict, prompt: str, seed: int, aspect: str, references: list[str],
+                overrides: dict | None = None) -> dict:
+    """FLUX.2 klein (distilled): the template's sampler chain, with each reference picture scaled to about
+    one megapixel, encoded and set on both the prompt and the zeroed negative (ReferenceLatent, chained)."""
+    p = {**model.get("params", {}), **(overrides or {})}
+    w, h = image_size(aspect)
+    files = {f["folder"]: f["name"] for f in model["files"]}
+    g = Graph()
+    unet = _diffusion_loader(g, model)
+    clip = g.add("CLIPLoader", clip_name=files["text_encoders"], type="flux2", device="default")
+    vae = g.add("VAELoader", vae_name=files["vae"])
+    pos = g.add("CLIPTextEncode", text=prompt, clip=out(clip))
+    neg = g.add("ConditioningZeroOut", conditioning=out(pos))
+    pos_o, neg_o = out(pos), out(neg)
+    for name in references:
+        img = g.add("LoadImage", image=name)
+        scaled = g.add("ImageScaleToTotalPixels", image=out(img), upscale_method="nearest-exact", megapixels=1.0,
+                       resolution_steps=1)
+        lat = g.add("VAEEncode", pixels=out(scaled), vae=out(vae))
+        pos_o = out(g.add("ReferenceLatent", conditioning=pos_o, latent=out(lat)))
+        neg_o = out(g.add("ReferenceLatent", conditioning=neg_o, latent=out(lat)))
+    empty = g.add("EmptyFlux2LatentImage", width=w, height=h, batch_size=1)
+    sched = g.add("Flux2Scheduler", steps=int(p["steps"]), width=w, height=h)
+    sampler = g.add("KSamplerSelect", sampler_name=p.get("sampler", "euler"))
+    noise = g.add("RandomNoise", noise_seed=int(seed))
+    guider = g.add("CFGGuider", model=out(unet), positive=pos_o, negative=neg_o, cfg=float(p.get("cfg", 1.0)))
+    run = g.add("SamplerCustomAdvanced", noise=out(noise), guider=out(guider), sampler=out(sampler),
+                sigmas=out(sched), latent_image=out(empty))
+    dec = g.add("VAEDecode", samples=out(run, 0), vae=out(vae))
     g.add("SaveImage", images=out(dec), filename_prefix=IMAGE_PREFIX)
     return g.nodes
 

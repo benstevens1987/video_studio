@@ -44,6 +44,10 @@ DEFAULTS = {
                                         # (workflows.TUNABLE says which values and their ranges)
     "still_clip_below": 4.0,            # a clip that moves less than this (0-255) is marked "Barely moves"
     "alike_clips_below": 4.0,           # two takes closer than this (0-255) are marked as looking alike
+    "heavy_image_seconds": 180,         # an image model slower than this per picture on this Mac is "heavy"
+                                        # (stronger model: never in a first round with quick ones ticked)
+    "review_good_enough": 7,            # a reviewed image round whose best score (1-10) is below this is
+                                        # "not good enough": the screen says so and offers fixes
 }
 EDITABLE = set(DEFAULTS)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -210,6 +214,24 @@ class Settings:
                         if not ok:
                             raise SettingsError(f"model_params: {name} must be a number from {lo} to {hi}.")
                 v = {mid.strip(): clean_params(vals) for mid, vals in v.items() if mid.strip()}
+            if k == "heavy_image_seconds":
+                try:
+                    v = int(round(float(v)))
+                except (TypeError, ValueError):
+                    raise SettingsError("heavy_image_seconds must be 30 to 3600 seconds.") from None
+                if isinstance(patch[k], bool) or not 30 <= v <= 3600:
+                    raise SettingsError("heavy_image_seconds must be 30 to 3600 seconds.")
+            if k == "review_good_enough":
+                try:
+                    v = round(float(v), 1)
+                except (TypeError, ValueError):
+                    raise SettingsError("review_good_enough must be a score from 1 to 10.") from None
+                if isinstance(patch[k], bool) or not 1 <= v <= 10:
+                    raise SettingsError("review_good_enough must be a score from 1 to 10.")
+            if k in ("default_image_models", "default_video_models") and v is not None:
+                if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                    raise SettingsError(f"{k} must be a list of model ids (or null for the defaults).")
+                v = list(dict.fromkeys(x.strip() for x in v if x.strip())) or None
             if k in ("still_clip_below", "alike_clips_below"):
                 try:
                     v = round(float(v), 2)

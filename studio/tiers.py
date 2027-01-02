@@ -11,8 +11,14 @@ read it from):
   They run only when the person chooses them for a round (``models`` names them) or presses
   "Try the stronger model", and the expected time is shown before (``clip_plan``).
 
-A model is heavy when its entry says ``"tier": "heavy"`` (``studio/models.py``, or
+A video model is heavy when its entry says ``"tier": "heavy"`` (``studio/models.py``, or
 ``data/models.json`` for one added without code). Everything else is quick.
+
+An **image** model is quick or heavy by its time per picture on this Mac (task 06c): the average the
+studio measured (``Settings.record_time``) once there is one, else the model's ``est_seconds``, against
+the setting ``heavy_image_seconds`` (3 minutes). So a model that turns out faster on the Mac than guessed
+becomes quick by itself, and one that turns out slower becomes heavy. ``image_tier`` decides it;
+``Studio.model_tier`` feeds it the time.
 """
 from __future__ import annotations
 
@@ -24,9 +30,19 @@ TIERS = (QUICK, HEAVY)
 LABELS = {QUICK: "Quick", HEAVY: "Heavy: much slower, started only when you choose it"}
 
 
+DEFAULT_HEAVY_IMAGE_SECONDS = 180.0
+
+
 def tier(model: dict | None) -> str:
-    """``"heavy"`` or ``"quick"`` for a model entry (unknown or missing: quick)."""
+    """``"heavy"`` or ``"quick"`` for a model entry (unknown or missing: quick). For image models the
+    studio uses ``image_tier`` with the measured time; this is the entry's own word (``tier``)."""
     return HEAVY if (model or {}).get("tier") == HEAVY else QUICK
+
+
+def image_tier(seconds: float | None, limit_seconds: float | None = None) -> str:
+    """An image model is heavy when one picture takes longer than ``limit_seconds`` on this Mac."""
+    limit = float(limit_seconds or DEFAULT_HEAVY_IMAGE_SECONDS)
+    return HEAVY if float(seconds or 0) > limit else QUICK
 
 
 def is_heavy(model: dict | None) -> bool:

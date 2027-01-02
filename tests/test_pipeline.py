@@ -136,9 +136,11 @@ class PipelineTests(unittest.TestCase):
 
         s.start_images(pid, sid, {"variations": 2})
         p = self.idle(pid)
-        self.assertEqual(len(p["shots"][0]["images"]), 10)
+        # Every default quick image model, twice (heavy ones, over 3 minutes a picture, wait: task 06c).
+        n = 2 * len(s._default_models("image"))
+        self.assertEqual(len(p["shots"][0]["images"]), n)
         self.assertEqual(p["stage"], "generating_images")
-        self.assertEqual(len(s.queue()["items"]), 10)
+        self.assertEqual(len(s.queue()["items"]), n)
         self.drain()
         p = s.projects.get(pid)
         self.assertEqual(p["stage"], "pick_image")
@@ -471,7 +473,7 @@ class StudioApiTests(unittest.TestCase):
         self.assertTrue(h["comfyui"]["ok"])
         self.assertEqual(h["director"]["provider"], "offline")
         status, m = self.call("GET", "/api/models")
-        self.assertEqual(len(m["image"]), 5)
+        self.assertEqual(len(m["image"]), 9)
         self.assertIsNone(m["image"][0]["installed"])
         status, s = self.call("PATCH", "/api/settings", {"anthropic_api_key": "sk-ant-secret-1234", "clip_seconds": 4})
         self.assertNotIn("anthropic_api_key", s)

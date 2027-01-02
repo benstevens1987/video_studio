@@ -170,6 +170,21 @@ class ComfyClient:
                 return False
         return cache[class_type]
 
+    def nodes_missing(self, names) -> list[str] | None:
+        """The node types of ``names`` the running ComfyUI doesn't have, or None when it can't be asked."""
+        cache = self.__dict__.setdefault("_nodes_seen", {})
+        out = []
+        for n in names:
+            if n not in cache:
+                try:
+                    info = self._req("GET", f"/object_info/{n}", timeout=5)
+                except ComfyError:
+                    return None
+                cache[n] = isinstance(info, dict) and n in info
+            if not cache[n]:
+                out.append(n)
+        return out
+
     def upload_image(self, path: Path) -> str:
         boundary = uuid.uuid4().hex
         name = f"vs_{uuid.uuid4().hex[:8]}_{Path(path).name}"
@@ -468,21 +483,29 @@ class _WsProgress(threading.Thread):
 class MockComfy:
     """Stands in for ComfyUI: returns placeholder PNGs / animated GIFs quickly."""
 
-    def __init__(self, delay: float = 1.5):
+    def __init__(self, delay: float = 1.5, installed: dict | None = None):
         self.delay = delay
+        # Demo mode normally knows nothing about the Mac (every model "available"). ``installed`` pretends
+        # these files are installed instead (VIDEO_STUDIO_DEMO_MODELS, for trying the model chooser).
+        self._installed = installed
 
     def health(self) -> dict:
         return {"ok": True, "mock": True, "url": "mock://comfyui", "device": "Demo mode (no GPU work)",
                 "comfyui_version": None, "vram_total_gb": 0, "vram_free_gb": 0, "ram_total_gb": 0}
 
     def installed_files(self, folders):
-        return None  # unknown: treat all models as available in demo mode
+        if self._installed is None:
+            return None  # unknown: treat all models as available in demo mode
+        return {k: set(v) for k, v in self._installed.items()}
 
     def upload_image(self, path: Path) -> str:
         return Path(path).name
 
     def has_node(self, class_type: str) -> bool:
         return True   # demo mode: every node "exists" (nothing runs)
+
+    def nodes_missing(self, names) -> list[str]:
+        return []
 
     def memory(self) -> dict | None:
         return None   # demo mode: nothing is loaded, so there is nothing to check

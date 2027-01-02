@@ -73,12 +73,16 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
             return self.rfile.read(length) if length else b""
 
         def _json_body(self) -> dict:
+            """The request's JSON body, read once (a second read would wait for bytes that never come)."""
+            if getattr(self, "_json_cache", None) is not None:
+                return self._json_cache
             try:
                 data = json.loads(self._body(1024 * 1024) or b"{}")
             except json.JSONDecodeError:
                 raise ReferenceError("Request body must be JSON.")
             if not isinstance(data, dict):
                 raise ReferenceError("Request body must be a JSON object.")
+            self._json_cache = data
             return data
 
         def _query(self) -> dict:
@@ -132,6 +136,7 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
 
         # -- dispatch --------------------------------------------------------
         def _dispatch(self, method: str):
+            self._json_cache = None   # one handler may serve several requests on a kept-alive connection
             path = urlparse(self.path).path
             for m, pattern, name in ROUTES:
                 if m != method:
@@ -440,6 +445,23 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def explore(self, pid):
             self._json(202, self._need_studio().explore(pid, self._json_body()))
 
+        # -- image rounds (task 06c): choose the models, then fixes or the stronger model ---------------
+        @route("GET", rf"/api/projects/{ID}/images/plan")
+        def image_plan(self, pid):
+            self._json(200, self._need_studio().image_plan(pid))
+
+        @route("GET", rf"/api/projects/{ID}/images/choices")
+        def image_choices(self, pid):
+            self._json(200, self._need_studio().image_choices(pid))
+
+        @route("POST", rf"/api/projects/{ID}/images/fixes")
+        def image_fixes(self, pid):
+            self._json(202, self._need_studio().image_fixes(pid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/images/stronger")
+        def stronger_images(self, pid):
+            self._json(202, self._need_studio().stronger_images(pid, self._json_body()))
+
         @route("GET", rf"/api/projects/{ID}/clips/plan")
         def clip_plan(self, pid):
             q = self._query()
@@ -495,7 +517,10 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
 
         @route("POST", rf"/api/projects/{ID}/candidates/{ID}/reject")
         def reject(self, pid, cid):
-            self._json(200, self._need_studio().reject(pid, cid, self._flag("rejected")))
+            reason = self._json_body().get("reason")
+            if reason is not None and not isinstance(reason, str):
+                raise ProjectError("reason must be text.")
+            self._json(200, self._need_studio().reject(pid, cid, self._flag("rejected"), reason))
 
         @route("POST", rf"/api/projects/{ID}/candidates/{ID}/changes")
         def changes(self, pid, cid):

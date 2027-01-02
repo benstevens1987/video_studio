@@ -31,6 +31,7 @@ from .projects import (ACTIVE, END_CARD_SECONDS, LOOK_FIELDS, end_card_choice, T
                        clean_brief, find_candidate, hero_clips_approved, hero_shot, is_rejected, new_candidate, new_id, new_shot,
                        now, theme_approved, theme_status, wants_end_card)
 from .build import BuildMixin
+from .image_rounds import ImageRoundsMixin
 from .references import ReferenceStore
 from .settings import Settings
 
@@ -121,7 +122,7 @@ def missing_message(model: dict, missing: list[dict]) -> str:
             + " (or map a file you already have with the file_overrides setting).")
 
 
-class Studio(BuildMixin):
+class Studio(BuildMixin, ImageRoundsMixin):
     def __init__(self, data_dir, refs: ReferenceStore | None = None, backend=None, director=None,
                  start_worker: bool = True):
         self.data_dir = Path(data_dir)
@@ -169,8 +170,20 @@ class Studio(BuildMixin):
         if self._backend_override is not None:
             return self._backend_override
         if self.settings.get("mock_mode"):
-            return MockComfy()
+            return MockComfy(installed=self._demo_installed())
         return ComfyClient(self.settings.get("comfy_url"))
+
+    def _demo_installed(self) -> dict | None:
+        """Demo mode with ``VIDEO_STUDIO_DEMO_MODELS=id,id`` set: pretend only those models are installed
+        (to try the model chooser and "Try the stronger model" without a Mac). Unset: None (all known)."""
+        ids = {i.strip() for i in (os.environ.get("VIDEO_STUDIO_DEMO_MODELS") or "").split(",") if i.strip()}
+        if not ids:
+            return None
+        out: dict = {f["folder"]: set() for f in self.registry.all_files()}
+        for f in self.registry.all_files(ids):
+            out[f["folder"]].add(f["name"])
+        out["_nodes"] = {"UnetLoaderGGUF"}
+        return out
 
     def director(self, pid: str | None = None, wait: bool = False):
         """The director to use now, for the video ``pid`` when given: with the setting "auto", a video
@@ -506,7 +519,14 @@ class Studio(BuildMixin):
         }
         for kind in ("image", "video"):
             for m in out[kind]:
-                m["tier"] = tiers.tier(m)
+                m["tier"] = self.model_tier(m)
+        # A heavy image model that is installed (in demo mode: known), offered as "Try the stronger model"
+        # when no picture is approved; else the one that could be added, with its download size.
+        strong = self.stronger_image_model()
+        out["install"]["stronger_image_model"] = {"id": strong["id"], "name": strong["name"],
+                                                  **self.image_time(strong)} if strong else None
+        out["install"]["stronger_image_to_add"] = None if strong else self._stronger_to_add()
+        out["install"]["heavy_image_seconds"] = round(self.heavy_image_limit())
         return out
 
     def quality_info(self, model: dict) -> dict:
@@ -585,17 +605,21 @@ class Studio(BuildMixin):
         person put in ``default_<kind>_models`` is left out too: it runs only when chosen for a round."""
         chosen = self.settings.get(f"default_{kind}_models")
         ids = list(chosen) if chosen else self.registry.defaults(kind)
-        ids = [i for i in ids if not tiers.is_heavy(self.registry.get(i))]
+        every = list(ids)
+        ids = [i for i in ids if not self.is_heavy_model(self.registry.get(i))]
         if not self.settings.get("only_installed_models", True):
             return ids
         inst = self.installed()
         if inst is None:
             return ids
-        keep = []
-        for mid in ids:
-            m = self.registry.get(mid)
-            if m and self._model_status(m, inst)["installed"]:
-                keep.append(mid)
+
+        def installed(mids):
+            return [mid for mid in mids if (m := self.registry.get(mid)) and self._model_status(m, inst)["installed"]]
+        keep = installed(ids)
+        if not keep and kind == "image":
+            # Only heavy image models installed (or chosen): they make the first round (with their time shown).
+            keep = installed([i for i in every if self.is_heavy_model(self.registry.get(i))]) or \
+                installed([m["id"] for m in self.registry.list("image") if self.is_heavy_model(m)])
         return keep
 
     def _resolve_models(self, kind: str, ids) -> list[dict]:
@@ -995,9 +1019,28 @@ class Studio(BuildMixin):
 
     # -- image round -----------------------------------------------------------
     def start_images(self, pid: str, sid: str, payload: dict | None = None) -> dict:
+        """An image round. ``models``: the ones ticked (default: the remembered or default choice, quick ones
+        only). Of the ticked models, only the quick ones run now; heavy ones wait for "Try the stronger model"
+        unless no quick one is ticked (``first_round``). ``remember``: keep the ticked models for the next
+        video. ``round_kind`` first | fixes | stronger, with ``notes`` for the director (image_rounds.py)."""
         payload = payload or {}
-        models = self._resolve_models("image", payload.get("models"))
-        variations = max(1, min(6, int(payload.get("variations") or self.settings.get("variations_per_model", 1))))
+        kind = payload.get("round_kind") or "first"
+        if kind not in ("first", "fixes", "stronger"):
+            raise ProjectError("round_kind must be first, fixes or stronger.")
+        named = payload.get("models")
+        if named is not None and (not isinstance(named, list) or not all(isinstance(x, str) for x in named)):
+            raise ProjectError("models must be a list of image model ids.")
+        models = self._resolve_models("image", named)
+        later = []
+        if kind == "first" and named:
+            split = self.first_round([m["id"] for m in models], payload)
+            later = split["later_model_ids"]
+            models = [m for m in models if m["id"] in split["model_ids"]]
+            if payload.get("remember"):
+                self.settings.update({"default_image_models": list(named)})
+        notes = [str(x)[:600] for x in (payload.get("notes") or []) if str(x).strip()][:10]
+        comment = str(payload.get("comment") or "")[:500]
+        variations = self._variations(payload)
         given = payload.get("prompts") or {}
         init_ref = payload.get("init_reference_id")
         denoise = float(payload.get("denoise") or 0.65)
@@ -1008,22 +1051,28 @@ class Studio(BuildMixin):
             raise KeyError(pid)
         shot0 = self._shot(p0, sid)
         self._check_theme(p0, sid)
-        reuse = bool(payload.get("reuse_prompts"))
+        reuse = bool(payload.get("reuse_prompts")) and not notes
         have = {m["id"]: given.get(m["id"]) or (shot0["image_prompts"].get(m["id"]) if reuse else None) for m in models}
 
         def enqueue(p, prompts):
             s = self._shot(p, sid)
+            s.pop("image_round_waiting", None)
             s["image_prompts"].update(prompts)
             s["image_review"] = None
+            r = self._new_round(s, kind, models, later, comment)
             new = []
             for m in models:
                 pr = prompts.get(m["id"]) or {}
                 for _ in range(variations):
                     c = new_candidate("image", m["id"], pr.get("prompt", ""), pr.get("negative_prompt", ""),
-                                      init_reference_id=init_ref, denoise=denoise if init_ref else None)
+                                      init_reference_id=init_ref, denoise=denoise if init_ref else None,
+                                      round_id=r["id"])
                     s["images"].append(c)
                     new.append(c["id"])
-            self.projects.log(p, f"Queued {len(new)} images across {len(models)} models.")
+            r["candidate_ids"] = list(new)
+            what = {"fixes": " with the review's fixes", "stronger": " with the stronger model"}.get(kind, "")
+            self.projects.log(p, f"Queued {len(new)} images across {len(models)} models{what}."
+                              + (f" Kept for later: {', '.join(self._model_label({'model_id': i}) for i in later)}." if later else ""))
             self._enqueue(pid, new)
 
         if all(v and v.get("prompt") for v in have.values()):
@@ -1033,6 +1082,8 @@ class Studio(BuildMixin):
         def work(d, p):
             refs = self._references(p["brief"])
             s = self._shot(p, sid)
+            if notes:   # "Try again with these fixes" / "Try the stronger model": what went wrong last time
+                s = {**s, "fix_notes": notes}
             need = [m for m in models if not (have.get(m["id"]) or {}).get("prompt")]
             concept = self._shot_concept(p, sid)
             look = None
@@ -1056,7 +1107,23 @@ class Studio(BuildMixin):
             enqueue(p, out["prompts"])
         msg = "Planning the look and writing image prompts" if needs_look(self._concept(p0)) else \
             "Writing image prompts for each model"
-        self._run_director(pid, "image_prompts", msg, work, done)
+        if kind == "stronger":
+            msg = f"Writing the prompt for {models[0]['name']} from what went wrong"
+        elif kind == "fixes":
+            msg = "Rewriting the image prompts with the review's fixes"
+
+        def failed(p, message):
+            self._shot(p, sid).pop("image_round_waiting", None)
+
+        def waiting(p):
+            self._shot(p, sid)["image_round_waiting"] = kind
+        if kind != "first":
+            self.projects.mutate(pid, waiting, persist=False)
+        try:
+            self._run_director(pid, "image_prompts", msg, work, done, on_error=failed)
+        except ProjectError:
+            self.projects.mutate(pid, failed, persist=False)
+            raise
         return self.projects.get(pid)
 
     def add_own_image(self, pid: str, sid: str, reference_id: str) -> dict:
@@ -1117,6 +1184,8 @@ class Studio(BuildMixin):
                     c["review"] = {"score": r.get("score"), "strengths": r.get("strengths"), "issues": r.get("issues"),
                                    "pick": c["id"] == result.get("pick_id")}
             s[f"{kind}_review"] = {"pick_id": result.get("pick_id"), "summary": result.get("summary"), "at": now()}
+            if kind == "image" and result.get("main_flaw"):
+                s["image_review"]["main_flaw"] = str(result["main_flaw"])[:300]
             self.projects.log(p, f"Director reviewed the {kind}s.")
         self._run_director(pid, f"review_{kind}s", f"Reviewing the {kind}s", work, done)
         return self.projects.get(pid)
@@ -1200,9 +1269,13 @@ class Studio(BuildMixin):
         self.projects.mutate(pid, fn)
         return self.projects.get(pid)
 
-    def reject(self, pid: str, cid: str, rejected: bool = True) -> dict:
+    def reject(self, pid: str, cid: str, rejected: bool = True, reason: str | None = None) -> dict:
         """Reject an image or clip (kept on disk, left out of new rounds), or undo that. Queued or
-        running work is cancelled. A rejected image gets no more clips; its finished clips are kept."""
+        running work is cancelled. A rejected image gets no more clips; its finished clips are kept.
+        ``reason``: the person's words on what is wrong (optional), passed to the director by "Try again
+        with these fixes" and "Try the stronger model"."""
+        reason = " ".join(str(reason or "").split())[:MAX_CHANGE_TEXT]
+
         def fn(p):
             s, c = find_candidate(p, cid)
             if not c:
@@ -1214,6 +1287,8 @@ class Studio(BuildMixin):
             if c["status"] in ACTIVE:
                 self._cancel_candidate(p, c)
             c["approval"], c["favorite"] = "rejected", False
+            if reason:
+                c["reject_reason"] = reason
             if c["kind"] == "image":
                 if s.get("chosen_image_id") == cid:
                     s["chosen_image_id"] = None
@@ -1278,6 +1353,9 @@ class Studio(BuildMixin):
                                   parent_id=c["id"], **extra)
                 if pr.get("motion_intensity"):
                     n["motion_intensity"] = pr["motion_intensity"]
+                if payload.get("feedback") and not payload.get("more_movement"):
+                    # The person's words that made this one (used again if it is rejected: image_rounds.py).
+                    n["feedback"] = str(payload["feedback"])[:MAX_CHANGE_TEXT]
                 if isinstance(pr.get("take"), int):
                     # The offline director's next movement: the new clip keeps which one it is, so the next
                     # "Try again with more movement" moves on to another one instead of repeating it.
@@ -1896,7 +1974,7 @@ class Studio(BuildMixin):
             ids = [m["id"] for m in self.registry.list(kind) if inst is not None and self._model_status(m, inst)["installed"]] \
                 if inst is not None else list(dict.fromkeys(self.registry.defaults(kind) + [u for u in used if self.registry.get(u)]))
             # Quick models first (tiers.py): a heavy one is the theme's model only when the person picks it.
-            ids = sorted(ids, key=lambda i: (tiers.is_heavy(self.registry.get(i)), -used.count(i), ids.index(i)))
+            ids = sorted(ids, key=lambda i: (self.is_heavy_model(self.registry.get(i)), -used.count(i), ids.index(i)))
             out[kind] = [{"id": i, "name": (self.registry.get(i) or {}).get("name", i), "approved": used.count(i)} for i in ids]
         return out
 
@@ -2528,7 +2606,7 @@ class Studio(BuildMixin):
                             "status": c["status"], "progress": c.get("progress"), "stage": c.get("stage"),
                             "eta_seconds": round(remaining), "finishes_in_seconds": round(total),
                             "expected_seconds": round(eta), "elapsed_seconds": round(elapsed) if elapsed is not None else None,
-                            "over_estimate": over, "tier": tiers.tier(m), "quality": c.get("quality")})
+                            "over_estimate": over, "tier": self.model_tier(m), "quality": c.get("quality")})
         return {"items": out, "total_eta_seconds": round(total), "running": bool(self._running)}
 
     def cancel_all(self, pid: str | None = None) -> dict:
@@ -2652,6 +2730,12 @@ class Studio(BuildMixin):
                     if not init_file or not init_file.exists():
                         raise ProjectError("The approved image this shot starts from is gone.")
                     init = backend.upload_image(init_file)
+                need = workflows.image_nodes(model, references=bool(init) and model["family"] == "flux2")
+                lacking = backend.nodes_missing(need) if need and hasattr(backend, "nodes_missing") else None
+                if lacking:
+                    raise ProjectError(f"Your ComfyUI doesn't have the nodes {model['name']} needs "
+                                       f"({', '.join(lacking)}). Update ComfyUI (the studio's workflows are "
+                                       f"made for ComfyUI 0.42.5), restart it, then press Try again.")
                 graph = workflows.build_image(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
                                               brief["aspect_ratio"], init_image=init, denoise=c.get("denoise") or 0.65)
                 outputs = backend.run(graph, progress, cancelled)
