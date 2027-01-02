@@ -52,15 +52,23 @@ def report(studio: Studio, refresh: bool = True) -> str:
         return "\n".join(lines)
 
     titles = {"image": "IMAGE MODELS", "video": "VIDEO MODELS (3-second clips)", "upscale": "UPSCALER"}
+    limit = info.get("heavy_image_seconds") or 180
     for kind in ("image", "video", "upscale"):
         lines.append(f"\n{titles[kind]}")
+        if kind == "image":
+            lines.append(f"  (quick: under {limit / 60:g} min a picture on this Mac; stronger ones are used only when "
+                         f"you choose them or press \"Try the stronger model\")")
         for x in m[kind]:
             size = sum(f.get("size_gb", 0) for f in x["files"])
             if x["installed"]:
                 lines.append(f"  [installed] {x['name']}  ({x['id']})")
-                if x.get("tier") == "heavy":
-                    lines.append("              heavy: used only when you choose it (\"Try the stronger model\"); "
-                                 f"licence: {x.get('license', '?')}")
+                if kind == "image":
+                    lines.append(f"              {x.get('tagline') or ''}")
+                    lines.append(f"              {image_time(x)}; licence: {x.get('license', '?')}"
+                                 + (f" ({x['license_url']})" if x.get("license_url") else ""))
+                if x.get("tier") == "heavy":   # an image model's licence is on its line above already
+                    lines.append("              heavy: used only when you choose it (\"Try the stronger model\")"
+                                 + ("" if kind == "image" else f"; licence: {x.get('license', '?')}"))
                 for sub in x["substitutes"]:
                     lines.append(f"              using your {sub['using']} for {sub['wanted']}")
                     if sub.get("warning"):
@@ -74,7 +82,10 @@ def report(studio: Studio, refresh: bool = True) -> str:
                 lines.append(f"  [{why}] {x['name']}  ({x['id']})  ~{x['download_gb']:.1f} GB to download"
                              f" (model total ~{size:.1f} GB){'  [off by default]' if not x.get('default') else ''}")
                 lines.append(f"              licence: {x.get('license', '?')}"
+                             + (f" ({x['license_url']})" if x.get("license_url") else "")
                              + ("; heavy: used only when you choose it" if x.get("tier") == "heavy" else ""))
+                if kind == "image":
+                    lines.append(f"              {x.get('tagline') or ''}; {image_time(x)}")
                 for f in x["missing_files"]:
                     extra = ""
                     if f.get("on_disk"):
@@ -93,6 +104,17 @@ def report(studio: Studio, refresh: bool = True) -> str:
         lines.append("Nothing has been downloaded. To fetch one later: python3 scripts/download_models.py --models <id>")
     lines.append('To use a file under another name: add {"wanted name": "your file"} to "file_overrides" in data/settings.json.')
     return "\n".join(lines)
+
+
+def image_time(x: dict) -> str:
+    """"quick, about 2 min a picture (not timed on this Mac yet)"."""
+    secs = x.get("avg_seconds") or x.get("est_seconds") or 0
+    words = f"about {secs / 60:.0f} min" if secs >= 90 else f"about {secs:.0f} s"
+    load = x.get("load_seconds") or 0
+    first = f", the first about {load / 60:.0f} min more to load the model" if load >= 90 else \
+        f", the first about {load:.0f} s more to load the model" if load >= 30 else ""
+    return (f"{'stronger (slow)' if x.get('tier') == 'heavy' else 'quick'}, {words} a picture{first} "
+            + ("(measured on this Mac)" if x.get("timed") else "(not timed on this Mac yet)"))
 
 
 def main(argv=None) -> int:

@@ -143,7 +143,7 @@ class MethodTests(CodexBase):
         self.assertIn("look", r)
         r = d.review(BRIEF, [], concept, shot, [("c1", PNG, "image/png", "Juggernaut XL"),
                                                     ("c2", PNG, "image/png", "Juggernaut XL")])
-        self.check_call(D._review_schema(["c1", "c2"]))
+        self.check_call(D._review_schema(["c1", "c2"], "image"))
         self.assertEqual(r["pick_id"], "c1")
         self.assertEqual(opt(self.fake.last()["argv"], "--effort"), "medium", "review is always medium effort")
         r = d.video_prompts(BRIEF, [], concept, shot, VID, (PNG, "image/png"))

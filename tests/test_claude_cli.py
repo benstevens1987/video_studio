@@ -121,7 +121,7 @@ class MethodTests(CliBase):
         r = d.review(BRIEF, [], None, {"description": "Dawn"}, [("c1", PNG, "image/png", "SDXL"),
                                                                   ("c2", PNG, "image/png", "FLUX")])
         self.assertEqual(r["pick_id"], "c1")
-        call = self.check_call(D._review_schema(["c1", "c2"]))
+        call = self.check_call(D._review_schema(["c1", "c2"], "image"))
         self.assertEqual(call["argv"][call["argv"].index("--effort") + 1], "medium", "review runs at medium effort")
         r = d.refine(BRIEF, IMG[0], "image", "a lighthouse", "", "warmer")
         self.assertEqual(set(r), {"prompt", "negative_prompt", "note"})

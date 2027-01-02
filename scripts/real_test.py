@@ -39,6 +39,21 @@ first stage, at half size, in about a third of the time):
 
     .venv/bin/python scripts/real_test.py --use-photo --photo "/path/to/photo.jpg" --video-model ltx25_22b --quality full
 
+Timing the image models (--time-images): pictures on each installed image model, one model after another,
+from the same idea (by default "A person eating the juiciest burger you've ever seen", the picture the
+SDXL models got wrong), so you can compare them side by side. Each time is saved into data/model_stats.json,
+so the app's model chooser shows measured times and knows which models are quick on this Mac. A model's
+first picture includes loading it from disk, so each model makes two: the first is saved as a cold time
+(shown as the extra time a first picture takes, never used for quick or stronger) and the second, warm one
+is its time per picture. --one-picture makes only the first. A model freed after every picture (Qwen-Image
+2512) loads each time, so it makes one and that time is its real one:
+
+    .venv/bin/python scripts/real_test.py --time-images
+    .venv/bin/python scripts/real_test.py --time-images --models z_image_turbo,flux2_klein_4b --prompt "..."
+
+Stronger (slow) models such as Qwen-Image 2512 are included when installed; the script says how long the
+whole run should take before it starts. It writes compare.html next to the pictures.
+
 Before it starts, the studio asks ComfyUI to free its memory and checks the free memory ComfyUI reports
 (about 32 GB is needed); with too little it stops with a plain message and never restarts ComfyUI. The
 clip step's own limit is then the model's time limit (3 hours) plus 10 minutes, unless --timeout says.
@@ -60,6 +75,7 @@ from studio.director import DirectorError, OfflineDirector, make_director  # noq
 from studio.pipeline import Studio  # noqa: E402
 from studio.projects import ACTIVE, find_candidate  # noqa: E402
 from studio.settings import Settings  # noqa: E402
+from studio.tiers import image_tier  # noqa: E402
 
 # Settings used from data/settings.json for this run (never saved into data/real_test/). The API key
 # is deliberately not in this list: with --director the director is made from your main settings.
@@ -68,6 +84,7 @@ CARRY_OVER = ("comfy_url", "comfy_dir", "models_dir", "file_overrides", "directo
               "director_codex_model", "director_codex_effort", "codex_cli_path")
 PROMPT = ("A ceramic coffee cup on a wooden table by a sunny window, steam rising, soft morning light, "
           "shallow depth of field")
+BURGER = "A person eating the juiciest burger you've ever seen"
 MOTION = ("Steam rises and curls steadily from the coffee cup from the first moment to the last while the "
           "camera pushes in towards it and the morning light moves across the wooden table. Natural speed.")
 
@@ -233,7 +250,15 @@ def main(argv=None) -> int:
     ap.add_argument("--seconds", type=float, default=3.0)
     ap.add_argument("--aspect", choices=["16:9", "9:16", "1:1", "4:5"],
                     help="default: from the photo's shape if you pass one, else 16:9")
-    ap.add_argument("--prompt", default=PROMPT)
+    ap.add_argument("--prompt", default=None, help="the picture's idea (default: a coffee cup; for --time-images "
+                                                   "the burger idea)")
+    ap.add_argument("--time-images", action="store_true",
+                    help="time images on each installed image model, one after another, and save the times: a "
+                         "first one (with loading the model) and a second, warm one")
+    ap.add_argument("--one-picture", action="store_true",
+                    help="with --time-images: only the first picture per model. It includes loading the model, "
+                         "so it is saved as a first (cold) time and doesn't decide quick or stronger")
+    ap.add_argument("--models", help="with --time-images: only these image model ids, comma-separated")
     ap.add_argument("--motion", default=MOTION, help="the motion prompt for the clip(s)")
     ap.add_argument("--negative", default=workflows.DEFAULT_VIDEO_NEGATIVE, help="the clip's negative prompt")
     ap.add_argument("--seed", type=int, default=None, help="the clip's seed (the same for every --sweep clip)")
@@ -249,6 +274,8 @@ def main(argv=None) -> int:
                     help="per step, in seconds (default 45 min; for a heavy model its own limit plus 10 min)")
     ap.add_argument("--data-dir", default=str(REPO / "data"), help="where your studio settings are (default ./data)")
     args = ap.parse_args(argv)
+    if args.prompt is None:
+        args.prompt = BURGER if args.time_images else PROMPT
     try:
         sweep = parse_sweep(args.sweep) if args.sweep else None
     except ValueError as e:
@@ -325,6 +352,9 @@ def main(argv=None) -> int:
             return m
         ok = [m for m in models[kind] if m["installed"] and m.get("tier") != "heavy"]   # heavy: only when named
         return min(ok, key=lambda m: m.get("avg_seconds") or m.get("est_seconds") or 1e9) if ok else None
+
+    if args.time_images:
+        return time_images(studio, models, args, main_data, test_dir, report)
 
     if args.use_photo and not args.photo:
         raise SystemExit("--use-photo needs --photo \"/path/to/photo.jpg\".")
@@ -492,6 +522,134 @@ def main(argv=None) -> int:
         print(f'Watch it:  open "{report["steps"][-1].get("file")}"')
     print("\nResult: " + ("it worked." if not failed else "something failed; the reason is above."))
     return 0 if not failed else 1
+
+
+def time_images(studio: Studio, models: dict, args, main_data: Path, test_dir: Path, report: dict) -> int:
+    """--time-images: one picture from the same idea on each installed image model, in turn. Each time goes
+    into the main data folder's model_stats.json (what the app reads), and compare.html shows them side by side."""
+    wanted = [x.strip() for x in (args.models or "").split(",") if x.strip()]
+    known = {m["id"]: m for m in models["image"]}
+    unknown = [x for x in wanted if x not in known]
+    if unknown:
+        raise SystemExit(f"Unknown image model(s): {', '.join(unknown)}. Choose from: {', '.join(known)}")
+    chosen = [known[x] for x in wanted] if wanted else [m for m in models["image"] if m["installed"]]
+    missing = [m for m in chosen if not m["installed"]]
+    for m in missing:
+        print(f"{m['name']} isn't installed, so it's skipped. Nothing was downloaded.")
+    chosen = [m for m in chosen if m["installed"]]
+    if not chosen:
+        print("\n" + studio.no_models_message("image"))
+        return 2
+    # Quick ones first, so a slow model at the end doesn't hold up the comparison.
+    chosen.sort(key=lambda m: (studio.is_heavy_model(m), studio.image_time(m)["eta_seconds"] or 0))
+    main_settings = Settings(main_data)
+    limit = studio.heavy_image_limit()
+    total = sum(studio.round_seconds([m], 1 if args.one_picture or m.get("free_after") else 2) for m in chosen)
+    aspect = args.aspect or "1:1"
+    print(f"\nTiming {len(chosen)} image model{'s' if len(chosen) != 1 else ''}, "
+          f"{'one picture each' if args.one_picture else 'a first and a warm picture each'}, {aspect}:")
+    print(f'  idea: "{args.prompt}"')
+    for m in chosen:
+        t = studio.image_time(m)
+        print(f"  - {m['name']:<28} about {fmt(t['eta_seconds'])}" + ("" if t["timed"] else "  (not timed on this Mac yet)"))
+    print(f"  About {fmt(total)} in all. Quick means under {fmt(limit)} a picture (Settings: heavy_image_seconds).")
+
+    p = studio.projects.create({"name": f"Image models {time.strftime('%Y-%m-%d %H:%M')}",
+                                "brief": {"description": args.prompt, "aspect_ratio": aspect,
+                                          "duration_seconds": args.seconds, "video_type": "social"}})
+    pid = p["id"]
+    p = studio.select_concept(pid, studio.add_custom_concept(pid, {"title": "Image models", "logline": args.prompt,
+                                                                  "shots": [{"description": args.prompt, "camera": "static"}]})
+                              ["concepts"][0]["id"])
+    sid = p["shots"][0]["id"]
+    rows, failed = [], False
+    for i, m in enumerate(chosen, 1):
+        # Two pictures: the first loads the model (cold), the second shows its time per picture (warm).
+        pictures = 1 if args.one_picture or m.get("free_after") else 2
+        timeout = (args.timeout or float(m.get("time_limit_seconds") or 45 * 60) + 600) * pictures
+        print(f"\n[{i}/{len(chosen)}] {m['name']} ({m['id']})"
+              + (", a first picture then a warm one" if pictures == 2 else ""))
+        t0 = time.time()
+        made = []
+        try:
+            studio.start_images(pid, sid, {"models": [m["id"]], "variations": pictures})
+            wait_idle(studio, pid)
+            c = run_queue(studio, pid, "image", timeout, m["name"])
+            made = [x for x in studio.projects.get(pid)["shots"][0]["images"]
+                    if x.get("model_id") == m["id"] and x["status"] == "done"]
+        except (RuntimeError, ValueError) as e:
+            c = {"status": "failed", "error": str(e)}
+        row = {"model": m["id"], "name": m["name"], "status": "done" if made else c.get("status"),
+               "error": None if made else c.get("error"),
+               "seconds": c.get("elapsed_seconds") or round(time.time() - t0, 1), "prompt": c.get("prompt")}
+        if made:
+            first = made[0]
+            row["file"] = str(studio.projects.asset_path(pid, first["file"]))
+            row["size"] = f"{first.get('width')}x{first.get('height')}"
+            for x in made:   # the same rule as the app: a cold time is kept apart and never decides the tier
+                main_settings.record_time(Studio.stats_key(m, m["id"], None), float(x["elapsed_seconds"]),
+                                          cold=bool(x.get("cold_start")))
+            warm = [x["elapsed_seconds"] for x in made if not x.get("cold_start")]
+            cold = [x["elapsed_seconds"] for x in made if x.get("cold_start")]
+            row["first_seconds"] = cold[0] if cold else None
+            row["seconds"] = warm[-1] if warm else made[-1]["elapsed_seconds"]
+            row["cold_only"] = not warm
+            if warm:
+                row["tier"] = image_tier(row["seconds"], limit)
+                print(f"  done: {fmt(row['seconds'])} a picture"
+                      + (f" (the first, with loading the model, {fmt(row['first_seconds'])})" if cold else "")
+                      + f": {'quick' if row['tier'] == 'quick' else 'stronger (slow)'} on this Mac. Saved for the app.")
+            else:
+                print(f"  done in {fmt(row['seconds'])}, with loading the model. Saved for the app as a first "
+                      f"picture's time; it doesn't decide quick or stronger (time a second picture without "
+                      f"--one-picture for that).")
+            if c.get("status") != "done":
+                failed = True
+                print(f"  The second picture FAILED: {plain(c.get('error'))}")
+        else:
+            failed = True
+            print(f"  FAILED after {fmt(row['seconds'])}: {plain(row['error'])}")
+        rows.append(row)
+        report["steps"].append({"step": "image", **row})
+
+    page = studio.projects.root / pid / "compare.html"
+    page.write_text(compare_html(args.prompt, rows))
+    report["ok"] = not failed
+    report["project_dir"] = str(studio.projects.root / pid)
+    out = test_dir / "last_report.json"
+    out.write_text(json.dumps(report, indent=2, default=str))
+    print("\nSide by side")
+    print(f"  {'model':<28} {'time':>12}  {'':<16} file")
+    for r in rows:
+        kind = {"quick": "quick", "heavy": "stronger (slow)"}.get(r.get("tier"),
+                                                                 "first only" if r.get("cold_only") else r["status"])
+        print(f"  {r['name']:<28} {fmt(r['seconds']):>12}  {kind:<16} {r.get('file') or ''}")
+    print(f"\nTimes saved to {main_settings.stats_path} (the app uses them from now on).")
+    print(f"Compare:  {page}")
+    if shutil.which("open"):
+        print(f'  open "{page}"')
+    print("\nResult: " + ("every model made its picture." if not failed else "something failed; the reason is above."))
+    return 0 if not failed else 1
+
+
+def compare_html(idea: str, rows: list[dict]) -> str:
+    """A plain page with each model's picture, time and prompt side by side."""
+    from html import escape
+    cards = []
+    for r in rows:
+        img = (f'<img src="assets/{escape(Path(r["file"]).name)}" alt="{escape(r["name"])}">' if r.get("file")
+               else f'<p class="err">{escape(r.get("error") or "Failed")}</p>')
+        first = (f' (first picture {escape(fmt(r["first_seconds"]))}, with loading the model)'
+                 if r.get("first_seconds") and not r.get("cold_only") else
+                 " (with loading the model)" if r.get("cold_only") else "")
+        cards.append(f'<figure>{img}<figcaption><b>{escape(r["name"])}</b> · {escape(fmt(r["seconds"]))}{first}'
+                     f'{" · " + escape(r["size"]) if r.get("size") else ""}<br><small>{escape(r.get("prompt") or "")}'
+                     f'</small></figcaption></figure>')
+    return ("<!doctype html><meta charset=utf-8><title>Image models compared</title><style>"
+            "body{font:15px system-ui;margin:24px;background:#fff;color:#111}"
+            "main{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px}"
+            "img{width:100%;border-radius:8px}figure{margin:0}small{color:#666}.err{color:#b00}"
+            f"</style><h1>{escape(idea)}</h1><main>{''.join(cards)}</main>")
 
 
 if __name__ == "__main__":

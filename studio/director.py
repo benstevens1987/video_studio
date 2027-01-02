@@ -28,11 +28,14 @@ is the free, template-based director.
 """
 from __future__ import annotations
 
+import re
+
 import base64
 import json
 from typing import Any
 
 from . import motion
+from .ideas import needs as idea_needs, person_action
 from .projects import LOOK_FIELDS, is_advert, video_type_of
 
 # USD per million tokens: (input, output, cache-read multiplier of the input price).
@@ -139,16 +142,63 @@ def estimate_tokens(action: str, effort: str = "high", images: int = 0, text_cha
         basis = "measured"
     return int(round(inp)), int(round(out)), basis
 
+# One clear moment for SDXL: on Ben's first picture of a person ("A person eating the juiciest burger you've
+# ever seen") both SDXL models drew the bite as a stiff flap of cheese from the lips to the bun, left out the
+# patty, tomato and juice and hid a hand. SDXL can't draw an action half done (a mouth around food, fingers
+# round a cup), and "melting" or "dripping" next to a face turns into strings joining food and face.
+SDXL_MOMENT = ("Show ONE clear, still moment, never an action in the middle: for eating or drinking, the food or "
+               "cup held just in front of the open mouth, about to bite or sip, not touching the lips, its layers or "
+               "label facing the camera (for a burger: the bun, patty, cheese, tomato and lettuce each visible, a "
+               "little juice on the patty); both hands in view, each with five fingers, holding it from below or "
+               "the side. Never write 'melting', 'dripping', 'oozing' or 'stringy' next to a face or mouth: put "
+               "them on the food itself ('juicy patty', 'glossy melted cheese on the patty').")
 STYLE_GUIDES = {
     "sdxl": ("SDXL checkpoint. Write comma-separated descriptive phrases, most important first: subject, "
              "setting, composition, lens/camera, lighting, colour palette, mood, then quality terms such as "
              "'cinematic film still, sharp focus, high detail' (or 'professional advertising photography' for adverts). 35-70 words. Cannot render "
-             "legible text, so never ask for words or logos in the image. Negative prompt IS used: list what "
-             "to avoid (e.g. 'text, watermark, logo, blurry, deformed hands, extra fingers, oversaturated')."),
+             "legible text, so never ask for words or logos in the image. " + SDXL_MOMENT + " Negative prompt IS used: list what "
+             "to avoid (e.g. 'text, watermark, logo, blurry, deformed hands, extra fingers, fused fingers, food "
+             "touching the face, oversaturated')."),
+    "sdxl_anime": ("Animagine XL 4.0 (anime SDXL, trained on tags). Write comma-separated Danbooru-style tags, in "
+                   "this order: the count and kind of people (1girl, 1boy, 2girls, no humans...), what they do, "
+                   "then everything else (clothes, setting, lighting, camera angle), and end with exactly "
+                   "'masterpiece, high score, great score, absurdres'. 25-60 words; plain sentences work badly. "
+                   "Hands can go wrong: " + SDXL_MOMENT + " No text or logos. Negative prompt IS used; start "
+                   "from 'lowres, bad anatomy, bad hands, text, error, missing finger, extra digits, fewer "
+                   "digits, cropped, worst quality, low quality, low score, bad score, average score, signature, "
+                   "watermark, username, blurry'."),
     "natural": ("FLUX model. Write one flowing natural-language paragraph, 50-100 words, like briefing a "
                 "photographer: subject, setting, composition, camera/lens, lighting, palette, mood. It can "
                 "render short text: put any exact on-image words in double quotes, otherwise say 'no text'. "
                 "Negative prompt is ignored: return an empty string."),
+    # Z-Image Turbo's model card: a natural description, photoreal people and bilingual text are its
+    # strengths; it is distilled to 8 steps at guidance 0 (cfg 1 in ComfyUI), so the negative is ignored.
+    "zimage": ("Z-Image Turbo (photoreal, strong at people and hands). Write one detailed natural-language "
+               "description, 60-120 words, the way its model card's examples do: who is there (age, look, "
+               "clothes), exactly what their hands and mouth are doing and what they hold or eat, described "
+               "part by part (for food: each layer or ingredient that should show), the setting, the camera "
+               "and framing, the light and the mood. Say where each hand is. It renders short text well: put "
+               "exact words in double quotes, otherwise say 'no text'. Negative prompt is ignored (guidance "
+               "is off): return an empty string and put anything to avoid as a positive instruction."),
+    # FLUX.2 [klein]'s model card: prompt following depends heavily on the prompting style; describe the
+    # scene as prose, subject first; cfg 1 (distilled) ignores the negative.
+    "flux2": ("FLUX.2 klein 4B (distilled, follows prose closely). Write one natural-language paragraph, 50-100 "
+              "words: the subject first and what it is doing, then the setting, composition, camera/lens, "
+              "lighting, palette and mood. For people, say what each hand holds and where the food or cup is "
+              "relative to the mouth. Short text can be rendered (exact words in double quotes), otherwise "
+              "say 'no text'. Negative prompt is ignored: return an empty string."),
+    # Qwen-Image-2512's model card: long, detailed prompts (its examples run 80-150 words) and much better
+    # people, faces and hands than before; a real negative prompt (cfg 1 here with the Lightning LoRA, so
+    # it matters little).
+    "qwen_image": ("Qwen-Image 2512 (20B; the strongest at people, faces, hands and objects in use, and at "
+                   "text). Write one long, concrete natural-language description, 80-150 words, as its model "
+                   "card's examples do: the person (age, look, expression, clothes), their pose and exactly "
+                   "what the hands and mouth do with the object (the bite, the sip, the grip), the object's "
+                   "parts and textures, the setting and background objects, the light, the camera and the "
+                   "style (e.g. 'a casual phone snapshot', 'a cinematic film still'). It renders text "
+                   "accurately: put exact words in double quotes. Negative prompt is used a little: list "
+                   "artefacts to avoid (e.g. 'low resolution, deformed limbs, deformed fingers, waxy skin, "
+                   "oversaturated, AI look, messy composition, blurry text')."),
 }
 # Real LTX-Video clips barely left the start image when the prompt said the subject "stands", "holds
 # still" or "slowly turns its head" and the negative banned "fast motion" and "camera shake"; with a
@@ -392,13 +442,27 @@ def _video_prompts_schema(ids: list[str]) -> dict:
     return _obj({"prompts": {"type": "array", "items": _obj(item)}})
 
 
-def _review_schema(ids: list[str]) -> dict:
-    return _obj({
+def _review_schema(ids: list[str], kind: str = "video") -> dict:
+    """``main_flaw`` (images): the biggest flaw, in one short line, shown when no picture is good enough."""
+    props = {
         "reviews": {"type": "array", "items": _obj({
             "candidate_id": {"type": "string", "enum": ids}, "score": {"type": "integer"},
             "strengths": STR, "issues": STR})},
         "pick_id": {"type": "string", "enum": ids}, "summary": STR,
-    })
+    }
+    if kind == "image":
+        props["main_flaw"] = STR
+    return _obj(props)
+
+
+def fix_notes_text(shot: dict | None) -> str:
+    """For "Try again with these fixes" and "Try the stronger model": what went wrong with the earlier
+    pictures (the review's flaws and the person's own words), for the director to fix."""
+    notes = [str(n) for n in ((shot or {}).get("fix_notes") or []) if str(n).strip()]
+    if not notes:
+        return ""
+    return ("\n\nThe earlier pictures of this shot weren't good enough. Write new prompts that fix this (keep the "
+            "same idea; the person's words come first):\n" + "\n".join(f"- {n}" for n in notes))
 
 
 LOOK_SCHEMA = _obj({"visual_style": STR, "palette": {"type": "array", "items": STR}, "mood": STR,
@@ -508,7 +572,7 @@ class PromptDirector(BaseDirector):
     def image_prompts(self, brief, references, concept, shot, models, ref_images):
         content = self._images(ref_images) + [{"type": "text", "text": (
             f"Client brief:\n{brief_text(brief, references)}\n\n{_concept_text(concept, shot)}\n\n"
-            + self._image_prompts_ask(brief, models))}]
+            + self._image_prompts_ask(brief, models) + fix_notes_text(shot))}]
         return self._call("image_prompts", content, _prompts_schema([m["id"] for m in models]))
 
     def plan_and_image_prompts(self, brief, references, concept, shot, models, ref_images):
@@ -525,7 +589,7 @@ class PromptDirector(BaseDirector):
                 + ". Then write the prompts so every one follows that look.\n\n")
         content = self._images(ref_images) + [{"type": "text", "text": (
             f"Client brief:\n{brief_text(brief, references)}\n\n{_concept_text(concept, shot)}\n\n"
-            + plan + self._image_prompts_ask(brief, models))}]
+            + plan + self._image_prompts_ask(brief, models) + fix_notes_text(shot))}]
         return self._call("plan_image_prompts", content, _plan_prompts_schema([m["id"] for m in models]))
 
     def review(self, brief, references, concept, shot, items, kind="image"):
@@ -554,8 +618,12 @@ class PromptDirector(BaseDirector):
             f"{'brand fit' if is_advert(brief) else 'fit with the concept and mood'} and {judge}. Name the "
             f"best one (pick_id) and give a one-paragraph summary. Be concrete and honest about flaws "
             f"(warped hands, garbled text, plastic skin"
-            f"{', wrong product details' if is_advert(brief) else ', inconsistent characters'}).")})
-        return self._call("review", blocks, _review_schema([i[0] for i in items]), effort="medium")
+            f"{', wrong product details' if is_advert(brief) else ', inconsistent characters'}"
+            f"{', food or drink touching the face wrongly, missing parts of the food' if kind == 'image' else ''})."
+            + (" In main_flaw, name the biggest flaw the pictures share, in one short plain sentence a "
+               "non-expert understands (e.g. 'The cheese runs from her lips to the bun like a tongue')."
+               if kind == "image" else ""))})
+        return self._call("review", blocks, _review_schema([i[0] for i in items], kind), effort="medium")
 
     def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0, takes=None):
         """Motion prompts for each model, in one call. ``takes``: {model id: how many takes} (default 1
@@ -807,6 +875,69 @@ _LEADS = ("a short film about", "short film about", "a music video for", "a musi
           "a story about", "an advert for", "an ad for", "a commercial for")
 
 
+_RUNNY = re.compile(r"\b(melting|melted|dripping|drips|dripped|oozing|oozes|stringy|gooey|runny)\b\s*", re.I)
+_EAT = re.compile(r"\b(eats?|eating|ate|bites?|biting|bit into|takes? a bite of|taking a bite of|munch(?:es|ing)?|"
+                  r"devour(?:s|ing)?|chew(?:s|ing)?)\b", re.I)
+_DRINK = re.compile(r"\b(drinks?|drinking|drank|sips?|sipping|gulps?|gulping|slurps?|slurping)\b", re.I)
+# What a drink is held in: the one the idea names, else the usual one for the drink, else "the glass".
+_VESSEL = re.compile(r"\b(bottle|glass|can|mug|cup|pint|flute|tumbler|teacup|carton|jar|goblet|stein|"
+                     r"coconut|thermos|flask)s?\b", re.I)
+_DRINK_VESSEL = [(r"beer|lager|ale|cider|kombucha", "bottle"), (r"coffee|tea|latte|cappuccino|espresso|cocoa|"
+                  r"hot chocolate|flat white|americano", "cup"), (r"cola|soda|energy drink|fizzy|lemonade", "can"),
+                 (r"wine|champagne|prosecco|cocktail|whisky|whiskey|gin|juice|milk|water|smoothie", "glass")]
+
+
+def _vessel(text: str) -> str:
+    m = _VESSEL.search(text)
+    if m:
+        return m.group(1).lower()
+    for words, vessel in _DRINK_VESSEL:
+        if re.search(rf"\b({words})\b", text, re.I):
+            return vessel
+    return "glass"
+
+
+def _about(m: re.Match, verb: str) -> str:
+    """"about to <verb>", with "is" for a verb that said it by itself ("A man eats" -> "A man is about to")."""
+    w = m.group(0).lower()
+    finite = w in ("ate", "drank") or (w.endswith("s") and not w.endswith("ss"))
+    return ("is about to " if finite else "about to ") + verb
+
+
+def sdxl_moment(desc: str) -> str:
+    """An action in the middle turned into one clear moment SDXL can draw (SDXL_MOMENT), only when a person
+    does the eating or drinking (``ideas.person_action``; "The soup tastes great" stays as it is): eating
+    becomes the food held just in front of the open mouth with its layers facing the camera, drinking the
+    drink's own bottle, glass, can or mug just before the lips, and no 'melting' or 'dripping' words near
+    the face."""
+    action = person_action(desc)
+    if not action:
+        return str(desc or "").strip()
+    d = _RUNNY.sub("", str(desc or "")).strip()
+    if action == "eat" and _EAT.search(d):
+        d = _EAT.sub(lambda m: _about(m, "bite into"), d, count=1)
+        layers = ("bun, juicy patty, melted cheese on the patty, tomato and lettuce each visible"
+                  if re.search(r"\b(burger|cheeseburger|hamburger|sandwich|sub|wrap|taco)\b", d, re.I)
+                  else "every part of the food visible")
+        return (d.rstrip(". ") + ", held in both hands just in front of the open mouth, not touching the lips, "
+                f"its layers facing the camera, {layers}, five fingers on each hand")
+    if action == "drink" and _DRINK.search(d):
+        d = _DRINK.sub(lambda m: _about(m, "sip"), d, count=1)
+        d = re.sub(rf"\babout to sip (?:from |out of )?(?=(?:a|an|the|her|his|their|my|your) (?:\w+ )?{_VESSEL.pattern[2:]})",
+                   "about to sip from ", d, flags=re.I)
+        return d.rstrip(". ") + f", the {_vessel(d)} held just below the lips, hand wrapped around it, five fingers"
+    return d
+
+
+def offline_fix_words(notes) -> str:
+    """The person's own words from "Try again with these fixes" (the offline templates can't read a review)."""
+    for n in notes or []:
+        n = str(n)
+        if n.startswith("The person says: "):
+            return n[len("The person says: "):].strip()
+    return ""
+
+
 def _subject(brief: dict) -> str:
     """A short subject phrase from the description: 'a short film about a lighthouse keeper' -> 'a lighthouse keeper'."""
     text = " ".join(str((brief or {}).get("description") or "").split()).rstrip(".!")
@@ -1014,15 +1145,27 @@ class OfflineDirector(BaseDirector):
         light = _clean(c.get("lighting"))   # from the approved theme, on shots after the first
         rec = _recurring_text(c.get("recurring"))
         prompts = []
+        touch = "touch" in idea_needs(desc, brief.get("description"))
+        fix = offline_fix_words((shot or {}).get("fix_notes"))
         for m in models:
-            if m.get("prompt_style") == "sdxl":
-                parts = [desc, rec, look["setting"], look["visual_style"], f"{palette} colour palette", f"{look['mood']} mood",
+            style = m.get("prompt_style")
+            if style == "sdxl_anime":
+                tags = [sdxl_moment(desc) if touch else desc, rec, look["setting"], f"{palette} colours",
+                        f"{look['mood']} mood", light or "soft lighting", fix,
+                        "masterpiece, high score, great score, absurdres"]
+                prompt = ", ".join(x.strip(" ,.") for x in tags if x and x.strip(" ,."))
+                neg = ", ".join(x for x in [m.get("negative") or "lowres, bad anatomy, bad hands, text, watermark", avoid] if x)
+            elif style == "sdxl":
+                parts = [sdxl_moment(desc) if touch else desc, rec, look["setting"], look["visual_style"],
+                         f"{palette} colour palette", f"{look['mood']} mood", fix,
                          kind_look, ("85mm lens, " if ad else "35mm lens, ") + light if light else
                          ("85mm lens, softbox lighting" if ad else "35mm lens, motivated natural lighting"),
                          "sharp focus, high detail"]
                 prompt = ", ".join(x.strip(" ,.") for x in parts if x and x.strip(" ,."))
                 neg = ", ".join(x for x in ["text, watermark, logo, blurry, lowres, deformed, extra fingers, "
-                                            "oversaturated, cluttered background", avoid] if x)
+                                            "oversaturated, cluttered background"
+                                            + (", fused fingers, food touching the face, cheese on the lips"
+                                               if touch else ""), avoid] if x)
             else:
                 prompt = (f"A {kind_look}: {desc.rstrip('.')}. The setting is {look['setting'].rstrip('.')}, "
                           f"styled as {look['visual_style'].rstrip('.')}, with a {palette} palette and a "
@@ -1032,7 +1175,9 @@ class OfflineDirector(BaseDirector):
                              if light else
                              "Shot on an 85mm lens with soft, directional light, crisp focus on the product, no text."
                              if ad else "Shot on a 35mm lens with motivated, atmospheric light, no text.")
-                          + (f" Avoid {avoid.rstrip('.')}." if avoid else ""))
+                          + (f" Avoid {avoid.rstrip('.')}." if avoid else "")
+                          + (" Show where each hand is and exactly what it holds." if touch else "")
+                          + (f" {fix.rstrip('.')}." if fix else ""))
                 neg = ""
             prompts.append({"model_id": m["id"], "prompt": " ".join(prompt.split()), "negative_prompt": neg})
         return {"prompts": prompts}

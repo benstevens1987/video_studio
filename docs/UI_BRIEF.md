@@ -114,6 +114,30 @@ Big "New video" primary button. An empty state with a short explainer of the wor
    **"Brief the director"** → `POST /api/projects` with `auto_concepts: true`, then navigate to
    the project.
 
+### 3a. Choose the image models, then quick ones first (task 06c)
+- **Before a video's first images**, the images screen shows "Choose your image models" in place of the
+  empty grid (`GET /api/projects/<id>/images/choices`): one list with hairline dividers, the whole row
+  clickable with a tick box, grouped "Quick models" and "Stronger models · Over 3 min per image". Each row
+  has the model's style in a few words and "About N min per image · Not timed on this Mac yet" (or
+  "Measured on this Mac"). A model's first picture also loads it from disk: once that was timed the row says
+  "(the first one about N min more, to load the model)", and a time measured only on first pictures says
+  "(timed only on first images, with loading the model)"; the footer's total counts the loading once per
+  model. Models not installed sit in a collapsed "Not installed (N)" with their download
+  size and the command (Copy command); the app never downloads them. The footer (`.action-bar`) says
+  "4 images · About 8 min", "1 stronger model saved for later." and has **Make images** (disabled when
+  nothing is ticked), which sends `POST …/shots/<sid>/images {models, remember: true}`. Nothing starts by
+  itself. At 375 px the row stacks and the button is full width; from 700 px the time is right-aligned; the
+  list is capped at 880 px.
+- **After a round**, one notice above the grid (`GET /api/projects/<id>/images/plan`), never two:
+  - *Warning* "These images could be better" when the review's best score is under 7: the main flaw in one
+    line, "We can try the same models again with clearer instructions. About N min.", an optional
+    "What's wrong?" input, **Try again with these fixes** (`POST …/images/fixes {comment}`), then "Or try
+    Qwen-Image 2512. About 5 min per image, 20 min in total. We'll keep your earlier images." with
+    **Try the stronger model** (`POST …/images/stronger {comment}`).
+  - *Info* "No images approved yet" with **Try the stronger model** when nothing is approved.
+  - While it runs: "Stronger images are on their way" with the time left, no button.
+  - No stronger model installed: "A stronger model is available to install", its download size and command.
+
 ### 3b. Exploration round: approve several images, get example clips from all of them
 Before the full shot list, the hero shot gets an **exploration round** (see "Exploration round" in
 `docs/API.md`). The server owns it, so it carries on after a reload or with the page closed: the screens

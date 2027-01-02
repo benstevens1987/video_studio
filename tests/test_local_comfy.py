@@ -268,6 +268,7 @@ class StudioInstalledTests(unittest.TestCase):
 
 class FakeComfyHandler(BaseHTTPRequestHandler):
     files: dict = {}
+    missing_nodes: set = set()   # node types this fake ComfyUI doesn't have (it has every other one)
 
     def log_message(self, *a):
         pass
@@ -287,7 +288,8 @@ class FakeComfyHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/models/"):
             return self._send(200, sorted(self.files.get(self.path.rsplit("/", 1)[1], [])))
         if self.path.startswith("/object_info/"):
-            return self._send(200, {})
+            name = self.path.rsplit("/", 1)[1]
+            return self._send(200, {} if name in self.missing_nodes else {name: {"input": {}}})
         if self.path.startswith("/history/"):
             pid = self.path.rsplit("/", 1)[1]
             return self._send(200, {pid: {"status": {"status_str": "success", "completed": True},
@@ -364,6 +366,52 @@ class RealTestScriptTests(unittest.TestCase):
         self.assertIn("[1/2] Image: DreamShaper XL Lightning", out)
         self.assertIn("Stable Video Diffusion XT", out)
         self.assertIn("Result: it worked.", out)
+
+    def test_time_images_times_each_installed_model_and_saves_the_times(self):
+        FakeComfyHandler.files = {"checkpoints": ["DreamShaperXL_Lightning.safetensors"],
+                                  "diffusion_models": ["z_image_turbo_bf16.safetensors"],
+                                  "text_encoders": ["qwen_3_4b.safetensors"], "vae": ["ae.safetensors"]}
+        code, out = self.run_script("--time-images")
+        self.assertEqual(code, 0, out)
+        self.assertIn("juiciest burger", out)
+        self.assertIn("not timed on this Mac yet", out)
+        self.assertIn("DreamShaper XL Lightning", out)
+        self.assertIn("Z-Image Turbo", out)
+        stats = json.loads((self.data / "model_stats.json").read_text())   # the main data folder: the app reads it
+        self.assertEqual(set(stats), {"dreamshaper_xl_lightning", "z_image_turbo"})
+        for st in stats.values():   # the first picture loads the model: kept apart from the warm one
+            self.assertEqual((st["cold_runs"], st["warm_runs"]), (1, 1), st)
+        self.assertIn("with loading the model", out)
+        report = json.loads((self.data / "real_test" / "last_report.json").read_text())
+        page = Path(report["project_dir"]) / "compare.html"
+        self.assertIn("<img", page.read_text())
+        self.assertFalse(any(s["step"] == "clip" for s in report["steps"]))   # images only
+
+    def test_time_images_one_picture_is_saved_as_a_first_time(self):
+        FakeComfyHandler.files = {"checkpoints": ["DreamShaperXL_Lightning.safetensors"]}
+        code, out = self.run_script("--time-images", "--one-picture")
+        self.assertEqual(code, 0, out)
+        st = json.loads((self.data / "model_stats.json").read_text())["dreamshaper_xl_lightning"]
+        self.assertEqual((st["cold_runs"], st["warm_runs"]), (1, 0), "it never decides quick or stronger")
+        self.assertIn("doesn't decide quick or stronger", out)
+
+    def test_time_images_says_which_nodes_an_old_comfyui_lacks(self):
+        FakeComfyHandler.files = {"diffusion_models": ["z_image_turbo_bf16.safetensors"],
+                                  "text_encoders": ["qwen_3_4b.safetensors"], "vae": ["ae.safetensors"]}
+        FakeComfyHandler.missing_nodes = {"ModelComputeDtype"}
+        try:
+            code, out = self.run_script("--time-images")
+        finally:
+            FakeComfyHandler.missing_nodes = set()
+        self.assertEqual(code, 1)
+        self.assertIn("doesn't have the nodes Z-Image Turbo needs (ModelComputeDtype)", out)
+        self.assertIn("Update ComfyUI", out)
+        self.assertFalse((self.data / "model_stats.json").exists())   # a failure is never saved as a time
+
+    def test_time_images_unknown_model(self):
+        FakeComfyHandler.files = {"checkpoints": ["DreamShaperXL_Lightning.safetensors"]}
+        with self.assertRaises(SystemExit):
+            self.run_script("--time-images", "--models", "nope")
 
     def test_comfyui_not_running(self):
         (self.data / "settings.json").write_text(json.dumps({"comfy_url": "http://127.0.0.1:9"}))
