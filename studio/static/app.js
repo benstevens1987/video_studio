@@ -785,7 +785,7 @@
     };
     return h("div", { class: "notice", "data-tone": "warn", role: "status", style: { marginBottom: "20px" } }, icon("alert"), h("div", null,
       h("strong", { text: off.message }),
-      h("p", { class: "muted", text: `${plural(off.waiting, "picture or clip", "pictures and clips")} of this video ${off.waiting === 1 ? "is" : "are"} kept waiting, and nothing has started yet.` }),
+      h("p", { class: "muted", text: `${plural(off.waiting, "picture or clip", "pictures or clips")} of this video ${off.waiting === 1 ? "is" : "are"} waiting. Nothing has started yet.` }),
       h("div", { class: "actions" }, h("button", { type: "button", class: "btn", onclick: check }, icon("retry"), "Check again"))));
   }
 
@@ -855,7 +855,12 @@
       const d = safeJson(e.data);
       if (!d) return;
       lastSeq = d.seq;
-      if (d.queue) state.queue = d.queue;
+      if (d.queue) {
+        // ComfyUI went away or came back: the connection label follows.
+        const was = state.queue && state.queue.comfyui, now = d.queue.comfyui;
+        state.queue = d.queue;
+        if (now && now.checked && (!was || was.ok !== now.ok)) loadHealth();
+      }
       onChange(d.project_ids || []);
     });
     es.onerror = () => {
@@ -2514,7 +2519,7 @@
       if (e.data || e.inflight || e.timer) return e;
       e.inflight = true;
       const q = new URLSearchParams(query).toString();
-      api("GET", `/api/projects/${pid}/things/pictures${q ? `?${q}` : ""}`)
+      api("GET", `/api/projects/${pid}/things/pictures` + (q ? `?${q}` : ""))
         .then((out) => { e.data = out; e.error = null; e.failures = 0; })
         .catch((err) => {
           e.failures += 1;
@@ -2563,8 +2568,8 @@
         models: models.length ? models : null, allPhotos: !todo };
     }
     // One model row of the choice for pictures of things (quick and stronger ones, each with its time).
-    function thingModelRow(r, set, onChange) {
-      const box = h("input", { type: "checkbox", checked: set.has(r.id), "aria-label": r.name });
+    function thingModelRow(r, set, onChange, scope) {
+      const box = h("input", { type: "checkbox", checked: set.has(r.id), "aria-label": r.name, "data-focus-key": `${scope}:${r.id}` });
       box.onchange = () => { if (box.checked) set.add(r.id); else set.delete(r.id); onChange(); };
       return h("label", { class: "model-row" }, box,
         h("span", { class: "model-text" }, h("span", { class: "model-name" }, r.name, r.heavy ? h("span", { class: "muted small", text: " · Stronger, slower" }) : null),
@@ -2582,9 +2587,9 @@
       return h("section", { class: "thing-models", "aria-labelledby": "thing-models-h" },
         h("h2", { id: "thing-models-h", text: "Image models for these pictures" }),
         h("p", { class: "muted small", text: "Each ticked model makes one picture of each thing." }),
-        quick.length ? h("div", { class: "model-list" }, quick.map((r) => thingModelRow(r, thingTicked, changed))) : null,
+        quick.length ? h("div", { class: "model-list" }, quick.map((r) => thingModelRow(r, thingTicked, changed, "list"))) : null,
         heavy.length ? h("h3", { class: "model-group", text: "Stronger models" }) : null,
-        heavy.length ? h("div", { class: "model-list" }, heavy.map((r) => thingModelRow(r, thingTicked, changed))) : null,
+        heavy.length ? h("div", { class: "model-list" }, heavy.map((r) => thingModelRow(r, thingTicked, changed, "list"))) : null,
         h("p", { class: "thing-models-line", role: "status", text: thingTicked.size ? line : "Tick at least one image model." }));
     }
     // "Make more" on a thing: the same choice for that thing (stronger models too), its count and time; the
@@ -2605,7 +2610,7 @@
       };
       return h("div", { class: "thing-more", role: "group", "aria-label": `More pictures of ${x.name}` },
         h("strong", { text: `More pictures of ${x.name}` }),
-        h("div", { class: "model-list" }, rows.map((r) => thingModelRow(r, set, changed))),
+        h("div", { class: "model-list" }, rows.map((r) => thingModelRow(r, set, changed, `more-${x.id}`))),
         h("p", { class: "thing-models-line", role: "status", text: line }),
         h("div", { class: "actions" },
           h("button", { type: "button", class: "btn btn-primary", disabled: !models.length || !!p.busy, onclick: send },
@@ -2800,8 +2805,13 @@
       // Rows and fields are reused, so typing survives; moving them would drop the focus, so it is put back.
       const ae = document.activeElement;
       const keep = ae && thingsBox.contains(ae) && ae.tagName === "INPUT" ? { el: ae, a: ae.selectionStart, b: ae.selectionEnd } : null;
+      const focusKey = ae && thingsBox.contains(ae) ? ae.getAttribute("data-focus-key") : null;   // a model checkbox
       const tp = thingPanel(p);
       thingsBox.replaceChildren(...(tp ? [tp] : []));
+      if (focusKey) {
+        const again = [...thingsBox.querySelectorAll("[data-focus-key]")].find((n) => n.getAttribute("data-focus-key") === focusKey);
+        if (again) again.focus({ preventScroll: true });
+      }
       if (keep && keep.el.isConnected && document.activeElement !== keep.el) {
         keep.el.focus({ preventScroll: true });
         try { keep.el.setSelectionRange(keep.a, keep.b); } catch (_) { /* not a text field */ }

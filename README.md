@@ -147,7 +147,12 @@ How it picks: a folder you name (`--comfy-dir`, or `comfy_dir` in Settings) → 
 `comfyui_version.py`) → the only one found. A folder you named only takes the running ComfyUI's model-folder options
 when it is matched by its command line or the folder it runs from; a matching version alone isn't enough. It looks in `~/ComfyUI`, `~/Documents/ComfyUI`, the ComfyUI desktop app, Pinokio, and searches three levels
 into your home folder (so `~/Some-Folder/<name>/` installs are found). **If it finds several and none is running,
-it lists them and asks; it never guesses.** Paths with spaces work everywhere.
+it uses the one last seen running** (`data/comfy_launch.json` keeps when each install was last seen, however it was
+started: from Terminal, e.g. with `--models-directory`, or by the ComfyUI desktop app with
+`--extra-model-paths-config` and a relative `main.py`). If that can't be told (none of them seen yet), it lists
+them, says so, and prints the exact command for each, e.g.
+`COMFY_DIR="/Users/ben/ComfyUI-Installs/Personal Video" ./scripts/start.sh`; it never guesses. Paths with spaces
+work everywhere.
 
 Models are read from that install's `models/` folder **plus every folder in its `extra_model_paths.yaml`** (for
 example a models folder shared by several installs). Like ComfyUI, the studio reads that file only from the code
@@ -163,7 +168,21 @@ with (or opens the desktop app, which uses port 8000, so the studio moves to 801
 ComfyUI running, it won't start it without your shared models folder:** it asks you to start ComfyUI the way you
 usually do once, then run `./scripts/start.sh` again. (`COMFY_START=plain ./scripts/start.sh` starts it with no
 extra options.) A ComfyUI installed by `setup_mac.sh --install-comfyui` is recorded as started with no extra
-options, so `start.sh` starts it straight away. Both scripts run with the bash 3.2 that comes with macOS.
+options, so `start.sh` starts it straight away. With two installs (say `~/ComfyUI-Installs/ComfyUI` and
+`~/ComfyUI-Installs/Personal Video`) and none running, `start.sh` starts the one last seen running, with the options
+it had then (or opens the desktop app if that is what started it last time); when it can't tell which, it says so
+with the `COMFY_DIR="…" ./scripts/start.sh` command for each and stops, rather than open the studio without ComfyUI.
+Both scripts run with the bash 3.2 that comes with macOS.
+
+**When ComfyUI is off** (closed, or still starting), the studio starts no pictures or clips. What you ask for is
+kept waiting, each card says "Waiting for ComfyUI", and the page says "ComfyUI isn't running. Open it, and this
+carries on by itself." with a "Check again" button. The studio asks every few seconds; once ComfyUI answers it
+looks again at which models are installed, and nothing runs with a model whose files are missing: work chosen
+while ComfyUI was off gets an installed model of the same kind instead (the card says which, e.g. "FLUX.1 schnell
+isn't installed in your ComfyUI, so this was made with Z-Image Turbo instead."); a model you ticked while ComfyUI
+answered fails with a plain message naming the missing files. A job ComfyUI drops because it was closed goes back
+in the queue instead of failing. (In demo mode, `VIDEO_STUDIO_DEMO_COMFY_OFF=/path/to/flag` pretends ComfyUI is off
+while that file exists.)
 
 ### Which models are installed (nothing is downloaded for you)
 

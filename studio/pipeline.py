@@ -2932,6 +2932,12 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             s, c = find_candidate(p, cid)
             if not c or c["status"] != "queued":
                 return
+            # Models the other pictures of the same round (or of the same thing) already use, so a stand-in
+            # for a missing model is a different one where possible.
+            taken = {x.get("model_id") for x in (s.get("images", []) + s.get("videos", []))
+                     if x is not c and x["status"] not in ("failed", "cancelled")
+                     and x.get("round_id") == c.get("round_id") and x.get("thing_id") == c.get("thing_id")
+                     and x.get("source_image_id") == c.get("source_image_id")}
             c = dict(c)
             brief = dict(p["brief"])
             source_file = init_file = None
@@ -2963,7 +2969,14 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             if missing and c.get("models_unchecked"):
                 # Chosen while ComfyUI couldn't say what it has (e.g. it was off): an installed model of the
                 # same kind stands in, and the card says so. Never a model whose files are missing.
-                alt = self._stand_in(model, c)
+                alt = self._stand_in(model, c, taken)
+                if alt is None and self._stand_in(model, c):
+                    # Every installed model already makes one of these: this one is left out, not doubled.
+                    note = (f"{model['name']} isn't installed in your ComfyUI, and each installed model already "
+                            f"makes one of these, so this one was left out.")
+                    self._update(pid, cid, status="cancelled", stage="cancelled", model_note=note, finished_at=now())
+                    self._log_note(pid, note)
+                    return
                 if alt:
                     note = (f"{model['name']} isn't installed in your ComfyUI, so this was made with "
                             f"{alt['name']} instead.")
@@ -3138,10 +3151,11 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             self._build_tick(pid)
             self._advance(pid)
 
-    def _stand_in(self, model: dict, c: dict) -> dict | None:
+    def _stand_in(self, model: dict, c: dict, taken=()) -> dict | None:
         """An installed model of the same kind to use instead of ``model`` (whose files are missing): the
-        usual choice first (quick ones), then any installed one, quick before heavy. A scene made from
-        approved pictures needs a model that takes pictures too. None when nothing fits."""
+        usual choice first (quick ones), then any installed one, quick before heavy, and none in ``taken``
+        (already used by the round's other pictures). A scene made from approved pictures needs a model
+        that takes pictures too. None when nothing fits."""
         inst = self.installed()
         if inst is None:
             return None
@@ -3151,7 +3165,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         order += [m["id"] for m in rest if m["id"] not in order]
         for mid in order:
             m = self.registry.get(mid)
-            if not m or m["id"] == model["id"] or m["kind"] != kind:
+            if not m or m["id"] == model["id"] or m["kind"] != kind or m["id"] in taken:
                 continue
             if c.get("reference_image_ids") and not m.get("references"):
                 continue

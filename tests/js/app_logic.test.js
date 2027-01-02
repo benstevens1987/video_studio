@@ -580,6 +580,61 @@ test("06f: the estimate is the server's count for the ticked models", () => {
   assert.equal(L.thingEstimate(plan, 2, null).n, 4, "chooser not loaded: the server's default models");
 });
 
+// 06g · choosing models, and ComfyUI being off ------------------------------------------------------
+test("06g 4: a failed plan shows its reason, keeps Make pictures usable, and is asked again with backoff", () => {
+  const f = L.thingEstimate({ error: "The studio didn’t answer." }, 2, null);
+  assert.equal(f.waiting, false, "never stuck on Working out the time…");
+  assert.equal(f.error, "The studio didn’t answer.");
+  assert.equal(L.thingEstimate(null, 2, null).waiting, true, "before any answer it still waits");
+  const delays = [1, 2, 3, 4, 5, 6, 7].map(L.retryDelay);
+  assert.deepEqual(delays.slice(0, 4), [2000, 4000, 8000, 16000], "doubles after each failure");
+  assert.ok(delays.every((d, i) => i === 0 || d >= delays[i - 1]));
+  assert.equal(L.retryDelay(20), 60000, "at most a minute");
+  assert.equal(L.retryDelay(0), 2000);
+});
+
+test("06g 4: the images view asks for the plan through the backoff, never on every update", () => {
+  const src = require("node:fs").readFileSync(path.join(__dirname, "..", "..", "studio", "static", "app.js"), "utf8");
+  const view = src.slice(src.indexOf("function planFor("), src.indexOf("function thingModelRow("));
+  assert.match(view, /Logic\.retryDelay\(e\.failures\)/);
+  assert.match(view, /if \(e\.data \|\| e\.inflight \|\| e\.timer\) return e;/, "no second request while one waits");
+  assert.doesNotMatch(view, /thingKey = null/);
+  assert.match(view, /Couldn’t work out the time/);
+});
+
+test("06g 7: the models line names every chosen model with the count and time", () => {
+  const plan = { models: [{ name: "Z-Image Turbo" }, { name: "FLUX.2 klein" }, { name: "Qwen-Image 2512" }],
+    picture_count: 6, estimate_seconds: 1800, chosen_by: "you" };
+  assert.equal(L.thingModelsLine(plan), "With Z-Image Turbo, FLUX.2 klein and Qwen-Image 2512: 6 pictures · about 30 min on this Mac");
+  assert.match(L.thingModelsLine({ ...plan, models: plan.models.slice(0, 2), chosen_by: "default", picture_count: 1 }),
+    /^With Z-Image Turbo and FLUX\.2 klein \(two quick models; tick others to change\): 1 picture ·/);
+  assert.equal(L.thingModelsLine({ error: "x" }), "");
+  assert.equal(L.joinNames(["A"]), "A");
+  assert.equal(L.joinNames([]), "");
+});
+
+test("06g 1: ComfyUI off says so while this video's work waits, and not once it answers", () => {
+  const p = project({ images: [img("a", { status: "queued", waiting_for_comfy: true }), img("b")] });
+  const off = { comfyui: { ok: false, checked: true, message: "x", waiting: 1 } };
+  assert.deepEqual(L.comfyOff(off, p), { message: L.COMFY_OFF, waiting: 1 });
+  assert.match(L.COMFY_OFF, /^ComfyUI isn’t running\. Open it, and this carries on by itself\.$/);
+  assert.equal(L.comfyOff({ comfyui: { ok: true, checked: true } }, p), null, "it answers: no notice");
+  assert.equal(L.comfyOff(off, project({ images: [img("b")] })), null, "nothing of this video waits");
+  const things = project({}, { things: { status: "pictures", items: [], images: [img("t", { status: "queued" })] } });
+  assert.equal(L.comfyOff(off, things).waiting, 1, "pictures of things count too");
+  assert.equal(L.comfyOff(null, p).waiting, 1, "queue not loaded yet: the marks on the pictures say so");
+});
+
+test("06g 6: a failed picture's card keeps the Terminal command apart", () => {
+  const c = { status: "failed", error: "FLUX.1 schnell isn't installed. Nothing was downloaded. To get it: python3 scripts/download_models.py --models flux_schnell.",
+    error_short: "FLUX.1 schnell isn't installed. Nothing was downloaded.", fix_command: "python3 scripts/download_models.py --models flux_schnell" };
+  const out = L.failedCardText(c);
+  assert.equal(out.text, "FLUX.1 schnell isn't installed. Nothing was downloaded.");
+  assert.equal(out.command, "python3 scripts/download_models.py --models flux_schnell");
+  assert.doesNotMatch(out.text, /python3/);
+  assert.deepEqual(L.failedCardText({ status: "failed", error: "" }), { text: "Something went wrong making this picture.", command: null });
+});
+
 // 06b · Connect your AI ----------------------------------------------------------------------------
 const prog = (id, state, extra = {}) => ({ id, name: id === "claude" ? "Claude" : "ChatGPT", program: id === "claude" ? "Claude Code" : "Codex",
   provider: id === "claude" ? "claude_cli" : "codex_cli", state, ready: state === "ready", plan: null, signin: null, ...extra });
