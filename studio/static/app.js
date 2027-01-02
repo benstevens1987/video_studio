@@ -897,7 +897,10 @@
       if (view && view.update) view.update(); // e.g. disable the concept buttons
       try {
         // No concepts yet: the description becomes a one-shot concept of its own. Then the image round.
-        const out = await Logic.runBootstrap(p, { conceptId, send: (method, path, body) => api(method, path, body) });
+        // The image models are chosen first (the chooser), except when retrying a failed start: then the
+        // server uses the remembered choice.
+        const models = force && !conceptId && p.concept_id ? undefined : null;
+        const out = await Logic.runBootstrap(p, { conceptId, models, send: (method, path, body) => api(method, path, body) });
         // Nothing sent, or nothing started: remember it, so the screen doesn't start it again by
         // itself on its next update (that would call this again, forever). "Try again" still works.
         if (out.stuck) BootFail.set(p.id, out.stuck);
@@ -1831,9 +1834,116 @@
     const next = h("button", { type: "button", class: "btn btn-primary" }, "Make example clips", icon("arrow"));
     const bar = h("div", { class: "action-bar" }, summary, next);
     const kindPick = typePicker(pid, "images");
+    const offerBox = h("div");
+    const make = h("button", { type: "button", class: "btn btn-primary", text: "Make images", hidden: true });
+    bar.appendChild(make);
     const el = h("div", null, head.el,
       h("div", { class: "screen-head" }, h("div", null, h("h1", { text: "Choose your images" }), sub), kindPick.el),
-      status, emptyBox, grid, ask, bar);
+      status, offerBox, emptyBox, grid, ask, bar);
+
+    // The model chooser (before the first images) and the offers after a round, from the server.
+    let choices = null, choicesKey = null, ticked = null, starting = false;
+    let imgPlan = null, imgPlanKey = null, offerComment = "";
+    function refreshChoices(p) {
+      const key = `${p.id}|${p.brief.description}`;
+      if (key === choicesKey) return;
+      choicesKey = key;
+      api("GET", `/api/projects/${pid}/images/choices`)
+        .then((out) => { if (choicesKey === key) { choices = out; if (!ticked) ticked = new Set(out.ticked); update(); } })
+        .catch(() => { if (choicesKey === key) { choices = null; update(); } });
+    }
+    function refreshImagePlan(p) {
+      const shot = p.shots && p.shots[0];
+      if (!shot || !shot.images.length) { imgPlan = null; imgPlanKey = null; return; }
+      const key = [shot.images.map((c) => `${c.id}:${c.status}:${c.approval || ""}:${c.favorite ? 1 : 0}`).join(","),
+        (shot.image_review || {}).at || "", p.busy ? p.busy.action : "", (state.queue.items || []).length].join("|");
+      if (key === imgPlanKey) return;
+      imgPlanKey = key;
+      api("GET", `/api/projects/${pid}/images/plan`)
+        .then((out) => { if (imgPlanKey === key) { imgPlan = out; update(); } })
+        .catch(() => { if (imgPlanKey === key) { imgPlan = null; update(); } });
+    }
+    const copyBtn = (text) => h("button", { type: "button", class: "btn btn-quiet", onclick: async () => {
+      try { await navigator.clipboard.writeText(text); toast("Command copied."); } catch (_) { toast("Select the command and copy it."); }
+    } }, "Copy command");
+    const commandBlock = (cmd) => h("div", { class: "cmd-row" }, h("code", { class: "cmd", text: cmd }), copyBtn(cmd));
+
+    function chooserRow(r) {
+      const box = h("input", { type: "checkbox", checked: ticked.has(r.id), "aria-label": r.name });
+      box.onchange = () => { if (box.checked) ticked.add(r.id); else ticked.delete(r.id); update(); };
+      return h("label", { class: "model-row" }, box,
+        h("span", { class: "model-text" }, h("span", { class: "model-name", text: r.name }),
+          h("span", { class: "muted small", text: r.tagline })),
+        h("span", { class: "eta model-eta", text: Logic.perImageText(r) }));
+    }
+    function chooserPanel() {
+      if (!choices) return h("p", { class: "muted", text: "Loading your image models…" });
+      const kids = [h("h2", { text: "Choose your image models" }),
+        h("p", { class: "muted small", text: "We’ll remember your choice for your next video." })];
+      if (choices.quick.length) {
+        kids.push(h("h3", { class: "model-group", text: "Quick models" }), h("div", { class: "model-list" }, choices.quick.map(chooserRow)));
+        if (choices.unticked_note) kids.push(h("p", { class: "muted small", text: choices.unticked_note }));
+      }
+      if (choices.heavy.length) {
+        kids.push(h("h3", { class: "model-group" }, "Stronger models", h("span", { class: "muted small", text: ` · Over ${Logic.mins(choices.heavy_image_seconds)} per image` })),
+          h("div", { class: "model-list" }, choices.heavy.map(chooserRow)));
+        if (choices.quick.length) kids.push(h("p", { class: "muted small", text: "If you tick a quick model, we’ll save the stronger ones for later. Otherwise, we’ll use them straight away." }));
+      }
+      if (choices.not_installed.length) {
+        kids.push(h("details", { class: "model-missing" }, h("summary", { text: `Not installed (${choices.not_installed.length})` }),
+          choices.not_installed.map((r) => h("div", { class: "model-row static" },
+            h("span", { class: "model-text" }, h("span", { class: "model-name" }, r.name, h("span", { class: "muted small", text: ` · ${r.download_gb} GB download` })),
+              h("span", { class: "muted small", text: r.tagline }),
+              h("span", { class: "muted small", text: "To add this model, run this command in Terminal. Video Studio won’t download it for you." + (r.why ? ` It ${r.why}.` : "") }),
+              commandBlock(r.command))))));
+      }
+      return h("section", { class: "chooser", "aria-label": "Choose your image models" }, kids);
+    }
+    async function makeImages() {
+      const p = state.project, shot = p && p.shots && p.shots[0];
+      if (!shot || !ticked || !ticked.size || starting) return;
+      starting = true; make.disabled = true;
+      try { state.project = await api("POST", `/api/projects/${pid}/shots/${shot.id}/images`, { models: [...ticked], remember: true }); }
+      catch (e) { toastError(e); }
+      finally { starting = false; update(); }
+    }
+    make.onclick = makeImages;
+    async function sendOffer(kind) {
+      try {
+        state.project = await api("POST", `/api/projects/${pid}/images/${kind}`, { comment: offerComment });
+        offerComment = ""; imgPlanKey = null; update();
+      } catch (e) { toastError(e); }
+    }
+    function offerNotice(o) {
+      const st = o.stronger || {};
+      const name = st.model ? st.model.name : "";
+      if (o.kind === "busy") {
+        return h("div", { class: "notice", "data-tone": "info", role: "status" }, icon("image"), h("div", null, h("strong", { text: "Stronger images are on their way" }),
+          h("p", { text: `${name} is making ${plural(st.image_count || 1, "image")}. About ${Logic.mins(st.left_seconds || st.estimate_seconds)} left. Your earlier images are still here.` })));
+      }
+      const addBits = (a) => a ? [h("p", { text: `${a.name} is a ${a.download_gb} GB download. To add it, run this command in Terminal.` }), commandBlock(a.command)] : [];
+      if (o.kind === "add") {
+        return h("div", { class: "notice", "data-tone": "info" }, icon("image"), h("div", null, h("strong", { text: "A stronger model is available to install" }), addBits(st.add)));
+      }
+      if (o.kind === "stronger") {
+        return h("div", { class: "notice", "data-tone": "info" }, icon("image"), h("div", null, h("strong", { text: "No images approved yet" }),
+          h("p", { text: `Try ${name}. ${Logic.strongerLine(st)}. We’ll keep your earlier images.` }),
+          h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-primary", text: "Try the stronger model", onclick: () => sendOffer("stronger") }))));
+      }
+      const input = h("input", { class: "input", type: "text", id: "fix-comment", maxlength: 500, value: offerComment, placeholder: "e.g. The cup should be in her left hand" });
+      input.oninput = () => { offerComment = input.value; };
+      const f = o.fixes;
+      const kids = [h("strong", { text: "These images could be better" })];
+      if (o.flaw) kids.push(h("p", { text: o.flaw }));
+      kids.push(h("p", { class: "muted", text: `We can try the same models again with clearer instructions. About ${Logic.mins(f.estimate_seconds)}.` }),
+        h("label", { class: "label", for: "fix-comment", text: "What’s wrong? (optional)" }), input,
+        h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-primary", text: "Try again with these fixes", onclick: () => sendOffer("fixes") })));
+      if (st.state === "offer") {
+        kids.push(h("p", { class: "muted", text: `Or try ${name}. ${Logic.strongerLine(st)}. We’ll keep your earlier images.` }),
+          h("div", { class: "actions" }, h("button", { type: "button", class: "btn", text: "Try the stronger model", onclick: () => sendOffer("stronger") })));
+      } else if (st.state === "add") kids.push(...addBits(st.add));
+      return h("div", { class: "notice", "data-tone": "warn" }, icon("alert"), h("div", { class: "offer-body" }, kids));
+    }
 
     const handlers = {
       approve: async (c, on) => {
@@ -1987,6 +2097,27 @@
           h("button", { type: "button", class: "btn btn-selected", onclick: async () => {
             try { state.project = await api("POST", `/api/projects/${pid}/shots/${shot.id}/images`, { reuse_prompts: true }); update(); } catch (e) { toastError(e); }
           } }, icon("retry"), "Make new images")));
+      }
+
+      // The chooser before the first images; after a round, at most one offer notice.
+      const choosing = setup === "models";
+      if (choosing) {
+        refreshChoices(p);
+        emptyBox.replaceChildren(chooserPanel());
+      }
+      refreshImagePlan(p);
+      const o = !choosing && imgPlan ? Logic.imageOffer(imgPlan) : null;
+      const focused = document.activeElement && document.activeElement.id === "fix-comment";
+      if (!focused) offerBox.replaceChildren(...(o ? [offerNotice(o)] : []));
+      make.hidden = !choosing; next.hidden = choosing;
+      if (choosing) {
+        const cp = choices && ticked ? Logic.chooserPlan(choices, [...ticked]) : null;
+        make.disabled = !cp || !cp.image_count || starting || !!p.busy;
+        setKids(summary, cp && cp.image_count ? `${plural(cp.image_count, "image")} · About ${Logic.mins(cp.estimate_seconds)}` : "Tick at least one model to make images.",
+          cp && cp.later ? h("small", { class: "eta", text: `${plural(cp.later, "stronger model")} saved for later.` })
+            : cp && cp.heavy_only ? h("small", { class: "eta", text: "Only stronger models are ticked, so these take a while." }) : null);
+        ask.hidden = true;
+        return;
       }
 
       ask.hidden = !doneImgs.length;
