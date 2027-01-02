@@ -257,7 +257,9 @@ class PromptTests(unittest.TestCase):
         for text in ("A still scene of a lake", "a static shot of the harbour", "the cat sits perfectly still",
                      "a cinemagraph of steam", "no movement, just light"):
             self.assertTrue(motion.wants_still({"description": text}), text)
-        self.assertTrue(motion.wants_still(FOX, {"description": "Freeze-frame on the fox"}))
+        # A shot description counts when the person wrote it (06d: not when the director did).
+        self.assertTrue(motion.wants_still(FOX, {"description": "Freeze-frame on the fox", "description_by": "person"}))
+        self.assertFalse(motion.wants_still(FOX, {"description": "Freeze-frame on the fox"}))
         self.assertTrue(motion.wants_still(FOX, None, [{"role": "motion", "notes": "locked-off camera"}]))
 
     def test_negative_prompts_lose_words_that_ban_movement(self):

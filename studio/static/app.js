@@ -336,6 +336,13 @@
       return { text: bits.join(" · "), more: !!m.barely_moves,
         title: `Measured movement ${m.movement} of 255` + (m.barely_moves ? ` (under ${m.still_below})` : "") };
     }
+    // "Try again with more movement" already asked for this clip: waiting for the director, or its new
+    // take is queued or running. The server refuses a second request; the button says it's on its way.
+    function moreMovementPending(p, c) {
+      if (!p || !c) return false;
+      if ((p.pending || []).some((x) => x.t === "changes" && x.candidate_id === c.id && x.more_movement)) return true;
+      return (p.shots || []).some((s) => (s.videos || []).some((v) => v.parent_id === c.id && v.more_movement && ACTIVE_ST.has(v.status)));
+    }
     // "Both clips use LTX-Video 2B, the only video model installed".
     function onlyModelLine(count, name) {
       if (!name || count < 2) return "";
@@ -343,7 +350,7 @@
     }
 
     return {
-      clipTakeNote, clipMotionFlag, onlyModelLine,
+      clipTakeNote, clipMotionFlag, onlyModelLine, moreMovementPending,
       clipsMadeFrom, rejectImageWarning, sourceImageToSelect, pickFailure, pickBlocked, clipToReconcile,
       needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
       errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
@@ -1611,6 +1618,8 @@
         flag.hidden = !f;
         if (f) { setKids(flag, icon("alert"), f.text); flag.title = f.title || ""; }
         moreBtn.hidden = !(f && f.more && handlers.more && cand.status === "done");
+        moreBtn.disabled = !!meta.morePending;
+        moreBtn.replaceChildren(icon(meta.morePending ? "clock" : "retry"), meta.morePending ? "More movement on its way" : "Try again with more movement");
         setMedia(cand);
         setOverlay(cand, q);
         setActions(cand);
@@ -2123,7 +2132,8 @@
         update: (it) => {
           card.el.style.setProperty("--ar", ar);
           const c = it.c;
-          card.update(c, it.q, { title: modelName(c.model_id), note: Logic.clipTakeNote(c), flag: Logic.clipMotionFlag(c) });
+          card.update(c, it.q, { title: modelName(c.model_id), note: Logic.clipTakeNote(c), flag: Logic.clipMotionFlag(c),
+            morePending: Logic.moreMovementPending(state.project, c) });
         },
       };
     }

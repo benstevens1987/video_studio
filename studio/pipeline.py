@@ -48,6 +48,9 @@ MORE_MOVEMENT = ("This clip barely moves. Rewrite the motion so the main action 
                  "take anything that bans movement (fast motion, camera shake...) out of the negative prompt.")
 MAX_CLIPS_PER_IMAGE = 4
 MAX_CHANGE_TEXT = 500
+REVIEW_CLIPS = 8      # clips one review sees (each as REVIEW_FRAMES frames); images: 12
+REVIEW_IMAGES = 12
+MOTION_CACHE = 200          # finished clips whose motion samples are kept in memory (the "looks alike" check)
 THEME_IMAGES = 4   # approved stills shown to the director for the theme (and as many clip frames)
 MAX_RECURRING = 12
 EXT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
@@ -103,6 +106,9 @@ class Studio(BuildMixin):
         # comfy_dir setting), once, and again only when comfy_dir or models_dir changes.
         self._installs_key: tuple | None = None
         self._installs: list[dict] | None = None
+        # Motion samples of finished clips, so the "looks alike" check doesn't decode every other take
+        # again after each clip: (project, clip) -> (file size and time, samples). Bounded (MOTION_CACHE).
+        self._motion_samples: dict[tuple[str, str], tuple[tuple, list]] = {}
         self._stop = False
         self._recover()
         self._worker = None
@@ -765,7 +771,8 @@ class Studio(BuildMixin):
                 p["concept_id"] = concept_id
                 return
             p["concept_id"] = concept_id
-            p["shots"] = [new_shot(i, s.get("description", ""), s.get("camera", ""))
+            by = "person" if c.get("by") == "person" else None
+            p["shots"] = [new_shot(i, s.get("description", ""), s.get("camera", ""), by)
                           for i, s in enumerate(c.get("shots") or [{"description": c.get("logline", ""), "camera": ""}])]
             p["hero_shot_id"] = p["shots"][0]["id"] if p["shots"] else None
             self.projects.log(p, f"Concept chosen: {c.get('title')}.")
@@ -777,7 +784,7 @@ class Studio(BuildMixin):
             c = {"id": new_id(), "title": str(data.get("title") or "My concept")[:120],
                  "logline": str(data.get("logline") or ""), "visual_style": str(data.get("visual_style") or ""),
                  "palette": list(data.get("palette") or []), "mood": str(data.get("mood") or ""),
-                 "setting": str(data.get("setting") or ""), "why_it_works": "Written by you.",
+                 "setting": str(data.get("setting") or ""), "why_it_works": "Written by you.", "by": "person",
                  "shots": [{"description": str(s.get("description", "")), "camera": str(s.get("camera", ""))}
                            for s in (data.get("shots") or []) if isinstance(s, dict)]
                  or [{"description": str(data.get("logline") or ""), "camera": ""}]}
@@ -822,7 +829,8 @@ class Studio(BuildMixin):
         def fn(p):
             if not p.get("concept_id"):
                 raise ProjectError("Choose a concept first.")
-            p["shots"].append(new_shot(len(p["shots"]), str(data.get("description") or ""), str(data.get("camera") or "")))
+            p["shots"].append(new_shot(len(p["shots"]), str(data.get("description") or ""), str(data.get("camera") or ""),
+                                       "person"))
         self.projects.mutate(pid, fn)
         return self.projects.get(pid)
 
@@ -845,6 +853,8 @@ class Studio(BuildMixin):
             for k in ("description", "camera"):
                 if k in data:
                     s[k] = str(data[k] or "")
+            if "description" in data:
+                s["description_by"] = "person"     # the person's own words from now on
             if "index" in data:  # reorder
                 p["shots"].remove(s)
                 p["shots"].insert(to, s)
@@ -994,7 +1004,8 @@ class Studio(BuildMixin):
                     items.append((c["id"], v[0], v[1], m["name"]))
             if len(items) < 2:
                 raise ProjectError(f"Need at least two finished {kind}s to compare.")
-            return d.review(p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s, items[:12 if kind == "image" else 8], kind)
+            return d.review(p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s,
+                            items[:REVIEW_IMAGES if kind == "image" else REVIEW_CLIPS], kind)
 
         def done(p, result):
             s = self._shot(p, sid)
@@ -1152,6 +1163,10 @@ class Studio(BuildMixin):
                                   parent_id=c["id"], **extra)
                 if pr.get("motion_intensity"):
                     n["motion_intensity"] = pr["motion_intensity"]
+                if isinstance(pr.get("take"), int):
+                    # The offline director's next movement: the new clip keeps which one it is, so the next
+                    # "Try again with more movement" moves on to another one instead of repeating it.
+                    n["take"] = pr["take"]
                 if c["kind"] == "video" and payload.get("more_movement"):
                     n["more_movement"] = True
                     if not pr.get("motion_intensity"):
@@ -1176,7 +1191,7 @@ class Studio(BuildMixin):
                         d.video_prompts(p["brief"], self._references(p["brief"]), concept, s, [model], None,
                                         self.clip_seconds(), takes={model["id"]: t + 1}), [model], {model["id"]: t + 1})
                     pr = res[model["id"]][t]
-                    return {**pr, "note": "Used another of the offline director's movements."}
+                    return {**pr, "take": t, "note": "Used another of the offline director's movements."}
                 img = self._asset_for_vision(pid, c) if c.get("status") == "done" else None
                 res = d.refine(p["brief"], model, c["kind"], c["prompt"], c.get("negative_prompt"),
                                str(payload["feedback"]), img, concept=concept)
@@ -1480,7 +1495,8 @@ class Studio(BuildMixin):
     def request_changes(self, pid: str, cid: str, text: str, more_movement: bool = False) -> dict:
         """Ask for a change in words. Waits its turn for the director, then makes a new take.
         ``more_movement``: "Try again with more movement" on a clip that barely moves (no text needed)."""
-        text = str(text or "").strip()
+        # The person's words are kept up to MAX_CHANGE_TEXT characters, whatever is put in front of them.
+        text = str(text or "").strip()[:MAX_CHANGE_TEXT].strip()
         if more_movement:
             text = MORE_MOVEMENT + (f" Also: {text}" if text else "")
         if not text:
@@ -1498,14 +1514,28 @@ class Studio(BuildMixin):
                 raise ProjectError("Wait for it to finish first.")
             if more_movement and c.get("kind") != "video":
                 raise ProjectError("More movement is for clips.")
-            item = {"id": new_id(), "t": "changes", "candidate_id": cid, "text": text[:MAX_CHANGE_TEXT + len(MORE_MOVEMENT)]
-                    if more_movement else text[:MAX_CHANGE_TEXT], "created_at": now(), "running": False}
+            if more_movement and self.more_movement_pending(p, cid):
+                raise ProjectError("A take with more movement is already on its way for this clip.")
+            item = {"id": new_id(), "t": "changes", "candidate_id": cid, "text": text, "created_at": now(),
+                    "running": False}
             if more_movement:
                 item["more_movement"] = True
             p.setdefault("pending", []).append(item)
         self.projects.mutate(pid, fn)
         self._advance(pid)
         return self.projects.get(pid)
+
+    @staticmethod
+    def more_movement_pending(p: dict, cid: str) -> bool:
+        """A "Try again with more movement" for this clip is waiting for the director, or its new take is
+        queued or running. A second request is refused until it is done (the button says so)."""
+        if any(x.get("t") == "changes" and x.get("candidate_id") == cid and x.get("more_movement")
+               for x in p.get("pending", [])):
+            return True
+        _, c = find_candidate(p, cid)
+        shot = next((s for s in p.get("shots", []) if c in s.get("videos", [])), None)
+        return any(v.get("parent_id") == cid and v.get("more_movement") and v["status"] in ACTIVE
+                   for v in (shot or {}).get("videos", []))
 
     def cancel_clips(self, pid: str) -> dict:
         """Stop the example clips: drop clip work still waiting for the director, cancel queued and
@@ -2001,6 +2031,7 @@ class Studio(BuildMixin):
                 s = others[j]
                 if not (s["images"] or s["videos"]):
                     s["description"], s["camera"] = x["description"], x["camera"]
+                    s.pop("description_by", None)      # the theme's (director's) words now
                 keep.add(id(s))
             else:
                 added.append(new_shot(0, x["description"], x["camera"]))
@@ -2054,7 +2085,7 @@ class Studio(BuildMixin):
         def image_round(n_images: int, plan: bool) -> None:
             calls.append(("plan_image_prompts" if plan else "image_prompts", 1, len(refs)))
             if auto_review and n_images >= 2:
-                calls.append(("review", 1, min(12, n_images)))
+                calls.append(("review", 1, min(REVIEW_IMAGES, n_images)))
 
         def models_for(kind, ids):
             try:
@@ -2083,7 +2114,8 @@ class Studio(BuildMixin):
                 calls.append(("video_prompts", len(plan["image_ids"]), 1))
                 shot = self._hero(p)
                 if auto_review and plan["clip_count"] >= 2 and not shot.get("video_review"):
-                    calls.append(("review", 1, min(12, plan["clip_count"])))
+                    # A review sees up to REVIEW_CLIPS clips, REVIEW_FRAMES frames of each.
+                    calls.append(("review", 1, min(REVIEW_CLIPS, plan["clip_count"]) * self.REVIEW_FRAMES))
         elif step == "rest":
             if pid is None:
                 raise ProjectError("The rest of the video is estimated for a video with an approved theme.")
@@ -2109,7 +2141,7 @@ class Studio(BuildMixin):
                 image_round(len(img_models) * variations, plan_needed and i == 0)
                 calls.append(("video_prompts", 1, 1))
                 if auto_review and len(vid_models) >= 2:
-                    calls.append(("review", 1, min(12, len(vid_models))))
+                    calls.append(("review", 1, min(REVIEW_CLIPS, len(vid_models)) * self.REVIEW_FRAMES))
             if p["brief"].get("ad_copy"):
                 calls.append(("ad_copy", 1, 0))
 
@@ -2514,7 +2546,7 @@ class Studio(BuildMixin):
         below ``still_clip_below``, and ``alike``: other takes from the same image closer than
         ``alike_clips_below``. Only a label: nothing is redone by itself. A still scene the person asked
         for is never marked. ``(None, [])`` without ffmpeg."""
-        samples = motion.samples_of(path)
+        samples = self._samples(pid, cid, path)
         if not samples:
             return None, []
         try:
@@ -2533,11 +2565,33 @@ class Studio(BuildMixin):
                 if o["id"] == cid or o["status"] != "done" or not o.get("file") or o.get("build_id") or \
                         o.get("source_image_id") != c.get("source_image_id") or is_rejected(o):
                     continue
-                other = motion.samples_of(self.projects.asset_path(pid, o["file"]))
+                other = self._samples(pid, o["id"], self.projects.asset_path(pid, o["file"]))
                 if other and motion.compare(samples, other) < limits["alike_below"]:
                     alike.append(o["id"])
         result["alike"] = list(alike)
         return result, alike
+
+    def _samples(self, pid: str, cid: str, path: Path | None) -> list | None:
+        """The clip's motion samples, decoded once and kept in memory (keyed on the file's size and time,
+        so a replaced file is decoded again). The "looks alike" check after each clip compares it with
+        every other take of its image; without this, each of those was decoded again every time."""
+        if not path:
+            return None
+        try:
+            st = Path(path).stat()
+        except OSError:
+            return None
+        key, stamp = (pid, cid), (st.st_size, st.st_mtime_ns)
+        hit = self._motion_samples.get(key)
+        if hit and hit[0] == stamp:
+            self._motion_samples[key] = self._motion_samples.pop(key)     # most recently used last
+            return hit[1]
+        samples = motion.samples_of(path)
+        if samples:
+            self._motion_samples[key] = (stamp, samples)
+            while len(self._motion_samples) > MOTION_CACHE:
+                self._motion_samples.pop(next(iter(self._motion_samples)))
+        return samples
 
     def _mark_alike(self, pid: str, cid: str, alike: list[str]) -> None:
         """The other takes look like this one too."""

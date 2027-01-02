@@ -1296,7 +1296,9 @@ def normalise_video_prompts(result: dict, models: list[dict], takes: dict | None
                            if not textless else "",
                            "motion_intensity": intensity,
                            "summary": " ".join(str(p.get("summary") or "").split())[:60]})
-        if textless and n > 1:
+        if textless and n > 1 and not still:
+            # Different intensities for different takes, but not for a still scene: there every take stays
+            # "low" (subtle parallax), which is what the person asked for.
             used: set = set()
             for c in chosen:
                 if c["motion_intensity"] in used:

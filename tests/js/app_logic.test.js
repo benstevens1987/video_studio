@@ -372,3 +372,17 @@ test("06a: says when every clip uses the only video model installed", () => {
   assert.equal(L.onlyModelLine(4, "LTX-Video 2B"), "All 4 clips use LTX-Video 2B, the only video model installed.");
   assert.equal(L.onlyModelLine(1, "LTX-Video 2B"), "");
 });
+
+// 06d (e) -----------------------------------------------------------------------------------------
+test("06d: 'more movement' shows as on its way while it waits or its new take runs", () => {
+  const c = clip("v1", "a", { motion_check: { movement: 1.5, still_below: 4, barely_moves: true, alike: [] } });
+  assert.equal(L.moreMovementPending(project({ videos: [c] }), c), false);
+  const waiting = project({ videos: [c] }, { pending: [{ id: "x", t: "changes", candidate_id: "v1", more_movement: true }] });
+  assert.equal(L.moreMovementPending(waiting, c), true);
+  const wordsOnly = project({ videos: [c] }, { pending: [{ id: "x", t: "changes", candidate_id: "v1" }] });
+  assert.equal(L.moreMovementPending(wordsOnly, c), false, "a change in words doesn't block it");
+  const queued = project({ videos: [c, clip("v2", "a", { parent_id: "v1", more_movement: true, status: "running" })] });
+  assert.equal(L.moreMovementPending(queued, c), true);
+  const finished = project({ videos: [c, clip("v2", "a", { parent_id: "v1", more_movement: true })] });
+  assert.equal(L.moreMovementPending(finished, c), false);
+});
