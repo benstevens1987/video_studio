@@ -426,7 +426,14 @@ main { max-width: 1440px; margin: 0 auto; padding: 32px 32px 48px; outline: none
 .thing-add { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
 .link-btn { background: none; border: 0; padding: 4px 0; color: var(--primary-text); font: inherit; font-weight: 700; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; justify-self: start; }
 .link-btn:disabled { color: var(--muted); cursor: not-allowed; }
-.thing-models > summary { cursor: pointer; font-weight: 600; }
+.thing-models { display: grid; gap: 8px; }
+.thing-models h2 { font-size: 21px; margin: 0; }
+.thing-models-line { font-weight: 700; margin: 4px 0 0; }
+.thing-more { display: grid; gap: 10px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--control); }
+.thing-more .model-list { border-top-color: var(--line); }
+.thing-help { text-align: left; }
+.thing-help > summary { cursor: pointer; font-weight: 700; color: var(--primary-text); }
+.thing-help .cmd-row { margin-top: 6px; }
 .thing-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 20px; }
 .thing-sum { display: grid; grid-template-columns: 48px 1fr auto; gap: 14px; align-items: center; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--control); color: inherit; text-decoration: none; }
 .thing-sum strong, .thing-sum .thing-state { display: block; }

@@ -38,6 +38,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -391,10 +392,12 @@ def running_launch(comfy_url: str, stats=None, cwd=None) -> dict | None:
 
 
 def pick_install(comfy_dir=None, comfy_url="http://127.0.0.1:8188", installs=None, search_depth=3,
-                 stats=None, cwd=None) -> tuple[dict | None, list[dict], str]:
+                 stats=None, cwd=None, launch_file=None) -> tuple[dict | None, list[dict], str]:
     """``(chosen, all_found, why)``. Raises ``AmbiguousInstall`` rather than guess between several.
 
     If the chosen install is the one running, it comes back with the options it was started with.
+    ``launch_file`` (data/comfy_launch.json): with several installs and none running, the one last seen
+    running there is chosen (as it was started then); without one, ``AmbiguousInstall`` still.
     """
     if comfy_dir:
         inst = install_at(comfy_dir)
@@ -417,6 +420,11 @@ def pick_install(comfy_dir=None, comfy_url="http://127.0.0.1:8188", installs=Non
         return None, [], "none found"
     if len(installs) == 1:
         return installs[0], installs, "it's the only one found"
+    if launch_file:
+        last, why = last_running(installs, launch_file)
+        if last:
+            chosen = with_launch(last, remembered_launch(launch_file, last.get("code_dir") or last["base_dir"]))
+            return chosen, [chosen if i is last else i for i in installs], why
     raise AmbiguousInstall(installs)
 
 
@@ -440,11 +448,49 @@ def remember_launch(path, launch: dict | None) -> bool:
             entry[k] = launch[k]
         elif (data.get(key) or {}).get(k):
             entry[k] = data[key][k]
-    if data.get(key) == entry:
-        return True
+    # Who started it: the ComfyUI desktop app (its own extra_models_config.yaml, often with a relative
+    # main.py) or Terminal (e.g. with --models-directory). The same install can be started either way.
+    entry["started_by"] = started_by(launch)
+    # When it was last seen running: with several installs and none running, start.sh starts this one.
+    seen = time.time()
+    old = data.get(key) or {}
+    if {k: v for k, v in old.items() if k != "last_seen"} == entry and seen - float(old.get("last_seen") or 0) < 60:
+        return True   # nothing new (the studio looks every minute or so)
+    entry["last_seen"] = round(seen, 3)
     data[key] = entry
     _write_launches(p, data)
     return True
+
+
+def started_by(launch: dict | None) -> str:
+    """"desktop" when the ComfyUI desktop app started it (it passes its own extra_models_config.yaml from
+    ~/Library/Application Support/ComfyUI), else "terminal"."""
+    for y in (launch or {}).get("extra_model_paths_config") or []:
+        if "/Application Support/ComfyUI/" in str(y).replace(os.sep, "/"):
+            return "desktop"
+    return "terminal"
+
+
+def last_running(installs: list[dict], path) -> tuple[dict | None, str]:
+    """``(install, why)``: of several installs, the one last seen running (``remember_launch`` keeps when).
+    Entries saved before that was kept have no time: then only an install that is the only one ever seen
+    running counts. ``(None, reason)`` when it can't be decided."""
+    data = _read_launches(Path(path)) if path else {}
+    seen = []
+    for i in installs:
+        e = data.get(os.path.realpath(str(i.get("code_dir") or i.get("base_dir") or ""))) if data else None
+        if isinstance(e, dict) and not e.get("fresh_install"):
+            seen.append((float(e.get("last_seen") or 0), i))
+    if not seen:
+        return None, "none of them has been seen running yet"
+    timed = sorted((t, n, i) for n, (t, i) in enumerate(seen) if t > 0)
+    if timed:
+        if len(timed) > 1 and timed[-1][0] == timed[-2][0]:
+            return None, "two of them were last seen running at the same time"
+        return timed[-1][2], "it was the last one seen running"
+    if len(seen) == 1:
+        return seen[0][1], "it's the only one seen running before"
+    return None, "more than one has been seen running, and not when"
 
 
 def _read_launches(p: Path) -> dict:
@@ -765,6 +811,11 @@ def extra_paths_yaml(models_dir) -> str:
 
 # -- command line -------------------------------------------------------------------
 
+def _shell_quote(path: str) -> str:
+    """A path for a command to copy into Terminal: in double quotes when that's safe, else shell-quoted."""
+    return f'"{path}"' if not re.search(r'["$`\\!]', path) else shlex.quote(path)
+
+
 def _describe(i: dict) -> str:
     v = f", version {i['version']}" if i.get("version") else ""
     return f"{i['base_dir']}  ({i['kind']}{v})"
@@ -784,6 +835,8 @@ def main(argv=None) -> int:
                     help="if ComfyUI is running, save how it was started (its model-folder options) to FILE")
     ap.add_argument("--remember-fresh-install", metavar="FILE",
                     help="record in FILE that --comfy-dir (just installed) starts with no model-folder options")
+    ap.add_argument("--launch-file", metavar="FILE",
+                    help="with several installs and none running, use the one last seen running in FILE")
     ap.add_argument("--launch-flags", metavar="FILE",
                     help="print LAUNCH_KNOWN / LAUNCH_ARGS / LAUNCH_MODELS_DIR (shell) for --comfy-dir from FILE; "
                          "exit 4 if never seen")
@@ -810,18 +863,24 @@ def main(argv=None) -> int:
             print("LAUNCH_KNOWN=0")
             print("LAUNCH_ARGS=()")
             print("LAUNCH_MODELS_DIR=''")
+            print("LAUNCH_BY=''")
             return 4
         print("LAUNCH_KNOWN=1")
+        # Who started it last time: "desktop" (the ComfyUI app) or "terminal".
+        print("LAUNCH_BY=" + shlex.quote(got.get("started_by") or ("" if got.get("fresh_install") else "terminal")))
         print("LAUNCH_ARGS=(" + " ".join(shlex.quote(f) for f in launch_flags(got)) + ")")
         # The models folder it starts with: --models-directory, else <--base-directory>/models, else ''
         # (its own models/ folder).
         print("LAUNCH_MODELS_DIR=" + shlex.quote(launch_models_dir(got) or ""))
         return 0
     try:
-        best, installs, why = pick_install(args.comfy_dir, args.comfy_url, search_depth=0 if args.no_search else 3)
+        best, installs, why = pick_install(args.comfy_dir, args.comfy_url, search_depth=0 if args.no_search else 3,
+                                           launch_file=args.launch_file)
     except AmbiguousInstall as e:
         installs, best, why = e.installs, None, ""
-        print("Found more than one ComfyUI, and none of them is running, so I won't guess:", file=sys.stderr)
+        _, reason = last_running(installs, args.launch_file) if args.launch_file else (None, "")
+        print("Found more than one ComfyUI, and none of them is running, so I won't guess"
+              + (f" ({reason})" if reason else "") + ":", file=sys.stderr)
         for n, i in enumerate(installs, 1):
             print(f"  {n}. {_describe(i)}", file=sys.stderr)
         if args.ask and sys.stdin.isatty():
@@ -831,7 +890,17 @@ def main(argv=None) -> int:
             if ans.isdigit() and 1 <= int(ans) <= len(installs):
                 best, why = installs[int(ans) - 1], "you chose it"
         if not best:
-            print('Start the one you use, or pass --comfy-dir "/path/to/it" (quotes keep spaces safe).', file=sys.stderr)
+            if args.launch_file:   # called by start.sh: the exact command for each
+                print("Choose one by starting the studio with it (the quotes keep spaces in the path safe):",
+                      file=sys.stderr)
+                for i in installs:
+                    print(f"  COMFY_DIR={_shell_quote(i.get('code_dir') or i['base_dir'])} ./scripts/start.sh",
+                          file=sys.stderr)
+                print("or keep that choice for next time: ./scripts/setup_mac.sh --comfy-dir \"/path/to/it\". "
+                      "Starting the one you use once also works: it is remembered.", file=sys.stderr)
+            else:
+                print('Start the one you use, or pass --comfy-dir "/path/to/it" (quotes keep spaces safe).',
+                      file=sys.stderr)
             if args.json:
                 print(json.dumps({"installs": installs, "chosen": None, "ambiguous": True}, indent=2))
             return 3

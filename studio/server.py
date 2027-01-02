@@ -90,7 +90,10 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
             self.end_headers()
 
         def _body(self, limit: int) -> bytes:
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = max(0, int(self.headers.get("Content-Length") or 0))   # a negative length reads nothing
+            except ValueError:
+                raise ReferenceError("Content-Length must be a number.")
             if length > limit:
                 raise ReferenceError(f"Upload is too large (limit {limit // (1024 * 1024)} MB).")
             self._unread = 0
@@ -384,6 +387,11 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def queue(self):
             self._json(200, self._need_studio().queue())
 
+        @route("POST", r"/api/comfyui/check")
+        def check_comfyui(self):
+            # "Check again" on "ComfyUI isn't running": ask it now; waiting work starts at once if it answers.
+            self._json(200, self._need_studio().check_comfy())
+
         @route("POST", r"/api/queue/cancel")
         def cancel_queue(self):
             self._json(200, self._need_studio().cancel_all(self._json_body().get("project_id")))
@@ -582,7 +590,7 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def thing_plan(self, pid):
             q = self._query()
             models = [m for m in q.get("models", "").split(",") if m] or None
-            self._json(200, self._need_studio().thing_plan(pid, models))
+            self._json(200, self._need_studio().thing_plan(pid, models, q.get("thing_id") or None))
 
         @route("POST", rf"/api/projects/{ID}/things/pictures")
         def thing_pictures(self, pid):

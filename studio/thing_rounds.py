@@ -205,43 +205,97 @@ class ThingsMixin:
                     f"Or carry on with one picture of the whole scene: we'll use your words alone, and the "
                     f"picture may look different.")}
 
-    def thing_plan(self, pid: str, models: list[str] | None = None) -> dict:
-        """How many pictures "Make pictures" makes and about how long: one per quick model per thing without
-        an approved picture (or own photo). ``models``: the ones ticked in the chooser; the estimate uses the
-        same (at most two) that ``start_thing_pictures`` would pick from them."""
+    THING_DEFAULT_MODELS = 2   # without a choice of the person's own: two quick models per thing
+
+    def thing_plan(self, pid: str, models: list[str] | None = None, thing_id: str | None = None) -> dict:
+        """How many pictures "Make pictures" (or "Make more" for ``thing_id``) makes and about how long,
+        before anything starts: one per chosen model per thing without an approved picture (or own photo).
+
+        ``models``: the ones ticked. Every ticked model is used, stronger ones too (Qwen-Image), with their
+        time. Without a choice: the one remembered for this video, else two quick ones. ``choices`` lists
+        every installed image model with its time per picture, for the chooser on the list and "Make more"."""
         p = self.projects.get(pid)
         if p is None:
             raise NotFound(pid)
         t = self._things(p)
-        models = self._thing_models(p, models or None)
-        todo = [x for x in t["items"] if not x.get("approved_id")]
-        n = len(todo) * len(models)
-        secs = self.round_seconds(models, len(todo)) if models and todo else 0
+        chosen, how = self._thing_models(p, models or None, check=False)
+        if thing_id:
+            todo = [self._thing(p, thing_id)]
+        else:
+            todo = [x for x in t["items"] if not x.get("approved_id")]
+        n = len(todo) * len(chosen)
+        secs = self.round_seconds(chosen, len(todo)) if chosen and todo else 0
+        missing = [m["name"] for m in chosen if self._thing_model_missing(m)]
         return {"things": len(t["items"]), "to_make": len(todo), "picture_count": n,
-                "model_ids": [m["id"] for m in models], "estimate_seconds": round(secs),
-                "combine": self.combine_status()}
+                "model_ids": [m["id"] for m in chosen], "chosen_by": how,
+                "models": [{"id": m["id"], "name": m["name"], "heavy": self.is_heavy_model(m),
+                            "pictures": len(todo), **self.image_time(m)} for m in chosen],
+                "missing": missing,
+                "estimate_seconds": round(secs), "thing_id": thing_id,
+                "choices": self._thing_choices(), "combine": self.combine_status()}
 
-    def _thing_models(self, p: dict, named=None) -> list[dict]:
-        named = named or (p.get("options") or {}).get("image_models")
-        models = self._resolve_models("image", named)
-        split = self.first_round([m["id"] for m in models], {})
-        return [m for m in models if m["id"] in split["model_ids"]][:2]
+    def _thing_choices(self) -> list[dict]:
+        """Every image model the chooser offers for pictures of things: installed ones (or, when that isn't
+        known, the usual ones), quick first, each with its time per picture."""
+        inst = self.installed()
+        rows = []
+        for m in self.registry.list("image"):
+            st = self._model_status(m, inst)
+            if st["installed"] is False or (inst is None and not m.get("default") and not self.is_heavy_model(m)):
+                continue
+            rows.append({"id": m["id"], "name": m["name"], "tagline": m.get("tagline") or "",
+                         "heavy": self.is_heavy_model(m), **self.image_time(m)})
+        return sorted(rows, key=lambda r: r["heavy"])
+
+    def _thing_model_missing(self, m: dict) -> bool:
+        """Known not to be installed (ComfyUI or the models folders said so)."""
+        return self._model_status(m, self.installed())["installed"] is False
+
+    def _thing_models(self, p: dict, named=None, check: bool = True) -> tuple[list[dict], str]:
+        """``(models, how)``: the models pictures of things are made with, and whose choice that is:
+        "you" (ticked now), "remembered" (ticked earlier for this video), "video" (the video's own image
+        models) or "default" (two quick ones). ``check``: a chosen model that isn't installed is refused in
+        plain words, never run."""
+        t = p.get("things") if isinstance(p.get("things"), dict) else {}
+        for how, ids in (("you", named), ("remembered", t.get("models")),
+                         ("video", (p.get("options") or {}).get("image_models"))):
+            if ids:
+                models = self._resolve_models("image", list(dict.fromkeys(ids)))
+                if check:
+                    gone = [m["name"] for m in models if self._thing_model_missing(m)]
+                    if gone:
+                        raise ProjectError(f"{' and '.join(gone)} {'isn’t' if len(gone) == 1 else 'aren’t'} "
+                                           f"installed in your ComfyUI, so no pictures were started. Untick "
+                                           f"{'it' if len(gone) == 1 else 'them'}, or add "
+                                           f"{'it' if len(gone) == 1 else 'them'} (see How to get this model).")
+                elif how != "you":
+                    models = [m for m in models if not self._thing_model_missing(m)] or models
+                return models, how
+        models = self._resolve_models("image", None)
+        quick = [m for m in models if not self.is_heavy_model(m)] or models
+        return quick[:self.THING_DEFAULT_MODELS], "default"
 
     def start_thing_pictures(self, pid: str, payload: dict | None = None) -> dict:
-        """Pictures of every thing without a choice, one per quick model, one thing at a time. ``thing_id``: try
-        again for that thing only."""
+        """Pictures of every thing without a choice, one per chosen model, one thing at a time. ``thing_id``:
+        "Make more" for that thing only. ``models``: the ones ticked (every one is used); they are remembered
+        for this video, so the next "Make more" starts with the same choice."""
         payload = payload or {}
         combine = self.combine_status()
         if not combine["available"]:
             raise ProjectError(combine["message"])   # never make separate pictures that can't be used
         only = payload.get("thing_id")
+        named = payload.get("models")
+        if named is not None and (not isinstance(named, list) or not all(isinstance(x, str) for x in named)):
+            raise ProjectError("models must be a list of image model ids.")
 
         def fn(p):
             t = self._things(p)
-            models = self._thing_models(p, payload.get("models"))
+            models, how = self._thing_models(p, named or None)
             todo = [x for x in t["items"] if (x["id"] == only if only else not x.get("approved_id"))]
             if only and not todo:
                 raise ProjectError("Unknown thing.")
+            if named:
+                t["models"] = [m["id"] for m in models]   # remembered for this video
             new = []
             for thing in todo:
                 if any(c.get("thing_id") == thing["id"] and c["status"] in ACTIVE for c in t["images"]):
@@ -251,7 +305,8 @@ class ThingsMixin:
                     t["images"].append(c)
                     new.append(c["id"])
             t["status"] = "pictures"
-            self.projects.log(p, f"Queued {len(new)} pictures of {len(todo)} thing(s).")
+            names = ", ".join(m["name"] for m in models)
+            self.projects.log(p, f"Queued {len(new)} pictures of {len(todo)} thing(s) with {names}.")
             self._enqueue(pid, new)
         self.projects.mutate(pid, fn)
         return self.projects.get(pid)
