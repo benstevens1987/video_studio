@@ -103,6 +103,34 @@ Big "New video" primary button. An empty state with a short explainer of the wor
    **"Brief the director"** → `POST /api/projects` with `auto_concepts: true`, then navigate to
    the project.
 
+### 3b. Exploration round: approve several images, get example clips from all of them
+Before the full shot list, the hero shot gets an **exploration round** (see "Exploration round" in
+`docs/API.md`). The server owns it, so it carries on after a reload or with the page closed: the screens
+only send requests and show what `project.exploration`, `project.pending` and `project.clip_rounds` say.
+Never keep waiting steps in the browser.
+- **Images of the idea** from several image models: `POST /api/projects/<id>/explore` (on Ben's Mac:
+  Juggernaut XL and RealVisXL). Each card says which model made it.
+- **Approve more than one**: Approve / Approved toggles `POST …/candidates/<cid>/approve`
+  `{approved}`. **Reject** (`…/reject`, with a short Undo that sends `{rejected: false}`) hides it; the
+  file is kept. Read approval from `candidate.approval` (`favorite` mirrors it for older screens).
+- **Before starting clips, show the number of clips and the time**, because jobs run one at a time on
+  the Mac: `GET /api/projects/<id>/clips/plan` → "4 example clips · about 7 min on this Mac, one at a
+  time" (`clip_count`, `finishes_in_seconds`). Refetch it when approvals change.
+- **Make example clips** → `POST /api/projects/<id>/clips`. 3-second clips from every approved image
+  without clips, spread across the installed video models; with one video model (LTX-Video 2B) the
+  clips of an image differ in movement (`motion_intensity` / `motion_variant`: show e.g. "Low motion").
+- While waiting: `exploration.clip_rounds[-1]` gives the round's `clip_count`, `status`
+  (`planning` = the director is still writing motion prompts for `images_waiting`, `making`, `done`,
+  `cancelled`) and counts; `clips_waiting` says how many approved images are still waiting for the
+  director. **Cancel clips** → `POST …/clips/cancel` (finished clips are kept).
+- **Clips**: group by the image they animate (`source_image_id`). Approve one or more
+  (`…/approve`; the newest approval becomes the shot's picked clip), reject others (`…/reject`), and
+  **ask for a change in words** per clip or for the approved images (`POST …/candidates/<cid>/changes`
+  `{text}`): it waits in `project.pending` until the director is free, then a new take appears with
+  `parent_id`.
+- A director failure on a clip round shows `last_error` with `image_id`; "Try again" sends
+  `POST …/clips {image_ids: [that id]}`.
+
 ### 4. Project workspace (`#/p/<id>/<step>`)
 Header: editable project name, the **stepper** (Brief · Concept · Hero image · Motion · Finish)
 showing completed/current/locked steps (derived from `project.stage` and shot stages; every
@@ -143,7 +171,9 @@ each tab showing a tiny thumbnail of its chosen image/clip and a status dot; "+ 
     (`count: 3`), **Feedback** (popover: "Tell the director what to change…" → `feedback`),
     **Edit prompt & rerun**, **Upscale 2×**, Download, Delete.
 - The chosen image gets an accent ring + "Hero" badge and a sticky CTA bar appears:
-  **"Animate this image →"** (goes to Motion).
+  **"Animate this image →"** (goes to Motion). On the hero shot's exploration round (3b), several
+  images are approved instead and the bar reads **"Make example clips →"** with the clip count and time
+  from `clips/plan`.
 - **Review**: the director's summary as a card above the grid, plus "Ask the director to
   review" (`…/review {kind:"image"}`) when there are 2+ finished images.
 - **Lightbox**: click opens a full-screen viewer with ←/→ navigation, zoom, details panel

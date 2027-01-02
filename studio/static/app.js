@@ -4,10 +4,10 @@
  * Only routes documented in docs/API.md are used. Live updates arrive over /api/events (SSE).
  *
  * The URL is the source of truth for where you are (/v/<project>/images, /v/<project>/clips), and all
- * decisions are stored on the server (approved = candidate.favorite, picked clip = chosen_video_id), so
- * reloading returns to the same place. Multi-step work that must wait for the director (clips for several
- * approved images, "ask for a change" on several images) is kept in a small per-project step list in
- * localStorage and resumed after a reload.
+ * decisions are stored on the server (candidate.approval, picked clip = chosen_video_id), so reloading
+ * returns to the same place. Work that must wait for the director (clips for several approved images,
+ * "ask for a change") is queued on the server (project.pending, project.clip_rounds) and carries on with
+ * the page closed. Step lists an older version of this page left in localStorage are sent to the server.
  */
 (() => {
   "use strict";
@@ -398,6 +398,10 @@
   const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
   const arCss = (ar) => (ar || "16:9").replace(":", " / ");
   const ACTIVE = new Set(["queued", "running"]);
+  // Server-side queue of director work (clip rounds, change requests) for a project.
+  const pendingOf = (p, t) => ((p && p.pending) || []).filter((x) => x.t === t);
+  const clipsWaiting = (p) => pendingOf(p, "clips").length + (p ? Steps.count(p.id, "clips") : 0);
+  const latestRound = (p) => { const r = (p && p.exploration && p.exploration.clip_rounds) || []; return r.length ? r[r.length - 1] : null; };
 
   // ---------------------------------------------------------------------------------------------
   // app state
@@ -415,6 +419,7 @@
     live: "connecting",      // connecting | live | down
   };
   const hidden = new Set();    // candidates rejected in this session, waiting for their undo window
+  const shown = (c) => !hidden.has(c.id) && c.approval !== "rejected";
   let view = null;             // current screen object {el, update(), destroy?()}
 
   // ---------------------------------------------------------------------------------------------
@@ -667,39 +672,37 @@
     running: new Set(),
     bootstrapping: new Set(),
     pickFailed: new Map(), // clip id -> { until } (until null: the server refused it)
+    // Steps left in localStorage by an older version of this page: hand them to the server, which
+    // queues them itself (it no longer matters whether the director is busy).
     async tick(p) {
-      if (!p || p.busy || this.running.has(p.id)) return;
+      if (!p || this.running.has(p.id)) return;
       const steps = Steps.list(p.id);
       const shot = p.shots && p.shots[0];
       if (!steps.length) { if (shot) this.reconcile(p, shot); return; }
       this.running.add(p.id);
-      const step = steps[0];
+      let fresh = null;
       try {
-        if (step.t === "clips") {
-          const img = shot && shot.images.find((c) => c.id === step.image);
-          if (img && img.status === "done") {
-            if (shot.chosen_image_id !== img.id) await api("POST", `/api/projects/${p.id}/candidates/${img.id}/select`);
-            ClipRound.set(p.id, img.id);
-            await api("POST", `/api/projects/${p.id}/shots/${shot.id}/videos`, {});
+        for (const step of steps) {
+          try {
+            if (step.t === "clips") {
+              const img = shot && shot.images.find((c) => c.id === step.image && c.status === "done" && c.approval !== "rejected");
+              if (img) fresh = await api("POST", `/api/projects/${p.id}/clips`, { image_ids: [img.id] });
+            } else if (step.t === "feedback") {
+              const c = shot && [...shot.images, ...shot.videos].find((x) => x.id === step.cid);
+              if (c) fresh = await api("POST", `/api/projects/${p.id}/candidates/${c.id}/changes`, { text: step.text });
+            }
+            Steps.drop(p.id, step);
+          } catch (e) {
+            if (e.status === 0) break; // can't reach the studio: try again on the next update
+            Steps.drop(p.id, step);
           }
-        } else if (step.t === "feedback") {
-          const c = shot && [...shot.images, ...shot.videos].find((x) => x.id === step.cid);
-          if (c) await api("POST", `/api/projects/${p.id}/candidates/${c.id}/regenerate`, { feedback: step.text });
         }
-        Steps.drop(p.id, step);
-      } catch (e) {
-        if (!isBusyError(e)) { Steps.drop(p.id, step); toastError(e); }
       } finally {
         this.running.delete(p.id);
       }
-      // The director usually goes busy now; the next change event continues. If it didn't, keep going.
-      const fresh = await api("GET", `/api/projects/${p.id}`).catch(() => null);
       if (fresh) {
         if (state.project && state.project.id === fresh.id) state.project = fresh;
-        CancelWatch.apply(fresh);
-        Notifier.check(fresh);
         if (view && view.update) view.update();
-        if (!fresh.busy && Steps.has(fresh.id)) setTimeout(() => this.tick(fresh), 300);
       }
     },
     // Keep the shot's picked clip consistent with the approved clips (one chosen clip per shot on main).
@@ -785,7 +788,7 @@
       const shot = p && p.shots && p.shots[0];
       if (!shot) return;
       const { watch, notify } = Logic.notifyStep({
-        active: Logic.clipsActive(p, Steps.count(p.id, "clips")), watched: this.watching(p.id),
+        active: Logic.clipsActive(p, clipsWaiting(p)), watched: this.watching(p.id),
         enabled: this.enabled(), hasDone: shot.videos.some((v) => v.status === "done"),
       });
       this.setWatch(p.id, watch);
@@ -822,7 +825,7 @@
   function stepFor(p) {
     const shot = p.shots && p.shots[0];
     const hasClips = shot && shot.videos.some((v) => v.status !== "cancelled");
-    const waitingClips = Steps.count(p.id, "clips") > 0 || (p.busy && p.busy.action === "video_prompts");
+    const waitingClips = clipsWaiting(p) > 0 || (p.busy && p.busy.action === "video_prompts");
     return hasClips || waitingClips ? "clips" : "images";
   }
 
@@ -1563,12 +1566,17 @@
       window.removeEventListener("pagehide", onHide);
       if (undone) return;
       try {
-        await api("DELETE", `/api/projects/${p.id}/candidates/${c.id}`);
+        const fresh = await api("POST", `/api/projects/${p.id}/candidates/${c.id}/reject`, {});
+        if (state.project && state.project.id === fresh.id) state.project = fresh;
       } catch (e) { hidden.delete(c.id); toastError(e); }
       hidden.delete(c.id);
       projectChanged(p.id);
     };
-    const onHide = () => { if (!undone) fetch(`/api/projects/${p.id}/candidates/${c.id}`, { method: "DELETE", keepalive: true }); undone = true; };
+    const onHide = () => {
+      if (!undone) fetch(`/api/projects/${p.id}/candidates/${c.id}/reject`, { method: "POST", keepalive: true,
+        headers: { "Content-Type": "application/json" }, body: "{}" });
+      undone = true;
+    };
     window.addEventListener("pagehide", onHide);
     const timer = setTimeout(commit, 6000);
     toast(`${label} rejected.`, {
@@ -1581,7 +1589,6 @@
     catch (e) { toastError(e); }
   }
   async function retryCandidate(p, c) {
-    if (c.kind === "video") CancelWatch.newRequest(p);
     try {
       state.project = await api("POST", `/api/projects/${p.id}/candidates/${c.id}/regenerate`, {});
       await api("DELETE", `/api/projects/${p.id}/candidates/${c.id}`).catch(() => {});
@@ -1625,7 +1632,7 @@
 
     const handlers = {
       approve: async (c, on) => {
-        try { state.project = await api("POST", `/api/projects/${pid}/candidates/${c.id}/favorite`, { favorite: on }); update(); }
+        try { state.project = await api("POST", `/api/projects/${pid}/candidates/${c.id}/approve`, { approved: on }); update(); }
         catch (e) { toastError(e); }
       },
       reject: (c) => {
@@ -1644,15 +1651,20 @@
       if (!p) return;
       if (!text) { feedback.focus(); feedbackHint.textContent = "Describe what to change in everyday words, for example “warmer light, less clutter”."; return; }
       const shot = p.shots[0];
-      const done = shot.images.filter((c) => c.status === "done" && c.model_id !== "upload" && !hidden.has(c.id));
+      const done = shot.images.filter((c) => c.status === "done" && c.model_id !== "upload" && shown(c));
       const approved = done.filter((c) => c.favorite);
       const targets = (approved.length ? approved : done).slice(0, 6);
       if (!targets.length) { feedbackHint.textContent = "Wait for at least one image to finish first."; return; }
-      Steps.add(pid, targets.map((c) => ({ t: "feedback", cid: c.id, text })));
       feedback.value = "";
-      toast(`Asked for ${plural(targets.length, "new variation")}: “${text}”.`);
-      Runner.tick(p);
-      update();
+      (async () => {
+        let sent = 0;
+        for (const c of targets) {
+          try { state.project = await api("POST", `/api/projects/${pid}/candidates/${c.id}/changes`, { text }); sent++; }
+          catch (e) { toastError(e); }
+        }
+        if (sent) toast(`Asked for ${plural(sent, "new variation")}: “${text}”.`);
+        update();
+      })();
     };
     feedback.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); feedbackBtn.click(); } });
 
@@ -1660,14 +1672,31 @@
       const p = state.project;
       if (!p) return;
       const shot = p.shots[0];
-      const approved = shot.images.filter((c) => c.favorite && c.status === "done" && !hidden.has(c.id));
+      const approved = shot.images.filter((c) => c.favorite && c.status === "done" && shown(c));
       if (!approved.length) return;
-      // An approved image whose clips all failed (or were cancelled) gets new ones.
-      const need = Logic.imagesNeedingClips(shot, approved, Steps.list(pid));
-      if (need.length) { CancelWatch.newRequest(p); Steps.add(pid, need.map((c) => ({ t: "clips", image: c.id }))); }
-      go(`/v/${pid}/clips`);
-      Runner.tick(p);
+      // The server makes clips for the approved images that have none yet (an image whose clips all
+      // failed or were cancelled gets new ones) and keeps the round going with this page closed.
+      const need = Logic.imagesNeedingClips(shot, approved, pendingOf(p, "clips").map((x) => ({ t: "clips", image: x.image_id })));
+      next.disabled = true;
+      try {
+        if (need.length) state.project = await api("POST", `/api/projects/${pid}/clips`, { image_ids: need.map((c) => c.id) });
+        go(`/v/${pid}/clips`);
+      } catch (e) { toastError(e); next.disabled = false; }
     };
+
+    // The clips "Make example clips" would start and how long they take, from the server.
+    let plan = null, planKey = null;
+    function refreshPlan(p, approvedIds) {
+      const shot = p.shots && p.shots[0];
+      if (!shot) { plan = null; planKey = null; return; }
+      const key = [approvedIds.join(","), shot.videos.length, (p.pending || []).length, (state.queue.items || []).length].join("|");
+      if (key === planKey) return;
+      planKey = key;
+      if (!approvedIds.length) { plan = null; return; }
+      api("GET", `/api/projects/${pid}/clips/plan`)
+        .then((out) => { if (planKey === key) { plan = out; update(); } })
+        .catch(() => { if (planKey === key) { plan = null; update(); } });
+    }
 
     function update() {
       head.update();
@@ -1688,12 +1717,13 @@
       const retrySetup = () => Runner.bootstrap(state.project, { force: true });
 
       const q = queueFor(pid);
-      const images = shot ? shot.images.filter((c) => c.status !== "cancelled" && !hidden.has(c.id)) : [];
+      const images = shot ? shot.images.filter((c) => c.status !== "cancelled" && shown(c)) : [];
       const active = images.filter((c) => ACTIVE.has(c.status));
       const doneImgs = images.filter((c) => c.status === "done");
       const approved = doneImgs.filter((c) => c.favorite);
       const directorWorking = p.busy && ["image_prompts", "refine", "concepts"].includes(p.busy.action);
-      const pendingFeedback = Steps.count(pid, "feedback");
+      const imageIds = new Set(shot ? shot.images.map((c) => c.id) : []);
+      const pendingFeedback = pendingOf(p, "changes").filter((x) => imageIds.has(x.candidate_id)).length + Steps.count(pid, "feedback");
       const ar = arCss(p.brief.aspect_ratio);
 
       // Status line
@@ -1755,11 +1785,12 @@
       ask.hidden = !doneImgs.length;
       feedbackHint.textContent = approved.length ? `Changes apply to the ${plural(approved.length, "approved image")}.` : "Changes apply to every finished image. Approve some first to narrow it down.";
 
-      // Footer
-      const clipModels = (p.options && p.options.video_models) || (state.models && state.models.selected && state.models.selected.video) || [];
-      const clipSecs = clipModels.reduce((s, id) => s + modelEta(id), 0) * Math.max(1, approved.length);
+      // Footer: how many clips "Make example clips" starts and how long they take (one at a time).
+      refreshPlan(p, approved.map((c) => c.id));
+      const planText = plan && plan.clip_count
+        ? `${plural(plan.clip_count, "example clip")} · about ${fmtDuration(plan.finishes_in_seconds)} on this Mac, one at a time` : "";
       setKids(summary, approved.length ? `${plural(approved.length, "image")} approved` : doneImgs.length ? "Approve at least one image" : "Waiting for images",
-        approved.length && clipModels.length ? h("small", { class: "eta", text: `${plural(clipModels.length * approved.length, "example clip")} · about ${fmtDuration(clipSecs)} on this Mac` }) : null);
+        approved.length && planText ? h("small", { class: "eta", text: planText }) : null);
       next.disabled = !approved.length;
     }
 
@@ -1839,50 +1870,38 @@
 
     const handlers = {
       approve: async (c, on) => {
-        const p = state.project;
-        const shot = p.shots[0];
+        // The server also keeps the shot's picked clip in step with the approved clips.
         try {
-          state.project = await api("POST", `/api/projects/${pid}/candidates/${c.id}/favorite`, { favorite: on });
-          if (on) state.project = await pickClip(p, shot, c);
-          else if (shot.chosen_video_id === c.id) {
-            state.project = await api("POST", `/api/projects/${pid}/shots/${shot.id}/unselect`, { kind: "video" });
-            const other = state.project.shots[0].videos.filter((v) => v.favorite && v.status === "done" && v.id !== c.id);
-            if (other.length) state.project = await pickClip(state.project, state.project.shots[0], other[other.length - 1]);
-          }
+          state.project = await api("POST", `/api/projects/${pid}/candidates/${c.id}/approve`, { approved: on });
           update();
         } catch (e) { toastError(e); }
       },
       reject: (c) => rejectCandidate(state.project, c, "Clip"),
       cancel: (c) => cancelCandidate(state.project, c),
       retry: (c) => retryCandidate(state.project, c),
-      ask: (c, text) => {
-        CancelWatch.newRequest(state.project);
-        Steps.add(pid, [{ t: "feedback", cid: c.id, text }]);
-        toast(`Asked for a new take: “${text}”.`);
-        Runner.tick(state.project);
-        update();
+      ask: async (c, text) => {
+        try {
+          state.project = await api("POST", `/api/projects/${pid}/candidates/${c.id}/changes`, { text });
+          toast(`Asked for a new take: “${text}”.`);
+          update();
+        } catch (e) { toastError(e); }
       },
     };
 
     cancelBtn.onclick = async () => {
       const p = state.project;
       if (!p) return;
-      const plan = Logic.planCancelClips(p, Steps.list(pid));
-      Steps.save(pid, plan.steps);
-      // Clips that planning already under way adds later are cancelled as they appear.
-      CancelWatch.start(pid, plan.watch);
-      // Count only the clips the server really cancelled (or is cancelling).
-      const cancelled = [];
-      let failure = null;
-      for (const id of plan.cancel) {
-        try {
-          const fresh = await api("POST", `/api/projects/${pid}/candidates/${id}/cancel`);
-          if (state.project && state.project.id === fresh.id) state.project = fresh;
-          cancelled.push(...Logic.reallyCancelled(fresh, [id]));
-        } catch (e) { failure = e; }
-      }
-      if (failure) toastError(failure);
-      else toast(cancelled.length ? `Cancelled ${plural(cancelled.length, "clip")}. Finished clips are kept.` : "Cancelled. Finished clips are kept.");
+      // The server drops clip work still waiting for the director, cancels queued and running clips,
+      // and drops clips that planning already under way would add. Finished clips are kept.
+      const shot = p.shots[0];
+      const before = new Set(shot.videos.filter((v) => ACTIVE.has(v.status)).map((v) => v.id));
+      Steps.save(pid, Steps.list(pid).filter((x) => x.t !== "clips"));
+      try {
+        const fresh = await api("POST", `/api/projects/${pid}/clips/cancel`, {});
+        if (state.project && state.project.id === fresh.id) state.project = fresh;
+        const cancelled = Logic.reallyCancelled(fresh, [...before]);
+        toast(cancelled.length ? `Cancelled ${plural(cancelled.length, "clip")}. Finished clips are kept.` : "Cancelled. Finished clips are kept.");
+      } catch (e) { toastError(e); }
       projectChanged(pid);
     };
 
@@ -1898,20 +1917,25 @@
       const shot = p.shots[0];
       if (!shot) { go(`/v/${pid}/images`, { replace: true }); return; }
       const q = queueFor(pid);
-      const clips = shot.videos.filter((v) => v.status !== "cancelled" && !hidden.has(v.id));
+      const clips = shot.videos.filter((v) => v.status !== "cancelled" && shown(v));
       const active = clips.filter((v) => ACTIVE.has(v.status));
       const done = clips.filter((v) => v.status === "done");
       const approved = done.filter((v) => v.favorite);
-      const pendingClipSteps = Steps.list(pid).filter((s) => s.t === "clips");
+      const waitingImages = pendingOf(p, "clips").filter((x) => !x.running).length + Steps.count(pid, "clips");
       const directing = p.busy && p.busy.action === "video_prompts";
-      const waiting = active.length > 0 || directing || pendingClipSteps.length > 0;
+      const waiting = active.length > 0 || directing || waitingImages > 0;
+      const round = latestRound(p);
 
       // Headline + time left
       const ar = arCss(p.brief.aspect_ratio);
-      const est = q.lastFinish || active.reduce((s, c) => s + modelEta(c.model_id) * (1 - (c.progress || 0)), 0);
+      let est = q.lastFinish || active.reduce((s, c) => s + modelEta(c.model_id) * (1 - (c.progress || 0)), 0);
+      // Clips still waiting for their motion prompts aren't in the queue yet: count them from the round.
+      const planning = round && round.status === "planning";
+      if (planning) est += (round.images_waiting || []).length * (round.estimate_seconds || 0) / Math.max(1, (round.image_ids || []).length);
       if (waiting && !done.length) {
         h1.textContent = "Making your example clips";
-        sub.textContent = `Your Mac makes one clip at a time.${est ? ` ${timeLeft(est)}.` : ""}`;
+        const count = round && round.status !== "cancelled" && round.status !== "done" ? `${plural(round.clip_count, "example clip")} from ${plural(round.image_ids.length, "approved image")}. ` : "";
+        sub.textContent = `${count}Your Mac makes one clip at a time.${est ? ` ${timeLeft(est)}.` : ""}`;
       } else {
         h1.textContent = "Compare example clips";
         sub.textContent = `Each clip loops for ${Math.round((shot.videos.find((v) => v.duration) || {}).duration || 3)} seconds. Pick the movement you like.${waiting && est ? ` More on the way: about ${fmtDuration(est)} left.` : ""}`;
@@ -1923,18 +1947,16 @@
         kids.push(errorNotice(p.last_error.message, p.last_error.action === "video_prompts" ? () => {
           dismissError(p);
           // Retry the round for the image it was for, not whichever image is chosen now.
-          const step = Logic.clipRoundRetry(state.project, ClipRound.get(pid));
+          const step = Logic.clipRoundRetry(state.project, p.last_error.image_id || ClipRound.get(pid));
           if (!step) { toast("The image for those clips is no longer there. Approve an image to make new clips.", { tone: "error" }); update(); return; }
-          CancelWatch.newRequest(state.project);
-          Steps.add(pid, [step]);
-          Runner.tick(state.project);
-          update();
+          api("POST", `/api/projects/${pid}/clips`, { image_ids: [step.image] })
+            .then((fresh) => { state.project = fresh; update(); }).catch(toastError);
         } : null, () => dismissError(p)));
       }
       const lines = [];
       if (directing) lines.push(h("span", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), `${p.busy.message}…`));
       else if (p.busy && p.busy.action === "refine") lines.push(h("span", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), `${p.busy.message}…`));
-      if (pendingClipSteps.length) lines.push(h("span", { class: "status-line" }, `Clips for ${plural(pendingClipSteps.length, "more approved image")} will start next.`));
+      if (waitingImages) lines.push(h("span", { class: "status-line" }, `Clips for ${plural(waitingImages, "more approved image")} will start next.`));
       if (q.ahead && active.length) lines.push(h("span", { class: "status-line" }, `Waiting behind ${plural(q.ahead, "job")} from other videos (about ${fmtDuration(q.aheadSeconds)}).`));
       if (lines.length) kids.push(h("p", { class: "muted", style: { display: "grid", gap: "4px", marginBottom: "20px" } }, lines));
       status.replaceChildren(...kids);
@@ -1956,11 +1978,13 @@
 
       emptyBox.replaceChildren();
       if (!clips.length && !waiting) {
-        const approvedImgs = shot.images.filter((c) => c.favorite && c.status === "done");
+        const approvedImgs = shot.images.filter((c) => c.favorite && c.status === "done" && shown(c));
         emptyBox.appendChild(h("div", { class: "center-state" }, icon("camera"), h("h2", { text: "No example clips yet" }),
           h("p", { class: "muted", text: approvedImgs.length ? "Make 3-second clips from your approved images." : "Approve at least one image to try it in motion." }),
           approvedImgs.length
-            ? h("button", { type: "button", class: "btn btn-selected", onclick: () => { CancelWatch.newRequest(state.project); Steps.add(pid, approvedImgs.map((c) => ({ t: "clips", image: c.id }))); Runner.tick(p); update(); } }, "Make example clips", icon("arrow"))
+            ? h("button", { type: "button", class: "btn btn-selected", onclick: () => {
+              api("POST", `/api/projects/${pid}/clips`, {}).then((fresh) => { state.project = fresh; update(); }).catch(toastError);
+            } }, "Make example clips", icon("arrow"))
             : h("a", { class: "btn btn-selected", href: `/v/${pid}/images`, "data-link": true }, icon("back"), "Back to images")));
       }
 

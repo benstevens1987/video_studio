@@ -73,14 +73,70 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
   "copy": AdCopy | null,
   "exports": [Export],
   "busy": {"action": "concepts", "message": "Developing creative concepts", "started_at": "…"} | null,
-  "last_error": {"action": "image_prompts", "message": "…", "at": "…"} | null,
+  "last_error": {"action": "image_prompts", "message": "…", "at": "…",
+                 "image_id": "… (video_prompts of a clip round: the image it was for)",
+                 "round_id": "…", "candidate_id": "… (refine: the image or clip the change was for)"} | null,
+  "pending": [PendingItem],         // director work waiting its turn (clip rounds, change requests)
+  "clip_rounds": [ClipRound],       // example-clip rounds from approved images, oldest first
+  "exploration": Exploration,       // computed on GET: the exploration round on the hero shot
   "activity": [{"at": "…", "text": "Queued 5 images across 5 models."}],   // newest last, max 200
   "director_usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "calls": 0},
   "options": {"image_models": null, "video_models": null}
 }
 ```
 `stage` is the project's overall stage, derived from the **first (hero) shot** until every
-shot has a chosen clip (`finish`).
+shot has a chosen clip (`finish`). A hero shot with example clips from a clip round is at
+`generating_videos` / `pick_video` even without a chosen image.
+
+Projects saved before approvals existed open as before: `pending` and `clip_rounds` start empty, and a
+candidate with `favorite: true` reads as `approval: "approved"`.
+
+### Exploration round (approve several images, clips from all of them)
+The exploration round works on the **hero (first) shot**, before the full shot list:
+1. `POST /api/projects/<id>/explore` makes images of the idea from several image models (the installed
+   ones by default; on Ben's Mac Juggernaut XL and RealVisXL).
+2. Approve as many as you like (`…/candidates/<cid>/approve`); reject others (`…/reject`).
+3. `GET /api/projects/<id>/clips/plan` says how many 3-second example clips that makes, with which
+   video models, and how long it should take. Show it before starting: jobs run **one at a time** on the Mac.
+4. `POST /api/projects/<id>/clips` starts a clip round. The **server** owns it: the director writes
+   motion prompts against each approved image in turn (whenever it's free), then the clips join the
+   GPU queue. It carries on after a reload, with the page closed, and after a server restart.
+5. Approve one or more clips, reject others, and ask for changes in words (`…/changes`).
+
+Clips are spread across the installed video models: models take turns over the whole round. When a
+model is used again for the same image (e.g. only LTX-Video 2B is installed), each later take asks for
+different movement (`motion_variant` `calm` / `lively` / `steady`, with its own `motion_intensity`);
+the first take (`directed`) follows the director.
+
+```jsonc
+// PendingItem: waits until the director is free, then runs; removed when its director call ends
+{"id": "…", "t": "clips", "image_id": "…", "round_id": "…", "created_at": "…", "running": false}
+{"id": "…", "t": "changes", "candidate_id": "…", "text": "slower, less shake", "created_at": "…", "running": true}
+
+// ClipRound (stored)
+{"id": "…", "shot_id": "…", "created_at": "…", "status": "active | cancelled",
+ "image_ids": ["…", "…"], "clips_per_image": 2, "model_ids": ["ltxv_2b_distilled"],
+ "slots": [{"image_id": "…", "model_id": "ltxv_2b_distilled", "take": 0}],   // which model makes each clip
+ "clip_count": 4, "estimate_seconds": 360, "finishes_in_seconds": 420,       // as planned when it started
+ "candidate_ids": ["…"]}                                                      // clips queued so far
+
+// Exploration (computed, read-only)
+{"shot_id": "…", "approved_image_ids": ["…"], "approved_clip_ids": ["…"], "rejected_ids": ["…"],
+ "pending": [PendingItem], "clips_waiting": 1,          // images still waiting for their motion prompts
+ "clip_rounds": [{…ClipRound, "status": "planning | making | done | cancelled",
+                  "images_waiting": ["…"], "clips_made": 2, "clips_left": 2,
+                  "clips": {"queued": 1, "running": 1, "done": 0, "failed": 0, "cancelled": 0}}]}
+```
+
+```jsonc
+// GET /api/projects/<id>/clips/plan
+{"shot_id": "…", "image_ids": ["…", "…"], "clips_per_image": 2, "clip_count": 4, "clip_seconds": 3.0,
+ "models": [{"id": "ltxv_2b_distilled", "name": "LTX-Video 2B distilled", "clips": 4, "eta_seconds": 90}],
+ "estimate_seconds": 360,          // the clips themselves, one after another
+ "queue_ahead_seconds": 60,        // work already in the queue (any video) that runs first
+ "finishes_in_seconds": 420,       // estimate + queue ahead: "about 7 min on this Mac"
+ "one_at_a_time": true, "slots": [{"image_id": "…", "model_id": "…", "take": 0}]}
+```
 
 ### Concept
 ```jsonc
@@ -113,9 +169,12 @@ shot has a chosen clip (`finish`).
  "width": 1344, "height": 768, "duration": 3.04, "fps": 24,
  "created_at": "…", "started_at": "…", "finished_at": "…", "elapsed_seconds": 71.3,
  "review": {"score": 8, "strengths": "…", "issues": "…", "pick": true} | null,   // from the director
- "favorite": false, "source": "generated | upload", "parent_id": "… | null",
+ "approval": "approved | rejected | null",   // several may be approved; rejected ones are kept but left out of new rounds
+ "favorite": false,                         // = approval == "approved" (kept for older screens)
+ "source": "generated | upload", "parent_id": "… | null",
  "upscale_of": "… (only on upscaled images)", "source_image_id": "… (videos: the still they animate)",
- "motion_intensity": "medium (videos)", "init_reference_id": "… | null", "denoise": 0.65}
+ "motion_intensity": "medium (videos)", "init_reference_id": "… | null", "denoise": 0.65,
+ "round_id": "… (clips from a clip round)", "motion_variant": "directed | calm | lively | steady (clips from a clip round)"}
 ```
 
 ### AdCopy
@@ -193,7 +252,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | --- | --- | --- |
 | GET | `/api/health` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: {provider: "claude"\|"offline", model?, effort?, ok, error?}, ffmpeg: bool, sips: bool, mock_mode: bool}` |
 | GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls`. |
-| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-sonnet-5`), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd`, `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-sonnet-5`), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–6, default 2; a clip round uses at most 4), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd`, `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
 | GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
 | GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
@@ -235,7 +294,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | POST | `/api/projects/<id>/shots/<sid>/review` | *async (director, vision)*. `{kind: "image"\|"video"}` scores every finished candidate and picks one. Runs automatically after each round when `auto_review` is on and Claude is the director. |
 | POST | `/api/projects/<id>/candidates/<cid>/select` | Pick this image (for its shot) or this clip. Picking a different image clears the chosen clip. |
 | POST | `/api/projects/<id>/shots/<sid>/unselect` | `{kind: "image"\|"video"}` undo a pick. |
-| POST | `/api/projects/<id>/candidates/<cid>/favorite` | `{favorite: bool}` |
+| POST | `/api/projects/<id>/candidates/<cid>/favorite` | `{favorite: bool}` Older form of approve: sets `approval` too, but doesn't change the picked clip. |
 | POST | `/api/projects/<id>/candidates/<cid>/regenerate` | *async*. `{}` = same prompt, new seed · `{prompt?, negative_prompt?, seed?: int\|"same", count?: 1-6, motion_intensity?}` · `{feedback: "warmer light, less clutter"}` = the director rewrites the prompt (with vision) first. New candidates have `parent_id`. |
 | POST | `/api/projects/<id>/candidates/<cid>/upscale` | *async*. 2x upscale of a finished image → new image candidate with `upscale_of`. |
 | POST | `/api/projects/<id>/candidates/<cid>/cancel` | Cancel queued/running work. |
@@ -245,6 +304,19 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | PATCH | `/api/projects/<id>/copy` | Edit any AdCopy field (`hashtags` as array or comma string). |
 | POST | `/api/projects/<id>/export` | *async*. `{shot_ids?: [order], end_card?: bool, headline?, cta?, color?, music_reference_id?}` → concatenates the chosen clips (+ an optional 2.5 s end card with headline + CTA; `end_card` defaults to `brief.end_card`) into one MP4 (needs ffmpeg). Watch `project.exports`. |
 
+### Exploration round: several images → example clips from all of them
+See "Exploration round" above for the flow. The per-shot routes keep working alongside these.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/api/projects/<id>/explore` | *async*. `{models?: [ids], variations?: 1-6}` Images of the idea from several image models (the installed ones by default) on the hero shot. With no concept yet the description becomes a one-shot concept; with several concepts and none chosen → 400 (choose one first). Same as `…/shots/<sid>/images` otherwise. |
+| POST | `/api/projects/<id>/candidates/<cid>/approve` | `{approved?: bool}` (default true). Approve an image or clip; several can be approved. Must be finished. Approving a clip also makes it the shot's picked clip (`chosen_video_id`, and its image `chosen_image_id`); un-approving the picked clip picks the newest other approved clip, or none. |
+| POST | `/api/projects/<id>/candidates/<cid>/reject` | `{rejected?: bool}` (default true; `false` undoes it). Sets `approval: "rejected"`; the file is kept. Queued/running work is cancelled. A rejected image gets no more clips (its finished clips are kept); a rejected clip stops being the picked clip. |
+| POST | `/api/projects/<id>/candidates/<cid>/changes` | *async (queued)*. `{text: "slower, less camera shake"}` Ask for a change in words. Waits in `pending` until the director is free, then works like `regenerate` with `feedback`: a new take with `parent_id`. Not for queued/running work or your own photo. |
+| GET | `/api/projects/<id>/clips/plan?image_ids=a,b&models=x,y&clips_per_image=2` | Changes nothing. How many clips a round makes and how long it takes (see the `clips/plan` example above). Default images: approved, finished ones without clips (an image whose clips all failed or were cancelled counts as without). Default models: the project's `options.video_models`, else the installed default video models. |
+| POST | `/api/projects/<id>/clips` | *async (queued)*. `{image_ids?: [ids], models?: [ids], clips_per_image?: 1-4}` → 202 Project with a new `clip_rounds` entry and one `pending` item per image. Defaults as for the plan; 400 if no image needs clips. The chosen image is not needed or changed. |
+| POST | `/api/projects/<id>/clips/cancel` | Drops clip work still waiting for the director, cancels queued and running clips of the hero shot, marks active rounds `cancelled`, and drops clips a director call already under way would add. Finished clips are kept. |
+
 ### Legacy
 `GET/POST /api/jobs`: the original simple request queue (`{output_type, prompt, aspect_ratio, duration_seconds, reference_ids}`), kept for compatibility.
 
@@ -252,5 +324,6 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 Each model's `avg_seconds` is the best ETA. Rough defaults: SDXL models 25–75 s per image,
 FLUX schnell ~2 min, FLUX dev ~7 min; LTX-Video distilled ~1.5 min per 3 s clip, LTX full ~5 min,
 SVD ~4 min, Wan 2.2 5B ~12 min, Wan 2.1 14B 30+ min. Jobs run **one at a time** (they share
-the Mac's unified memory), so a full round of 5 images is ~12 min and 4 clips ~25 min. Show
+the Mac's unified memory), so a full round of 5 images is ~12 min and 4 clips ~25 min. With Juggernaut
+XL + RealVisXL and LTX-Video 2B distilled, two images are ~2.5 min and 2 approved images × 2 clips ~6 min. Show
 ETAs and let people keep working (edit copy, add shots) while the queue runs.
