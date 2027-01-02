@@ -459,11 +459,12 @@ class Studio:
         self.settings.add_usage(u.get("cost_usd", 0.0))
 
     def _run_director(self, pid: str, action: str, message: str, work, done, pending_id: str | None = None,
-                      error_extra: dict | None = None) -> None:
+                      error_extra: dict | None = None, on_error=None) -> None:
         """Run ``work(director, project_snapshot)`` in a thread, then ``done(project, result)`` under lock.
 
         ``pending_id``: the ``p["pending"]`` item this call runs; it is removed when the call ends,
-        and the next waiting item starts (see ``_advance``)."""
+        and the next waiting item starts (see ``_advance``). ``on_error(project, message)`` runs under
+        lock when the call fails, to record the failure somewhere that outlives ``last_error``."""
         def start(p):
             if p.get("busy"):
                 raise ProjectError(f"The director is busy ({p['busy']['message']}). Try again in a moment.")
@@ -500,6 +501,8 @@ class Studio:
                         self._record_usage(p, director)
                     drop_pending(p)
                     p["last_error"] = {"action": action, "message": str(e), "at": now(), **(error_extra or {})}
+                    if on_error:
+                        on_error(p, str(e))
                     self.projects.log(p, f"Director error ({action}): {e}")
                 try:
                     self.projects.mutate(pid, fail)
@@ -786,6 +789,8 @@ class Studio:
                 raise ProjectError("Unknown candidate.")
             if approved and c["status"] != "done":
                 raise ProjectError("That one hasn't finished yet.")
+            if not approved and is_rejected(c):
+                return  # un-approving a rejected one leaves it rejected
             c["approval"] = "approved" if approved else None
             c["favorite"] = bool(approved)
             if c["kind"] == "video":
@@ -1065,6 +1070,16 @@ class Studio:
                 out.append(c["id"])
         return out
 
+    def _images_in_progress(self, p: dict) -> set[str]:
+        """Images with clip work on its way: waiting for (or in) their director turn, or with clips
+        from a round still queued or running. Asking for clips from these again would duplicate them."""
+        busy = {x.get("image_id") for x in p.get("pending", []) if x.get("t") == "clips"}
+        for s in p.get("shots", []):
+            busy |= {v.get("source_image_id") for v in s.get("videos", [])
+                     if v.get("round_id") and v["status"] in ACTIVE}
+        busy.discard(None)
+        return busy
+
     def clip_plan(self, pid: str, payload: dict | None = None) -> dict:
         """How many example clips a round would make, with which models, and how long it should take
         (jobs run one at a time on the Mac, after whatever is already queued). Changes nothing."""
@@ -1086,8 +1101,11 @@ class Studio:
                 if is_rejected(c):
                     raise ProjectError("That image was rejected; approve it again to make clips from it.")
             ids = list(dict.fromkeys(ids))
+            busy = self._images_in_progress(p)
+            skipped = [i for i in ids if i in busy]
+            ids = [i for i in ids if i not in busy]
         else:
-            ids = self._images_needing_clips(p)
+            ids, skipped = self._images_needing_clips(p), []
         models = self._resolve_models("video", payload.get("models") or (p.get("options") or {}).get("video_models"))
         try:
             per = int(payload.get("clips_per_image") or self.settings.get("clips_per_image", 2))
@@ -1098,7 +1116,8 @@ class Studio:
         work = sum(self.eta_seconds(x["model_id"]) for x in slots)
         ahead = self.queue()["total_eta_seconds"]
         by_model = {m["id"]: sum(x["model_id"] == m["id"] for x in slots) for m in models}
-        return {"shot_id": s["id"], "image_ids": ids, "clips_per_image": per, "clip_count": len(slots),
+        return {"shot_id": s["id"], "image_ids": ids, "skipped_image_ids": skipped,
+                "clips_per_image": per, "clip_count": len(slots),
                 "clip_seconds": self.clip_seconds(),
                 "models": [{"id": m["id"], "name": m["name"], "clips": by_model[m["id"]],
                             "eta_seconds": round(self.eta_seconds(m["id"]))} for m in models],
@@ -1111,14 +1130,30 @@ class Studio:
         is free), then the clips join the GPU queue. Works with the page closed and after a restart."""
         plan = self.clip_plan(pid, payload)
         if not plan["image_ids"]:
+            if plan["skipped_image_ids"]:
+                return self.projects.get(pid)  # already on their way (second click, second tab, retry)
             raise ProjectError("Approve at least one image without clips first.")
 
         def fn(p):
+            # Another request may have started clips for some of these since the plan was made.
+            busy = self._images_in_progress(p)
+            if any(i in busy for i in plan["image_ids"]):
+                plan["image_ids"] = [i for i in plan["image_ids"] if i not in busy]
+                plan["slots"] = [x for x in plan["slots"] if x["image_id"] not in busy]
+                plan["clip_count"] = len(plan["slots"])
+                plan["estimate_seconds"] = round(sum(self.eta_seconds(x["model_id"]) for x in plan["slots"]))
+                plan["finishes_in_seconds"] = plan["estimate_seconds"] + plan["queue_ahead_seconds"]
+            if not plan["image_ids"]:
+                return
+            # Asking again for an image whose director call failed clears that failure on older rounds.
+            for old in p.get("clip_rounds", []):
+                for iid in plan["image_ids"]:
+                    (old.get("failures") or {}).pop(iid, None)
             r = {"id": new_id(), "shot_id": plan["shot_id"], "created_at": now(), "status": "active",
                  "image_ids": plan["image_ids"], "clips_per_image": plan["clips_per_image"],
                  "model_ids": [m["id"] for m in plan["models"]], "slots": plan["slots"],
                  "clip_count": plan["clip_count"], "estimate_seconds": plan["estimate_seconds"],
-                 "finishes_in_seconds": plan["finishes_in_seconds"], "candidate_ids": []}
+                 "finishes_in_seconds": plan["finishes_in_seconds"], "candidate_ids": [], "failures": {}}
             p.setdefault("clip_rounds", []).append(r)
             for iid in plan["image_ids"]:
                 p.setdefault("pending", []).append({"id": new_id(), "t": "clips", "image_id": iid, "round_id": r["id"],
@@ -1141,6 +1176,8 @@ class Studio:
                 raise ProjectError("Unknown candidate.")
             if c.get("source") == "upload":
                 raise ProjectError("Your own photo can't be changed here.")
+            if is_rejected(c):
+                raise ProjectError("That one was rejected. Undo the rejection first to ask for changes.")
             if c["status"] in ACTIVE:
                 raise ProjectError("Wait for it to finish first.")
             p.setdefault("pending", []).append({"id": new_id(), "t": "changes", "candidate_id": cid,
@@ -1234,6 +1271,7 @@ class Studio:
             _, still_c = find_candidate(p2, image_id)
             if not still_c or is_rejected(still_c):
                 return
+            (rr.get("failures") or {}).pop(image_id, None)
             shot["video_prompts"].update(prompts)
             new = []
             for slot in slots:
@@ -1249,12 +1287,17 @@ class Studio:
             self.projects.log(p2, f"Queued {len(new)} example clips from approved image {n} of {len(rr['image_ids'])}.")
             self._enqueue(pid, new)
 
+        def failed(p2, message):
+            rr = next((x for x in p2.get("clip_rounds", []) if x["id"] == round_id), None)
+            if rr is not None:
+                rr.setdefault("failures", {})[image_id] = {"message": message, "at": now()}
+
         self._mark_running(p, item)
         total = len(r["image_ids"])
         msg = "Directing the motion for the example clips" + (f" (image {n} of {total})" if total > 1 else "")
         try:
             self._run_director(pid, "video_prompts", msg, work, done, pending_id=item["id"],
-                               error_extra={"image_id": image_id, "round_id": round_id})
+                               error_extra={"image_id": image_id, "round_id": round_id}, on_error=failed)
         except ProjectError:
             item["running"] = False
             raise

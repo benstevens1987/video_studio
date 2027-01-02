@@ -443,13 +443,20 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def cancel_clips(self, pid):
             self._json(200, self._need_studio().cancel_clips(pid))
 
+        def _flag(self, key: str) -> bool:
+            """A true/false field of the JSON body (true when left out). Anything else is refused."""
+            v = self._json_body().get(key, True)
+            if not isinstance(v, bool):
+                raise ProjectError(f"{key} must be true or false.")
+            return v
+
         @route("POST", rf"/api/projects/{ID}/candidates/{ID}/approve")
         def approve(self, pid, cid):
-            self._json(200, self._need_studio().approve(pid, cid, bool(self._json_body().get("approved", True))))
+            self._json(200, self._need_studio().approve(pid, cid, self._flag("approved")))
 
         @route("POST", rf"/api/projects/{ID}/candidates/{ID}/reject")
         def reject(self, pid, cid):
-            self._json(200, self._need_studio().reject(pid, cid, bool(self._json_body().get("rejected", True))))
+            self._json(200, self._need_studio().reject(pid, cid, self._flag("rejected")))
 
         @route("POST", rf"/api/projects/{ID}/candidates/{ID}/changes")
         def changes(self, pid, cid):

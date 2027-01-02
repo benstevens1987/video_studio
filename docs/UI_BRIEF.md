@@ -128,8 +128,11 @@ Never keep waiting steps in the browser.
   **ask for a change in words** per clip or for the approved images (`POST …/candidates/<cid>/changes`
   `{text}`): it waits in `project.pending` until the director is free, then a new take appears with
   `parent_id`.
-- A director failure on a clip round shows `last_error` with `image_id`; "Try again" sends
-  `POST …/clips {image_ids: [that id]}`.
+- A director failure on a clip round is kept per image in `exploration.clip_rounds[].failed_images`
+  (`last_error` is cleared when the next image starts). The clips screen shows the usual error notice
+  for each failed image; "Try again" sends `POST …/clips {image_ids: [that id]}`. A round whose every
+  image failed has `status: "failed"`. Sending the same `image_ids` again while their clips are on the
+  way makes no duplicates.
 
 ### 4. Project workspace (`#/p/<id>/<step>`)
 Header: editable project name, the **stepper** (Brief · Concept · Hero image · Motion · Finish)

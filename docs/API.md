@@ -118,19 +118,25 @@ the first take (`directed`) follows the director.
  "image_ids": ["…", "…"], "clips_per_image": 2, "model_ids": ["ltxv_2b_distilled"],
  "slots": [{"image_id": "…", "model_id": "ltxv_2b_distilled", "take": 0}],   // which model makes each clip
  "clip_count": 4, "estimate_seconds": 360, "finishes_in_seconds": 420,       // as planned when it started
- "candidate_ids": ["…"]}                                                      // clips queued so far
+ "candidate_ids": ["…"],                                                      // clips queued so far
+ "failures": {"<image_id>": {"message": "…", "at": "…"}}}                     // director failures per image
 
 // Exploration (computed, read-only)
 {"shot_id": "…", "approved_image_ids": ["…"], "approved_clip_ids": ["…"], "rejected_ids": ["…"],
  "pending": [PendingItem], "clips_waiting": 1,          // images still waiting for their motion prompts
- "clip_rounds": [{…ClipRound, "status": "planning | making | done | cancelled",
-                  "images_waiting": ["…"], "clips_made": 2, "clips_left": 2,
+ "clip_rounds": [{…ClipRound, "status": "planning | making | done | failed | cancelled",
+                  "images_waiting": ["…"],
+                  "failed_images": [{"image_id": "…", "message": "…", "at": "…"}],  // director failed for these "clips_made": 2, "clips_left": 2,
                   "clips": {"queued": 1, "running": 1, "done": 0, "failed": 0, "cancelled": 0}}]}
+// status "failed": the director failed for every image of the round, so it made no clips. A failure
+// stays on its round (a later image's director call clears last_error) until clips are asked for that
+// image again.
 ```
 
 ```jsonc
 // GET /api/projects/<id>/clips/plan
-{"shot_id": "…", "image_ids": ["…", "…"], "clips_per_image": 2, "clip_count": 4, "clip_seconds": 3.0,
+{"shot_id": "…", "image_ids": ["…", "…"], "skipped_image_ids": [],   // asked for, but clips already on their way
+ "clips_per_image": 2, "clip_count": 4, "clip_seconds": 3.0,
  "models": [{"id": "ltxv_2b_distilled", "name": "LTX-Video 2B distilled", "clips": 4, "eta_seconds": 90}],
  "estimate_seconds": 360,          // the clips themselves, one after another
  "queue_ahead_seconds": 60,        // work already in the queue (any video) that runs first
@@ -252,7 +258,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | --- | --- | --- |
 | GET | `/api/health` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: {provider: "claude"\|"offline", model?, effort?, ok, error?}, ffmpeg: bool, sips: bool, mock_mode: bool}` |
 | GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls`. |
-| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-sonnet-5`), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–6, default 2; a clip round uses at most 4), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd`, `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-sonnet-5`), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd`, `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
 | GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
 | GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
@@ -310,11 +316,11 @@ See "Exploration round" above for the flow. The per-shot routes keep working alo
 | Method | Path | Notes |
 | --- | --- | --- |
 | POST | `/api/projects/<id>/explore` | *async*. `{models?: [ids], variations?: 1-6}` Images of the idea from several image models (the installed ones by default) on the hero shot. With no concept yet the description becomes a one-shot concept; with several concepts and none chosen → 400 (choose one first). Same as `…/shots/<sid>/images` otherwise. |
-| POST | `/api/projects/<id>/candidates/<cid>/approve` | `{approved?: bool}` (default true). Approve an image or clip; several can be approved. Must be finished. Approving a clip also makes it the shot's picked clip (`chosen_video_id`, and its image `chosen_image_id`); un-approving the picked clip picks the newest other approved clip, or none. |
-| POST | `/api/projects/<id>/candidates/<cid>/reject` | `{rejected?: bool}` (default true; `false` undoes it). Sets `approval: "rejected"`; the file is kept. Queued/running work is cancelled. A rejected image gets no more clips (its finished clips are kept); a rejected clip stops being the picked clip. |
-| POST | `/api/projects/<id>/candidates/<cid>/changes` | *async (queued)*. `{text: "slower, less camera shake"}` Ask for a change in words. Waits in `pending` until the director is free, then works like `regenerate` with `feedback`: a new take with `parent_id`. Not for queued/running work or your own photo. |
+| POST | `/api/projects/<id>/candidates/<cid>/approve` | `{approved?: true|false}` (default true; anything else → 400). Approve an image or clip; several can be approved. Must be finished. Approving a clip also makes it the shot's picked clip (`chosen_video_id`, and its image `chosen_image_id`); un-approving the picked clip picks the newest other approved clip, or none. Un-approving a rejected one leaves it rejected. |
+| POST | `/api/projects/<id>/candidates/<cid>/reject` | `{rejected?: true|false}` (default true; `false` undoes it; anything else → 400). Sets `approval: "rejected"`; the file is kept. Queued/running work is cancelled. A rejected image gets no more clips (its finished clips are kept); a rejected clip stops being the picked clip. |
+| POST | `/api/projects/<id>/candidates/<cid>/changes` | *async (queued)*. `{text: "slower, less camera shake"}` Ask for a change in words. Waits in `pending` until the director is free, then works like `regenerate` with `feedback`: a new take with `parent_id`. Not for queued/running work, a rejected one (400: undo the rejection first) or your own photo. |
 | GET | `/api/projects/<id>/clips/plan?image_ids=a,b&models=x,y&clips_per_image=2` | Changes nothing. How many clips a round makes and how long it takes (see the `clips/plan` example above). Default images: approved, finished ones without clips (an image whose clips all failed or were cancelled counts as without). Default models: the project's `options.video_models`, else the installed default video models. |
-| POST | `/api/projects/<id>/clips` | *async (queued)*. `{image_ids?: [ids], models?: [ids], clips_per_image?: 1-4}` → 202 Project with a new `clip_rounds` entry and one `pending` item per image. Defaults as for the plan; 400 if no image needs clips. The chosen image is not needed or changed. |
+| POST | `/api/projects/<id>/clips` | *async (queued)*. `{image_ids?: [ids], models?: [ids], clips_per_image?: 1-4}` → 202 Project with a new `clip_rounds` entry and one `pending` item per image. Defaults as for the plan; 400 if no image needs clips. Images in `image_ids` that are already waiting for the director or have round clips queued/running are skipped (a second click, a second tab or a retry makes no duplicates); if all are skipped, 202 with the project unchanged. An image whose clips are finished may get new ones. Asking again for an image clears its old round failure. The chosen image is not needed or changed. |
 | POST | `/api/projects/<id>/clips/cancel` | Drops clip work still waiting for the director, cancels queued and running clips of the hero shot, marks active rounds `cancelled`, and drops clips a director call already under way would add. Finished clips are kept. |
 
 ### Legacy

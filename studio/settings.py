@@ -98,7 +98,14 @@ class Settings:
                 v = float(v)
                 if not 1 <= v <= 10:
                     raise SettingsError("Clip length must be 1-10 seconds.")
-            if k in ("variations_per_model", "concept_count", "clips_per_image"):
+            if k == "clips_per_image":
+                try:
+                    v = int(v)
+                except (TypeError, ValueError):
+                    raise SettingsError("clips_per_image must be between 1 and 4.") from None
+                if isinstance(patch[k], bool) or not 1 <= v <= 4:
+                    raise SettingsError("clips_per_image must be between 1 and 4.")
+            if k in ("variations_per_model", "concept_count"):
                 v = int(v)
                 if not 1 <= v <= 6:
                     raise SettingsError(f"{k} must be between 1 and 6.")

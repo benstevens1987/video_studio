@@ -16,7 +16,10 @@ import urllib.request
 from pathlib import Path
 
 from studio.comfy import MockComfy
+from studio.director import DirectorError, make_director
 from studio.pipeline import Studio
+from studio.projects import ProjectError
+from studio.settings import SettingsError
 
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE_MODELS = ["juggernaut_xl", "realvis_xl"]       # what Ben's Mac has installed
@@ -164,6 +167,24 @@ class MockModeServerTest(unittest.TestCase):
         self.assertIn("slower, less shake", take["prompt"])
         self.assertEqual(take["source_image_id"], img_b)
         self.assertEqual(p["pending"], [])
+
+        # Approve and reject take real true/false values only; a rejected clip can't be changed.
+        for bad in ("false", 0, 1, None, "yes"):
+            status, err = self.call("POST", f"/api/projects/{pid}/candidates/{pick['id']}/approve", {"approved": bad})
+            self.assertEqual(status, 400, (bad, err))
+            status, err = self.call("POST", f"/api/projects/{pid}/candidates/{pick['id']}/reject", {"rejected": bad})
+            self.assertEqual(status, 400, (bad, err))
+        status, err = self.call("POST", f"/api/projects/{pid}/candidates/{other['id']}/changes", {"text": "brighter"})
+        self.assertEqual(status, 400)
+        self.assertIn("rejected", err["error"].lower() if isinstance(err, dict) and "error" in err else json.dumps(err))
+        status, p = self.call("POST", f"/api/projects/{pid}/candidates/{other['id']}/approve", {"approved": False})
+        self.assertEqual(status, 200, p)
+        self.assertIn(other["id"], p["exploration"]["rejected_ids"])  # un-approving kept the rejection
+
+        # Settings take 1 to 4 example clips per image.
+        for bad in (0, 5, 6):
+            status, _ = self.call("PATCH", "/api/settings", {"clips_per_image": bad})
+            self.assertEqual(status, 400, bad)
 
 
 class ClipRoundTests(unittest.TestCase):
@@ -332,6 +353,129 @@ class ClipRoundTests(unittest.TestCase):
         self.assertEqual(p["stage"], "pick_video")
         p = s.favorite(pid, p["shots"][0]["videos"][0]["id"], True)
         self.assertEqual(p["shots"][0]["videos"][0]["approval"], "approved")
+
+
+
+class FailingDirector:
+    """The offline director, except that the ``fail_on``-th motion-prompt call (1-based) fails."""
+
+    def __init__(self, settings, fail_on=(2,)):
+        self._d = make_director(settings)
+        self.fail_on, self.calls = set(fail_on), 0
+
+    def __getattr__(self, name):
+        return getattr(self._d, name)
+
+    def video_prompts(self, *a, **kw):
+        self.calls += 1
+        if self.calls in self.fail_on:
+            raise DirectorError("The director timed out.")
+        return self._d.video_prompts(*a, **kw)
+
+
+class ClipRoundFixTests(unittest.TestCase):
+    """Review findings: per-image failures, duplicate requests, failed rounds, approvals."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        offline_data_dir(self.tmp.name)
+        self.studio = Studio(self.tmp.name, backend=MockComfy(delay=0.0), start_worker=False)
+        self.studio._director_override = FailingDirector(self.studio.settings.all(), fail_on=())
+
+    def tearDown(self):
+        self.studio.stop()
+        self.tmp.cleanup()
+
+    def idle(self, pid):
+        return wait_until(lambda: (lambda p: p if not p["busy"] and not p["pending"] else None)(self.studio.projects.get(pid)))
+
+    def approved(self, models):
+        s = self.studio
+        pid = s.projects.create({"brief": {"description": "A fox crossing a snowy field at dawn"}})["id"]
+        s.explore(pid, {"models": models})
+        self.idle(pid)
+        while s.process_next():
+            pass
+        self.idle(pid)  # the director's automatic review of the images
+        imgs = [c["id"] for c in s.projects.get(pid)["shots"][0]["images"]]
+        for cid in imgs:
+            s.approve(pid, cid)
+        return pid, imgs
+
+    def test_one_failed_image_out_of_three_is_kept_on_the_round(self):
+        s = self.studio
+        pid, imgs = self.approved(IMAGE_MODELS + ["dreamshaper_xl_lightning"])
+        self.assertEqual(len(imgs), 3)
+        s._director_override.fail_on = {2}
+        s.start_clips(pid, {"models": VIDEO_MODELS})
+        p = self.idle(pid)
+        rnd = p["exploration"]["clip_rounds"][-1]
+        # The third image's director call cleared last_error, but the round still knows.
+        self.assertEqual([f["image_id"] for f in rnd["failed_images"]], [imgs[1]])
+        self.assertIn("timed out", rnd["failed_images"][0]["message"])
+        self.assertEqual({v["source_image_id"] for v in p["shots"][0]["videos"]}, {imgs[0], imgs[2]})
+        while s.process_next():
+            pass
+        self.assertEqual(s.projects.get(pid)["exploration"]["clip_rounds"][-1]["status"], "done")
+        # Try again for the failed image: a new round for it, and the old failure is cleared.
+        p = s.start_clips(pid, {"models": VIDEO_MODELS, "image_ids": [imgs[1]]})
+        p = self.idle(pid)
+        rounds = p["exploration"]["clip_rounds"]
+        self.assertEqual(len(rounds), 2)
+        self.assertEqual([r["failed_images"] for r in rounds], [[], []])
+        self.assertEqual(sum(v["source_image_id"] == imgs[1] for v in p["shots"][0]["videos"]), 2)
+
+    def test_round_where_every_director_call_failed_is_failed(self):
+        s = self.studio
+        pid, imgs = self.approved(IMAGE_MODELS)
+        s._director_override.fail_on = {1, 2}
+        s.start_clips(pid, {"models": VIDEO_MODELS})
+        p = self.idle(pid)
+        rnd = p["exploration"]["clip_rounds"][-1]
+        self.assertEqual(rnd["status"], "failed")
+        self.assertEqual(sorted(f["image_id"] for f in rnd["failed_images"]), sorted(imgs))
+        self.assertEqual(p["shots"][0]["videos"], [])
+
+    def test_same_image_ids_sent_twice_make_no_duplicates(self):
+        s = self.studio
+        pid, imgs = self.approved(IMAGE_MODELS)
+        # Director busy: the first request's images wait their turn.
+        s.projects.mutate(pid, lambda p: p.update(busy={"action": "other", "message": "x", "started_at": "now"}))
+        s.start_clips(pid, {"models": VIDEO_MODELS, "image_ids": imgs})
+        p = s.start_clips(pid, {"models": VIDEO_MODELS, "image_ids": imgs})   # second click / second tab
+        self.assertEqual(len(p["clip_rounds"]), 1)
+        self.assertEqual(sorted(x["image_id"] for x in p["pending"]), sorted(imgs))
+        self.assertEqual(s.clip_plan(pid, {"image_ids": imgs})["skipped_image_ids"], imgs)
+        s.projects.mutate(pid, lambda p: p.update(busy=None))
+        s._advance(pid)
+        p = self.idle(pid)
+        self.assertEqual(len(p["shots"][0]["videos"]), 4)
+        # Clips still queued: asking again (a retry) still adds nothing.
+        p = s.start_clips(pid, {"models": VIDEO_MODELS, "image_ids": [imgs[0]]})
+        self.assertEqual((len(p["clip_rounds"]), len(p["shots"][0]["videos"])), (1, 4))
+        while s.process_next():
+            pass
+        # Once its clips are finished, the same image may get new ones.
+        s.start_clips(pid, {"models": VIDEO_MODELS, "image_ids": [imgs[0]]})
+        p = self.idle(pid)
+        self.assertEqual((len(p["clip_rounds"]), len(p["shots"][0]["videos"])), (2, 6))
+
+    def test_unapproving_a_rejected_candidate_keeps_the_rejection(self):
+        s = self.studio
+        pid, imgs = self.approved(IMAGE_MODELS)
+        s.reject(pid, imgs[0])
+        p = s.approve(pid, imgs[0], approved=False)
+        self.assertEqual(p["shots"][0]["images"][0]["approval"], "rejected")
+        with self.assertRaisesRegex(ProjectError, "rejected"):
+            s.request_changes(pid, imgs[0], "warmer light")
+
+    def test_clips_per_image_setting_is_1_to_4(self):
+        st = self.studio.settings
+        for ok in (1, 4):
+            self.assertEqual(st.update({"clips_per_image": ok})["clips_per_image"], ok)
+        for bad in (0, 5, "lots", True):
+            with self.assertRaises(SettingsError):
+                st.update({"clips_per_image": bad})
 
 
 if __name__ == "__main__":

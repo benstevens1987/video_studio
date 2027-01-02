@@ -358,15 +358,19 @@ def round_state(p: dict, r: dict) -> dict:
     clips = [v for v in shot.get("videos", []) if v["id"] in ids]
     waiting = [x["image_id"] for x in p.get("pending", []) if x.get("t") == "clips" and x.get("round_id") == r["id"]]
     count = {k: sum(v["status"] == k for v in clips) for k in ("queued", "running", "done", "failed", "cancelled")}
+    failures = r.get("failures") or {}
+    failed_images = [{"image_id": i, **failures[i]} for i in r.get("image_ids", []) if i in failures]
     if r.get("status") == "cancelled":
         status = "cancelled"
     elif waiting:
         status = "planning"
     elif count["queued"] or count["running"]:
         status = "making"
+    elif not clips and failed_images and len(failed_images) == len(r.get("image_ids", [])):
+        status = "failed"  # the director failed for every image: no clips were made
     else:
         status = "done"
-    return {"status": status, "images_waiting": waiting, "clips": count,
+    return {"status": status, "images_waiting": waiting, "failed_images": failed_images, "clips": count,
             "clips_made": len(clips), "clips_left": count["queued"] + count["running"]}
 
 

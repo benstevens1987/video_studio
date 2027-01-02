@@ -767,6 +767,25 @@
     return true;
   }
   const dismissError = (p) => store.set(`vs.dismissed.${p.id}`, p.last_error && p.last_error.at);
+  // Per-image director failures of the clip rounds (newest per image), minus those dismissed and
+  // those for images that are rejected, gone or already have clips on the way again.
+  function roundFailures(p) {
+    const shot = p.shots && p.shots[0];
+    if (!shot) return [];
+    const byImage = new Map();
+    for (const r of (p.exploration && p.exploration.clip_rounds) || []) {
+      if (r.status === "cancelled") continue;
+      for (const f of r.failed_images || []) byImage.set(f.image_id, f);
+    }
+    const waiting = new Set(pendingOf(p, "clips").map((x) => x.image_id));
+    return [...byImage.values()].filter((f) => {
+      const img = shot.images.find((c) => c.id === f.image_id);
+      if (!img || img.status !== "done" || img.approval === "rejected" || waiting.has(f.image_id)) return false;
+      const dismissed = store.get(`vs.dismissed.${p.id}.${f.image_id}`);
+      return !(dismissed && dismissed >= f.at);
+    });
+  }
+  const dismissRoundFailure = (pid, f) => store.set(`vs.dismissed.${pid}.${f.image_id}`, f.at);
 
   // ---------------------------------------------------------------------------------------------
   // notifications when clips are ready
@@ -1934,7 +1953,7 @@
       if (planning) est += (round.images_waiting || []).length * (round.estimate_seconds || 0) / Math.max(1, (round.image_ids || []).length);
       if (waiting && !done.length) {
         h1.textContent = "Making your example clips";
-        const count = round && round.status !== "cancelled" && round.status !== "done" ? `${plural(round.clip_count, "example clip")} from ${plural(round.image_ids.length, "approved image")}. ` : "";
+        const count = round && (round.status === "planning" || round.status === "making") ? `${plural(round.clip_count, "example clip")} from ${plural(round.image_ids.length, "approved image")}. ` : "";
         sub.textContent = `${count}Your Mac makes one clip at a time.${est ? ` ${timeLeft(est)}.` : ""}`;
       } else {
         h1.textContent = "Compare example clips";
@@ -1943,7 +1962,17 @@
       pauseAll.hidden = !done.some((v) => v.media_type && v.media_type.startsWith("video/"));
 
       const kids = [];
-      if (isErrorFresh(p)) {
+      // Images whose director call failed, kept on their round (a later image clears last_error).
+      const failedImages = roundFailures(p);
+      for (const f of failedImages) {
+        kids.push(errorNotice(f.message, () => {
+          dismissRoundFailure(pid, f);
+          api("POST", `/api/projects/${pid}/clips`, { image_ids: [f.image_id] })
+            .then((fresh) => { state.project = fresh; update(); }).catch(toastError);
+        }, () => dismissRoundFailure(pid, f)));
+      }
+      const shownFailure = p.last_error && failedImages.some((f) => f.image_id === p.last_error.image_id);
+      if (!shownFailure && isErrorFresh(p)) {
         kids.push(errorNotice(p.last_error.message, p.last_error.action === "video_prompts" ? () => {
           dismissError(p);
           // Retry the round for the image it was for, not whichever image is chosen now.
