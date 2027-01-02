@@ -339,3 +339,36 @@ test("03b: the planned look is shown in one line, without empty pieces", () => {
   assert.equal(L.lookSummary(project()), null, "no planned look yet");
   assert.equal(L.lookSummary(project({}, { concept_id: null })), null);
 });
+
+// 06a ---------------------------------------------------------------------------------------------
+test("06a: each take says what it does, in place of only Low/High motion", () => {
+  assert.equal(L.clipTakeNote(clip("v1", "a", { motion_summary: "Walks past the camera", motion_intensity: "medium" })),
+    "Walks past the camera");
+  assert.equal(L.clipTakeNote(clip("v1", "a", { motion_intensity: "low" })), "Low motion", "older clips keep their label");
+  assert.equal(L.clipTakeNote(clip("v2", "a", { parent_id: "v1", motion_summary: "x" })), "New take from your change");
+  assert.equal(L.clipTakeNote(clip("v3", "a", { parent_id: "v1", more_movement: true })), "New take with more movement");
+  assert.equal(L.clipTakeNote(clip("v4", "a")), "");
+});
+
+test("06a: a clip that barely moves is labelled, with the more-movement button; a moving one isn't", () => {
+  const still = clip("v1", "a", { motion_check: { movement: 1.5, still_below: 4, barely_moves: true, alike: [] } });
+  const f = L.clipMotionFlag(still);
+  assert.equal(f.text, "Barely moves");
+  assert.equal(f.more, true);
+  assert.match(f.title, /1\.5 of 255/);
+  assert.equal(L.clipMotionFlag(clip("v2", "a", { motion_check: { movement: 48, still_below: 4, barely_moves: false, alike: [] } })), null);
+  const alike = L.clipMotionFlag(clip("v3", "a", { motion_check: { movement: 1.5, still_below: 4, barely_moves: true, alike: ["v1"] } }));
+  assert.equal(alike.text, "Barely moves · Looks like another take");
+  const onlyAlike = L.clipMotionFlag(clip("v4", "a", { motion_check: { movement: 30, barely_moves: false, alike: ["v5"] } }));
+  assert.equal(onlyAlike.text, "Looks like another take");
+  assert.equal(onlyAlike.more, false, "a moving clip gets no more-movement button");
+  // A still scene the person asked for is never marked (the server leaves barely_moves false).
+  assert.equal(L.clipMotionFlag(clip("v6", "a", { motion_check: { movement: 1.2, still_wanted: true, barely_moves: false, alike: [] } })), null);
+  assert.equal(L.clipMotionFlag(clip("v7", "a", { status: "running", motion_check: { barely_moves: true } })), null);
+});
+
+test("06a: says when every clip uses the only video model installed", () => {
+  assert.equal(L.onlyModelLine(2, "LTX-Video 2B"), "Both clips use LTX-Video 2B, the only video model installed.");
+  assert.equal(L.onlyModelLine(4, "LTX-Video 2B"), "All 4 clips use LTX-Video 2B, the only video model installed.");
+  assert.equal(L.onlyModelLine(1, "LTX-Video 2B"), "");
+});

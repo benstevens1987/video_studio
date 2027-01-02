@@ -499,7 +499,9 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
 
         @route("POST", rf"/api/projects/{ID}/candidates/{ID}/changes")
         def changes(self, pid, cid):
-            self._json(202, self._need_studio().request_changes(pid, cid, self._json_body().get("text", "")))
+            body = self._json_body()
+            self._json(202, self._need_studio().request_changes(pid, cid, body.get("text", ""),
+                                                                more_movement=bool(body.get("more_movement"))))
 
         # -- the theme of the whole video: proposed after approved images and clips, agreed by the person --
         @route("POST", rf"/api/projects/{ID}/theme")

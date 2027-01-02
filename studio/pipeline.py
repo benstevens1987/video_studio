@@ -20,12 +20,12 @@ import time
 import traceback
 from pathlib import Path
 
-from . import local_comfy, media, workflows
+from . import local_comfy, media, motion, workflows
 from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
 from . import cli_director, codex_director
 from .director import (CLI_PROVIDERS, DIRECTOR_MAX_TOKENS, FIXED_EFFORT, BudgetError, DirectorError, OfflineDirector,
-                       call_cost, estimate_tokens, fill_look, make_director, model_price, needs_look,
-                       normalise_prompts)
+                       call_cost, estimate_tokens, fill_look, first_takes, make_director, model_price, needs_look,
+                       normalise_prompts, normalise_video_prompts)
 from .models import ModelRegistry
 from .projects import (ACTIVE, END_CARD_SECONDS, LOOK_FIELDS, end_card_choice, THEME_EDITABLE, ProjectError, ProjectStore, apply_look,
                        clean_brief, find_candidate, hero_clips_approved, hero_shot, is_rejected, new_candidate, new_id, new_shot,
@@ -38,17 +38,14 @@ PROVIDER_LABELS = {"claude_cli": "the Claude CLI", "codex_cli": "ChatGPT (the Co
                    "offline": "the offline templates", "auto": "auto"}
 
 MOTION_BUCKETS = {"low": 60, "medium": 127, "high": 200}
-# Other takes of the same clip when a video model is used more than once for an image (e.g. only
-# LTX-Video 2B installed): the first take follows the director; each later one asks for different
-# movement. ``intensity`` also sets SVD's motion bucket.
-MOTION_VARIANTS = (
-    {"id": "calm", "intensity": "low",
-     "text": "Keep the movement calm and slow: a gentle camera push-in and only subtle motion."},
-    {"id": "lively", "intensity": "high",
-     "text": "Make the movement livelier: a faster camera move and more motion in the scene."},
-    {"id": "steady", "intensity": "medium",
-     "text": "Use one smooth, steady camera move at a natural pace: a slow arc around the subject."},
-)
+# When a video model makes several clips from one image (e.g. only LTX-Video 2B installed), one
+# director call writes every take of that image: a clearly different movement each, each a complete
+# prompt (``director.video_prompts(takes=...)``), with a few words on what it does (``motion_summary``).
+# "Try again with more movement" on a clip that barely moves asks the director for this change:
+MORE_MOVEMENT = ("This clip barely moves. Rewrite the motion so the main action of the idea is clearly under way "
+                 "within the first second and carries on through the whole clip, in the order it happens, with a "
+                 "camera move that follows it. The subject must not stand, hold still, pause or only breathe, and "
+                 "take anything that bans movement (fast motion, camera shake...) out of the negative prompt.")
 MAX_CLIPS_PER_IMAGE = 4
 MAX_CHANGE_TEXT = 500
 THEME_IMAGES = 4   # approved stills shown to the director for the theme (and as many clip frames)
@@ -453,8 +450,29 @@ class Studio(BuildMixin):
             # Plain-words notes for the UI, e.g. "there's no image step on this Mac yet".
             "notes": [self.no_models_message(k) for k in ("image", "video")
                       if inst is not None and not any(x["installed"] for x in out[k])],
+            # Exactly one video model installed: every example clip uses it (the clips screen says so).
+            "only_video_model": self._only_video_model(out["video"]) if inst is not None else None,
         }
         return out
+
+    @staticmethod
+    def _only_video_model(items: list[dict]) -> dict | None:
+        """``{id, name, add_hint}`` when exactly one video model is installed, with where to add another."""
+        have = [m for m in items if m["installed"]]
+        if len(have) != 1:
+            return None
+        spare = [m for m in items if not m["installed"] and m.get("default")]
+        pick = next((m for m in spare if m["id"] == "wan22_ti2v_5b"), None) or (spare[0] if spare else None)
+        hint = ("To compare another video model, add one to your ComfyUI: python3 scripts/models_status.py lists "
+                "the choices")
+        if pick:
+            size = f", about {pick['download_gb']:.1f} GB" if pick.get("download_gb") else ""
+            hint += (f", then python3 scripts/download_models.py --models {pick['id']} adds {pick['name']}{size}")
+        hint += ". Nothing downloads by itself."
+        name = have[0]["name"]
+        # "LTX-Video 2B (full)" -> "LTX-Video 2B" for the sentence on the clips screen.
+        short = name.split(" (")[0].strip() or name
+        return {"id": have[0]["id"], "name": name, "short_name": short, "add_hint": hint}
 
     def no_models_message(self, kind: str) -> str:
         """Plain words for "none of this kind is installed", naming the models to choose from."""
@@ -569,6 +587,21 @@ class Studio(BuildMixin):
             return (frame, "image/jpeg") if frame else None
         return media.to_jpeg_for_vision(path)
 
+    REVIEW_FRAMES = 4   # frames of each clip the review sees, in order (start to end)
+
+    def _clip_frames_for_vision(self, pid: str, c: dict, count: int = REVIEW_FRAMES) -> list[tuple[bytes, str, float]]:
+        """Several frames of a finished clip, in order, for the review: ``[(jpeg, media type, seconds)]``.
+        Falls back to the one middle frame (or the demo GIF) when frames can't be read."""
+        if not c.get("file"):
+            return []
+        path = self.projects.asset_path(pid, c["file"])
+        duration = c.get("duration") or media.duration_seconds(path) or 3.0
+        frames = media.video_frames_jpeg(path, media.frame_times(duration, count))
+        if len(frames) >= 2:
+            return [(data, "image/jpeg", t) for data, t in frames]
+        one = self._asset_for_vision(pid, c)
+        return [(one[0], one[1], None)] if one else []
+
     def _record_usage(self, p: dict, director) -> None:
         u = getattr(director, "last_usage", None) or {}
         if not u.get("input_tokens") and not u.get("output_tokens"):
@@ -626,8 +659,11 @@ class Studio(BuildMixin):
                     p["busy"] = None
                     self._record_usage(p, director)
                     name = getattr(director, "name", None)
-                    if name in CLI_PROVIDERS and p.get("director_provider") != name:
-                        # The video now uses this CLI director: "auto" keeps it (see make_director).
+                    if name in CLI_PROVIDERS and p.get("director_provider") != name and \
+                            self.settings.get("director_provider", "auto") == "auto":
+                        # Only while the setting is "auto": the video now uses this CLI director and
+                        # "auto" keeps it (see make_director). A setting that names a provider already
+                        # says which one to use, and the video's own choice is left as it is.
                         p["director_provider"] = name
                     drop_pending(p)
                     done(p, result)
@@ -942,13 +978,23 @@ class Studio(BuildMixin):
             for c in s[kind + "s"]:
                 if c["status"] != "done":
                     continue
+                m = self.registry.get(c["model_id"]) or {"name": c["model_id"]}
+                if kind == "video":
+                    # Several frames in order, so the review can judge the movement, not one still.
+                    frames = self._clip_frames_for_vision(pid, c)
+                    if frames:
+                        mc = c.get("motion_check") or {}
+                        label = m["name"] + (f"; measured movement {mc['movement']:g} of 255"
+                                             + (", barely moves" if mc.get("barely_moves") else "")
+                                             if mc.get("movement") is not None else "")
+                        items.append((c["id"], frames, "image/jpeg", label))
+                    continue
                 v = self._asset_for_vision(pid, c)
                 if v:
-                    m = self.registry.get(c["model_id"]) or {"name": c["model_id"]}
                     items.append((c["id"], v[0], v[1], m["name"]))
             if len(items) < 2:
                 raise ProjectError(f"Need at least two finished {kind}s to compare.")
-            return d.review(p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s, items[:12], kind)
+            return d.review(p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s, items[:12 if kind == "image" else 8], kind)
 
         def done(p, result):
             s = self._shot(p, sid)
@@ -1098,12 +1144,19 @@ class Studio(BuildMixin):
             for i in range(count):
                 seed = c["seed"] if keep_seed and i == 0 else (
                     int(payload["seed"]) if isinstance(payload.get("seed"), int) and i == 0 else None)
-                extra = {k: c.get(k) for k in ("init_reference_id", "init_image_id", "denoise", "motion_intensity", "source_image_id")
-                         if c.get(k) is not None}
+                keep = ("init_reference_id", "init_image_id", "denoise", "motion_intensity", "source_image_id")
+                if not payload.get("feedback"):
+                    keep += ("motion_summary", "take", "params")   # the same take again (e.g. after a failure)
+                extra = {k: c.get(k) for k in keep if c.get(k) is not None}
                 n = new_candidate(c["kind"], c["model_id"], pr["prompt"], pr.get("negative_prompt", ""), seed,
                                   parent_id=c["id"], **extra)
                 if pr.get("motion_intensity"):
                     n["motion_intensity"] = pr["motion_intensity"]
+                if c["kind"] == "video" and payload.get("more_movement"):
+                    n["more_movement"] = True
+                    if not pr.get("motion_intensity"):
+                        n["motion_intensity"] = "high"     # SVD has no text: its motion bucket goes up
+                    n["motion_summary"] = pr.get("summary") or "More movement"
                 s[c["kind"] + "s"].append(n)
                 new.append(n["id"])
             if pr.get("note"):
@@ -1115,11 +1168,22 @@ class Studio(BuildMixin):
 
             def work(d, p):
                 s, c = find_candidate(p, cid)
+                concept = self._shot_concept(p, (s or {}).get("id"))
+                if c["kind"] == "video" and payload.get("more_movement") and isinstance(d, OfflineDirector):
+                    # The templates can't rewrite a prompt: take the next of their movements instead.
+                    t = int(c.get("take") or 0) + 1
+                    res = normalise_video_prompts(
+                        d.video_prompts(p["brief"], self._references(p["brief"]), concept, s, [model], None,
+                                        self.clip_seconds(), takes={model["id"]: t + 1}), [model], {model["id"]: t + 1})
+                    pr = res[model["id"]][t]
+                    return {**pr, "note": "Used another of the offline director's movements."}
                 img = self._asset_for_vision(pid, c) if c.get("status") == "done" else None
                 res = d.refine(p["brief"], model, c["kind"], c["prompt"], c.get("negative_prompt"),
-                               str(payload["feedback"]), img, concept=self._shot_concept(p, (s or {}).get("id")))
-                return {"prompt": res.get("prompt") or c["prompt"], "negative_prompt": res.get("negative_prompt", ""),
-                        "note": res.get("note")}
+                               str(payload["feedback"]), img, concept=concept)
+                neg = res.get("negative_prompt", "")
+                if c["kind"] == "video":   # never a negative prompt that bans movement, unless asked for stillness
+                    neg = motion.clean_negative(neg, motion.wants_still(p["brief"], s, self._references(p["brief"])))
+                return {"prompt": res.get("prompt") or c["prompt"], "negative_prompt": neg, "note": res.get("note")}
             self._run_director(pid, "refine", "Reworking the prompt from your feedback", work, enqueue,
                                pending_id=pending_id, error_extra={"candidate_id": cid})
             return self.projects.get(pid)
@@ -1217,7 +1281,8 @@ class Studio(BuildMixin):
                 pr = prompts.get(m["id"]) or {}
                 for _ in range(variations):
                     c = new_candidate("video", m["id"], pr.get("prompt", ""), pr.get("negative_prompt", ""),
-                                      source_image_id=image_id, motion_intensity=pr.get("motion_intensity") or "medium")
+                                      source_image_id=image_id, motion_intensity=pr.get("motion_intensity") or "medium",
+                                      motion_summary=pr.get("summary") or "")
                     s["videos"].append(c)
                     new.append(c["id"])
             self.projects.log(p, f"Queued {len(new)} clips across {len(models)} video models.")
@@ -1235,9 +1300,7 @@ class Studio(BuildMixin):
             _, still_c = find_candidate(p, image_id)
             still = self._asset_for_vision(pid, still_c) if still_c else None
             need = [m for m in models if not has_prompt(m, have[m["id"]])]
-            res = d.video_prompts(p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s, need, still,
-                                  clip_seconds=self.clip_seconds())
-            prompts = normalise_prompts(res, need)
+            prompts = first_takes(self._motion_prompts(d, p, sid, need, still, {m["id"]: 1 for m in need}))
             prompts.update({k: v for k, v in have.items() if v is not None and (v.get("prompt") or k not in prompts)})
             return prompts
         self._run_director(pid, "video_prompts", "Directing the motion for each video model", work, enqueue)
@@ -1287,16 +1350,23 @@ class Studio(BuildMixin):
         return slots
 
     @staticmethod
-    def _motion_take(model: dict, prompt: str, intensity: str, take: int) -> tuple[str, str, str]:
-        """``(prompt, motion_intensity, motion_variant)`` for this take of a clip. Take 0 follows the
-        director; later takes ask for different movement than the director chose."""
-        if take <= 0:
-            return prompt, intensity, "directed"
-        options = [v for v in MOTION_VARIANTS if v["intensity"] != intensity] or list(MOTION_VARIANTS)
-        v = options[(take - 1) % len(options)]
-        if model.get("prompt_style") != "none":
-            prompt = f"{prompt.rstrip().rstrip('.')}. {v['text']}" if prompt.strip() else v["text"]
-        return prompt, v["intensity"], v["id"]
+    def _takes(slots: list[dict]) -> dict[str, int]:
+        """How many takes of each model a set of slots (one image's) asks for."""
+        out: dict[str, int] = {}
+        for x in slots:
+            out[x["model_id"]] = max(out.get(x["model_id"], 0), int(x.get("take") or 0) + 1)
+        return out
+
+    def _motion_prompts(self, d, snap, sid: str, models: list[dict], still, takes: dict[str, int]) -> dict:
+        """One director call for every take of one image: ``{model_id: [take 0, take 1, ...]}``. Takes
+        the director leaves out (or repeats word for word) come from the offline director's movements."""
+        shot = self._shot(snap, sid)
+        brief, refs, concept = snap["brief"], self._references(snap["brief"]), self._shot_concept(snap, sid)
+        still_scene = motion.wants_still(brief, shot, refs)
+        res = d.video_prompts(brief, refs, concept, shot, models, still, clip_seconds=self.clip_seconds(), takes=takes)
+        spare = None if isinstance(d, OfflineDirector) else \
+            OfflineDirector().video_prompts(brief, refs, concept, shot, models, None, self.clip_seconds(), takes=takes)
+        return normalise_video_prompts(res, models, takes, still=still_scene, fallback=spare)
 
     def _images_needing_clips(self, p: dict) -> list[str]:
         """Approved, finished images of the hero shot without a clip (finished or on its way) and not
@@ -1407,9 +1477,12 @@ class Studio(BuildMixin):
         self._advance(pid)
         return self.projects.get(pid)
 
-    def request_changes(self, pid: str, cid: str, text: str) -> dict:
-        """Ask for a change in words. Waits its turn for the director, then makes a new take."""
+    def request_changes(self, pid: str, cid: str, text: str, more_movement: bool = False) -> dict:
+        """Ask for a change in words. Waits its turn for the director, then makes a new take.
+        ``more_movement``: "Try again with more movement" on a clip that barely moves (no text needed)."""
         text = str(text or "").strip()
+        if more_movement:
+            text = MORE_MOVEMENT + (f" Also: {text}" if text else "")
         if not text:
             raise ProjectError("Describe the change in a few words.")
 
@@ -1423,8 +1496,13 @@ class Studio(BuildMixin):
                 raise ProjectError("That one was rejected. Undo the rejection first to ask for changes.")
             if c["status"] in ACTIVE:
                 raise ProjectError("Wait for it to finish first.")
-            p.setdefault("pending", []).append({"id": new_id(), "t": "changes", "candidate_id": cid,
-                                                "text": text[:MAX_CHANGE_TEXT], "created_at": now(), "running": False})
+            if more_movement and c.get("kind") != "video":
+                raise ProjectError("More movement is for clips.")
+            item = {"id": new_id(), "t": "changes", "candidate_id": cid, "text": text[:MAX_CHANGE_TEXT + len(MORE_MOVEMENT)]
+                    if more_movement else text[:MAX_CHANGE_TEXT], "created_at": now(), "running": False}
+            if more_movement:
+                item["more_movement"] = True
+            p.setdefault("pending", []).append(item)
         self.projects.mutate(pid, fn)
         self._advance(pid)
         return self.projects.get(pid)
@@ -1517,13 +1595,12 @@ class Studio(BuildMixin):
         sid, round_id = s["id"], r["id"]
         n = r["image_ids"].index(image_id) + 1 if image_id in r["image_ids"] else 1
 
+        takes = self._takes(slots)
+
         def work(d, snap):
-            shot = self._shot(snap, sid)
             _, still_c = find_candidate(snap, image_id)
             still = self._asset_for_vision(pid, still_c) if still_c else None
-            res = d.video_prompts(snap["brief"], self._references(snap["brief"]), self._shot_concept(snap, sid), shot, models,
-                                  still, clip_seconds=self.clip_seconds())
-            return normalise_prompts(res, models)
+            return self._motion_prompts(d, snap, sid, models, still, takes)
 
         def done(p2, prompts):
             rr = next((x for x in p2.get("clip_rounds", []) if x["id"] == round_id), None)
@@ -1534,15 +1611,16 @@ class Studio(BuildMixin):
             if not still_c or is_rejected(still_c):
                 return
             (rr.get("failures") or {}).pop(image_id, None)
-            shot["video_prompts"].update(prompts)
+            shot["video_prompts"].update(first_takes(prompts))
             new = []
             for slot in slots:
                 m = self.registry.get(slot["model_id"])
-                pr = prompts.get(m["id"]) or {}
-                prompt, intensity, variant = self._motion_take(m, pr.get("prompt", ""),
-                                                               pr.get("motion_intensity") or "medium", slot["take"])
-                c = new_candidate("video", m["id"], prompt, pr.get("negative_prompt", ""), source_image_id=image_id,
-                                  motion_intensity=intensity, motion_variant=variant, round_id=round_id)
+                mine = prompts.get(m["id"]) or [{}]
+                pr = mine[min(int(slot.get("take") or 0), len(mine) - 1)]
+                c = new_candidate("video", m["id"], pr.get("prompt", ""), pr.get("negative_prompt", ""),
+                                  source_image_id=image_id, motion_intensity=pr.get("motion_intensity") or "medium",
+                                  take=int(slot.get("take") or 0), motion_summary=pr.get("summary") or "",
+                                  round_id=round_id)
                 shot["videos"].append(c)
                 new.append(c["id"])
             rr.setdefault("candidate_ids", []).extend(new)
@@ -1571,7 +1649,8 @@ class Studio(BuildMixin):
             return False
         self._mark_running(p, item)
         try:
-            self.regenerate(p["id"], c["id"], {"feedback": item["text"]}, pending_id=item["id"])
+            self.regenerate(p["id"], c["id"], {"feedback": item["text"], "more_movement": bool(item.get("more_movement"))},
+                            pending_id=item["id"])
         except ProjectError:
             item["running"] = False
             raise
@@ -2042,7 +2121,11 @@ class Studio(BuildMixin):
         max_gap = 0.0   # the most the last call can cost above its typical cost
         for (action, images), count in merged.items():
             eff = FIXED_EFFORT.get(action, effort)
-            measured = self.settings.director_stat(model, action, eff) if claude else None
+            # Measured tokens are kept under the name and effort the director records them with
+            # (ChatGPT's default model and effort are "codex-default" and "default").
+            stats_model = getattr(d, "stats_model", None) or model
+            stats_eff = d.stats_effort(action) if hasattr(d, "stats_effort") else eff
+            measured = self.settings.director_stat(stats_model, action, stats_eff) if claude else None
             inp, out, basis = estimate_tokens(action, eff, images, measured=measured)
             one = (call_cost(model, inp, out) if paid else 0.0)
             cost = None if one is None else round(one * count, 4)
@@ -2349,18 +2432,27 @@ class Studio(BuildMixin):
                     raise ProjectError("The chosen start image is gone.")
                 start = backend.upload_image(source_file)
                 seconds = float(self.settings.get("clip_seconds", 3.0))
-                overrides = {}
+                overrides = self.video_params(model, c.get("params"))
                 if model["family"] == "svd":
                     overrides["motion_bucket_id"] = MOTION_BUCKETS.get(c.get("motion_intensity") or "medium", 127)
+                nodes = set()
+                if overrides.get("img_compression") and model["family"] == "ltxv":
+                    # LTXVPreprocess only when this ComfyUI has it (older builds don't).
+                    if getattr(backend, "has_node", lambda _n: False)(workflows.PREPROCESS_NODE):
+                        nodes.add(workflows.PREPROCESS_NODE)
+                    else:
+                        self._update(pid, cid, params_note="ComfyUI has no LTXVPreprocess node, so the start "
+                                                           "image wasn't compressed.")
                 graph = workflows.build_video(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
-                                              brief["aspect_ratio"], start, seconds, overrides)
+                                              brief["aspect_ratio"], start, seconds, overrides, nodes=nodes)
                 try:
                     outputs = backend.run(graph, progress, cancelled)
                 except ComfyValidationError as e:
                     if "SaveVideo" not in str(e) and "codec" not in str(e):
                         raise
                     graph = workflows.build_video(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
-                                                  brief["aspect_ratio"], start, seconds, overrides, legacy_save=True)
+                                                  brief["aspect_ratio"], start, seconds, overrides, legacy_save=True,
+                                                  nodes=nodes)
                     outputs = backend.run(graph, progress, cancelled)
             data, fname = outputs[0]
             ext = Path(fname).suffix.lower() or (".png" if kind != "video" else ".mp4")
@@ -2374,9 +2466,27 @@ class Studio(BuildMixin):
                 dims = {"width": vd["width"], "height": vd["height"], "duration": vd["duration"], "fps": vd["fps"]}
             if size:
                 dims.update(width=size[0], height=size[1])
+            if kind == "video":
+                used = workflows.clean_params(overrides)
+                if used.get("img_compression") and workflows.PREPROCESS_NODE not in nodes:
+                    used["img_compression"] = 0       # asked for, but this ComfyUI couldn't
+                if used:
+                    dims["params_used"] = used
+            alike = []
+            if kind == "video":
+                # Measured before the clip shows as done, so the label arrives with it.
+                try:
+                    check, alike = self._measure_motion(pid, cid, self.projects.assets_dir(pid) / name)
+                except Exception:  # noqa: BLE001 - a label must never fail a finished clip
+                    traceback.print_exc()
+                    check, alike = None, []
+                if check:
+                    dims["motion_check"] = check
             elapsed = round(time.time() - started, 1)
             self._update(pid, cid, status="done", stage="done", progress=1.0, file=name, media_type=mtype,
                          finished_at=now(), elapsed_seconds=elapsed, **dims)
+            if alike:
+                self._mark_alike(pid, cid, alike)
             if not getattr(backend, "mock", False) and not isinstance(backend, MockComfy):
                 self.settings.record_time(model["id"], elapsed)
             self._after_done(pid, cid)
@@ -2391,6 +2501,55 @@ class Studio(BuildMixin):
         if c.get("build_id"):   # the whole-video build takes its next step
             self._build_tick(pid)
             self._advance(pid)
+
+    def video_params(self, model: dict, own: dict | None = None) -> dict:
+        """The tunable values for a clip of ``model``: its own ``params`` (models.py / models.json), then
+        the setting ``model_params`` for that model, then the clip's own (``scripts/real_test.py --sweep``)."""
+        tuned = (self.settings.get("model_params") or {}).get(model["id"]) or {}
+        return {**workflows.clean_params(model.get("params")), **workflows.clean_params(tuned),
+                **workflows.clean_params(own)}
+
+    def _measure_motion(self, pid: str, cid: str, path: Path) -> tuple[dict | None, list[str]]:
+        """How much a finished clip moves (ffmpeg, tiny grey frames), as its label: ``barely_moves``
+        below ``still_clip_below``, and ``alike``: other takes from the same image closer than
+        ``alike_clips_below``. Only a label: nothing is redone by itself. A still scene the person asked
+        for is never marked. ``(None, [])`` without ffmpeg."""
+        samples = motion.samples_of(path)
+        if not samples:
+            return None, []
+        try:
+            p = self.projects.get(pid)
+        except KeyError:
+            return None, []
+        s, c = find_candidate(p or {}, cid)
+        if not c:
+            return None, []
+        limits = motion.thresholds(self.settings)
+        still = motion.wants_still(p["brief"], s, self._references(p["brief"]))
+        result = motion.check(motion.movement(samples), still, limits)
+        alike = []
+        if not c.get("build_id") and not still:
+            for o in s["videos"]:
+                if o["id"] == cid or o["status"] != "done" or not o.get("file") or o.get("build_id") or \
+                        o.get("source_image_id") != c.get("source_image_id") or is_rejected(o):
+                    continue
+                other = motion.samples_of(self.projects.asset_path(pid, o["file"]))
+                if other and motion.compare(samples, other) < limits["alike_below"]:
+                    alike.append(o["id"])
+        result["alike"] = list(alike)
+        return result, alike
+
+    def _mark_alike(self, pid: str, cid: str, alike: list[str]) -> None:
+        """The other takes look like this one too."""
+        def fn(p):
+            for oid in alike:
+                _, o = find_candidate(p, oid)
+                if o and isinstance(o.get("motion_check"), dict) and cid not in o["motion_check"].setdefault("alike", []):
+                    o["motion_check"]["alike"].append(cid)
+        try:
+            self.projects.mutate(pid, fn)
+        except KeyError:
+            pass
 
     def _after_done(self, pid: str, cid: str) -> None:
         """When a round finishes, let the director review it automatically."""

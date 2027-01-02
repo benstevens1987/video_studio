@@ -76,7 +76,7 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
   "last_error": {"action": "image_prompts", "message": "…", "at": "…",
                  "image_id": "… (video_prompts of a clip round: the image it was for)",
                  "round_id": "…", "candidate_id": "… (refine: the image or clip the change was for)",
-                 "reason": "budget | plan_limit | not_signed_in | not_installed | offline | timeout | bad_answer | busy | too_old | model_unsupported | cli_error",
+                 "reason": "budget | plan_limit | not_signed_in | not_installed | checking | offline | timeout | bad_answer | busy | too_old | model_unsupported | cli_error",
                  // budget: the monthly budget stopped the call before it was sent (API director only);
                  // the others come from the CLI directors (see "The director through the Claude CLI" and
                  // "ChatGPT as the director through the Codex CLI"); busy / timeout / offline also from the API director
@@ -121,9 +121,23 @@ The exploration round works on the **hero (first) shot**, before the full shot l
 5. Approve one or more clips, reject others, and ask for changes in words (`…/changes`).
 
 Clips are spread across the installed video models: models take turns over the whole round. When a
-model is used again for the same image (e.g. only LTX-Video 2B is installed), each later take asks for
-different movement (`motion_variant` `calm` / `lively` / `steady`, with its own `motion_intensity`);
-the first take (`directed`) follows the director.
+model is used again for the same image (e.g. only LTX-Video 2B is installed), one director call writes
+every take of that image: a clearly different movement each (e.g. take 0 walks past the camera, take 1
+turns and trots away as the camera follows), each a complete prompt, with `take` (0, 1, …) and
+`motion_summary` (a few words on what it does, shown on the clip). Takes the director leaves out or
+repeats word for word come from the offline director's movements. Motion prompts describe the main
+action of the idea, visibly under way within the first second and carried through the clip, with a
+camera move that fits; negative prompts never ban movement ("fast motion", "camera shake"… are taken
+out) unless the person asked for a still scene.
+
+**The check after each clip.** When a clip finishes, the studio measures how much it moves (ffmpeg,
+small grey frames sampled across the clip; 0-255) and saves `motion_check` on it. Below
+`still_clip_below` (default 4; Ben's nearly still LTX clips measured about 1.5, a walking fox about 48)
+it is `barely_moves`; two takes from the same image closer than `alike_clips_below` (default 4) list
+each other in `alike`. It is only a label: nothing is redone by itself. The screen shows "Barely moves"
+and a "Try again with more movement" button (`POST …/changes {more_movement: true}`). A still scene the
+person asked for ("a still scene", "static shot", "stands still", a `motion` reference note "locked-off"…)
+is never marked (`still_wanted: true`). Without ffmpeg there is no `motion_check`.
 
 ```jsonc
 // PendingItem: waits until the director is free, then runs; removed when its director call ends
@@ -331,7 +345,8 @@ Resume once the limit resets. (… it resets at 15:00 …)"). No shot fails and 
 With ChatGPT the message names the ChatGPT plan. The same happens when the CLI is signed out, missing, too
 old, can't reach Claude or ChatGPT, their servers are busy (429, overloaded), a call takes longer than the
 time limit, or the chosen ChatGPT model isn't available to the account (`pause_reason: "not_signed_in" |
-"not_installed" | "too_old" | "offline" | "busy" | "timeout" | "model_unsupported"`): every shot would likely
+"not_installed" | "checking" | "too_old" | "offline" | "busy" | "timeout" | "model_unsupported"`; `checking`: a
+status check of the CLI was still running, so the message says to try again in a moment): every shot would likely
 fail the same way, so the build waits for Resume instead of failing every shot in turn. A shot whose call
 times out twice in a row fails on its own (retry it later; an answer in between starts the count again), and
 an answer that doesn't fit fails only that shot. `plan.director` says how many Claude or ChatGPT calls the build makes.
@@ -355,7 +370,7 @@ with a message saying so; Resume joins again).
 ```jsonc
 // Build (GET /api/projects/<id> → build)
 {"id": "…", "status": "running | paused | joining | done | needs_retry | failed | cancelled",
- "pause_reason": "you | budget | plan_limit | not_signed_in | not_installed | too_old | offline | busy | timeout | model_unsupported | theme | null",
+ "pause_reason": "you | budget | plan_limit | not_signed_in | not_installed | checking | too_old | offline | busy | timeout | model_unsupported | theme | null",
  "message": "… | null",   // plain words for the person
  "created_at": "…", "finished_at": "… | null",
  "theme_version": 3, "image_model": "juggernaut_xl", "video_model": "ltxv_2b_distilled",
@@ -430,7 +445,14 @@ per 3 s clip). A 30 s video is well over an hour.
  "source": "generated | upload", "parent_id": "… | null",
  "upscale_of": "… (only on upscaled images)", "source_image_id": "… (videos: the still they animate)",
  "motion_intensity": "medium (videos)", "init_reference_id": "… | null", "denoise": 0.65,
- "round_id": "… (clips from a clip round)", "motion_variant": "directed | calm | lively | steady (clips from a clip round)",
+ "round_id": "… (clips from a clip round)", "take": 0, "motion_summary": "Walks past the camera (videos)",
+ "motion_variant": "directed | calm | lively | steady (older clips only)",
+ "motion_check": {"movement": 1.5, "first_to_last": 1.5, "still_below": 4.0, "still_wanted": false,
+                  "barely_moves": true, "alike": ["<other take id>"]} | null,   // videos; see "The check after each clip"
+ "more_movement": true,              // a new take asked for with "Try again with more movement"
+ "params": {"strength": 0.6, "img_compression": 35},       // a clip's own LTX-Video values (real_test.py --sweep)
+ "params_used": {"strength": 1.0, "img_compression": 0},   // what the workflow used (LTX-Video)
+ "params_note": "ComfyUI has no LTXVPreprocess node, so the start image wasn't compressed.",
  "init_image_id": "… (images of the whole-video build: the approved image it was made from, image-to-image)",
  "build_id": "… (made by the whole-video build)"}
 ```
@@ -492,7 +514,11 @@ Naming a missing model explicitly still queues it; that candidate fails with a p
  "installed": ["ltxv_2b"], "missing": ["juggernaut_xl", "…"],
  "missing_download_gb": 98.5,                     // everything missing, shared files counted once
  "only_installed_models": true,
- "notes": ["No image model is installed in your ComfyUI, so there's no image step on this Mac yet. …"]}
+ "notes": ["No image model is installed in your ComfyUI, so there's no image step on this Mac yet. …"],
+ // Exactly one video model installed (null otherwise, or when unknown): the clips screen says
+ // "Both clips use LTX-Video 2B, the only video model installed" and shows add_hint.
+ "only_video_model": {"id": "ltxv_2b", "name": "LTX-Video 2B (full)", "short_name": "LTX-Video 2B",
+                      "add_hint": "To compare another video model, add one to your ComfyUI: … --models wan22_ti2v_5b …"}}
 ```
 Nothing is ever downloaded by the app. Show the command for one model: `python3 scripts/download_models.py --models <id>`.
 
@@ -513,7 +539,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | --- | --- | --- |
 | GET | `/api/health?refresh=1` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: Director status (below), ffmpeg: bool, sips: bool, mock_mode: bool}`. The Claude CLI's and the Codex CLI's status is cached (10 min when ready, 30 s when not); `refresh=1` checks again now. Checking uses none of either plan, and never holds up this call: while a check runs, the last known status comes back with `checking: true` (or `ready: false, checking: true` when none is known yet). |
 | GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls` (all time), `director_budget` (Budget, below), `director_model_priced` (false: the studio has no price for `director_model`, so it can't estimate it or keep to a budget) and `director_plan_usage` (CLI director calls on your plan, Claude and ChatGPT together: `{calls, input_tokens, output_tokens, month, month_calls, month_input_tokens, month_output_tokens, by_provider: {claude_cli: {…the same six…}, codex_cli: {…}}}`; never money). There is no OpenAI API key setting. |
-| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude_cli`\|`codex_cli`\|`claude`\|`offline`; see "Choosing the director"), `director_cli_model` (the Claude CLI director's model: `opus` (default), `sonnet`, `haiku`, `fable` or a full name such as `claude-sonnet-5`), `claude_cli_path` (the `claude` program; "" = find it; must exist), `director_codex_model` (the ChatGPT director's model: "" (default) = the Codex CLI's own default, or a plain model name as `codex` lists them under `/model`), `director_codex_effort` ("" (default) = the model's default, or `minimal`\|`low`\|`medium`\|`high`\|`xhigh`), `codex_cli_path` (the `codex` program; "" = find it; must exist), `director_cli_timeout_seconds` (30–1800, default 300, both CLI directors), `director_model` (the API director's model, e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`, both Claude directors; ChatGPT has its own `director_codex_effort`), `anthropic_api_key` (used only with `director_provider: "claude"`), `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `shot_denoise` (0.3–1.0, default 0.7: how much of the approved image each shot of the whole-video build redraws; 1.0 = from the words only), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude_cli`\|`codex_cli`\|`claude`\|`offline`; see "Choosing the director"), `director_cli_model` (the Claude CLI director's model: `opus` (default), `sonnet`, `haiku`, `fable` or a full name such as `claude-sonnet-5`), `claude_cli_path` (the `claude` program; "" = find it; must exist), `director_codex_model` (the ChatGPT director's model: "" (default) = the Codex CLI's own default, or a plain model name as `codex` lists them under `/model`), `director_codex_effort` ("" (default) = the model's default, or `minimal`\|`low`\|`medium`\|`high`\|`xhigh`), `codex_cli_path` (the `codex` program; "" = find it; must exist), `director_cli_timeout_seconds` (30–1800, default 300, both CLI directors), `director_model` (the API director's model, e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`, both Claude directors; ChatGPT has its own `director_codex_effort`), `anthropic_api_key` (used only with `director_provider: "claude"`), `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `shot_denoise` (0.3–1.0, default 0.7: how much of the approved image each shot of the whole-video build redraws; 1.0 = from the words only), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true), `model_params` (per video model: `{"ltxv_2b": {"strength": 0-1, "img_compression": 0-100}}`; LTX-Video start-image strength, default 1.0 so the clip keeps the approved picture, and LTXVPreprocess compression, default 0 = off and used only when ComfyUI has the node; other names → 400), `still_clip_below` (0–255, default 4: a clip moving less is marked "Barely moves"), `alike_clips_below` (0–255, default 4: two takes closer than this are marked as looking alike). Folders must exist (400 otherwise). |
 | GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...], director_providers: ["auto", "claude_cli", "codex_cli", "claude", "offline"], director_provider_labels: {auto: "Auto", claude_cli: "Claude (your Claude plan)", codex_cli: "ChatGPT (your ChatGPT plan)", claude: "Claude API (API key, billed per use)", offline: "Offline templates (free)"}, director_cli_models: [...], director_codex_efforts: ["", "minimal", …]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
 | GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
@@ -552,7 +578,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | DELETE | `/api/projects/<id>/shots/<sid>` | Returns Project. |
 | POST | `/api/projects/<id>/shots/<sid>/images` | *async*. `{models?: [ids], variations?: 1-6, prompts?: {model_id: {prompt, negative_prompt}}, reuse_prompts?: bool, init_reference_id?: ref id, denoise?: 0-1}`. Without `prompts` the director writes one per model first (`busy`), then candidates queue. `init_reference_id` starts from the user's photo (img2img; `denoise` 0.65 keeps the product recognisable, lower = closer to the photo). |
 | POST | `/api/projects/<id>/shots/<sid>/images/from-reference` | `{reference_id}` adds the user's own uploaded photo as a finished candidate (skip generation / use a real product shot). |
-| POST | `/api/projects/<id>/shots/<sid>/review` | *async (director, vision)*. `{kind: "image"\|"video"}` scores every finished candidate and picks one. Runs automatically after each round when `auto_review` is on and Claude is the director. |
+| POST | `/api/projects/<id>/shots/<sid>/review` | *async (director, vision)*. `{kind: "image"\|"video"}` scores every finished candidate and picks one. Clips are shown as 4 frames each, in order from start to end (with the measured movement), so the director judges the movement; up to 8 clips per review. Runs automatically after each round when `auto_review` is on and Claude is the director. |
 | POST | `/api/projects/<id>/candidates/<cid>/select` | Pick this image (for its shot) or this clip. Picking a different image clears the chosen clip. |
 | POST | `/api/projects/<id>/shots/<sid>/unselect` | `{kind: "image"\|"video"}` undo a pick. |
 | POST | `/api/projects/<id>/candidates/<cid>/favorite` | `{favorite: bool}` Older form of approve: sets `approval` too, but doesn't change the picked clip. |
@@ -573,7 +599,7 @@ See "Exploration round" above for the flow. The per-shot routes keep working alo
 | POST | `/api/projects/<id>/explore` | *async*. `{models?: [ids], variations?: 1-6}` Images of the idea from several image models (the installed ones by default) on the hero shot. With no concept yet the description becomes a one-shot concept, whose look the director plans in the same call as the prompts (see Look); with several concepts and none chosen → 400 (choose one first). Same as `…/shots/<sid>/images` otherwise. |
 | POST | `/api/projects/<id>/candidates/<cid>/approve` | `{approved?: true|false}` (default true; anything else → 400). Approve an image or clip; several can be approved. Must be finished. Approving a clip also makes it the shot's picked clip (`chosen_video_id`, and its image `chosen_image_id`); un-approving the picked clip picks the newest other approved clip, or none. Un-approving a rejected one leaves it rejected. |
 | POST | `/api/projects/<id>/candidates/<cid>/reject` | `{rejected?: true|false}` (default true; `false` undoes it; anything else → 400). Sets `approval: "rejected"`; the file is kept. Queued/running work is cancelled. A rejected image gets no more clips (its finished clips are kept); a rejected clip stops being the picked clip. |
-| POST | `/api/projects/<id>/candidates/<cid>/changes` | *async (queued)*. `{text: "slower, less camera shake"}` Ask for a change in words. Waits in `pending` until the director is free, then works like `regenerate` with `feedback`: a new take with `parent_id`. Not for queued/running work, a rejected one (400: undo the rejection first) or your own photo. |
+| POST | `/api/projects/<id>/candidates/<cid>/changes` | *async (queued)*. `{text: "slower, less camera shake"}` Ask for a change in words. Waits in `pending` until the director is free, then works like `regenerate` with `feedback`: a new take with `parent_id`. `{more_movement: true}` (text optional) is "Try again with more movement" on a clip: the director rewrites the motion so the main action is clearly under way from the first second (the offline director uses its next movement); the new take has `more_movement: true`. 400 on an image. Not for queued/running work, a rejected one (400: undo the rejection first) or your own photo. |
 | GET | `/api/projects/<id>/clips/plan?image_ids=a,b&models=x,y&clips_per_image=2` | Changes nothing. How many clips a round makes and how long it takes (see the `clips/plan` example above). Default images: approved, finished ones without clips (an image whose clips all failed or were cancelled counts as without). Default models: the project's `options.video_models`, else the installed default video models. |
 | POST | `/api/projects/<id>/clips` | *async (queued)*. `{image_ids?: [ids], models?: [ids], clips_per_image?: 1-4}` → 202 Project with a new `clip_rounds` entry and one `pending` item per image. Defaults as for the plan; 400 if no image needs clips. Images in `image_ids` that are already waiting for the director or have round clips queued/running are skipped (a second click, a second tab or a retry makes no duplicates); if all are skipped, 202 with the project unchanged. An image whose clips are finished may get new ones. Asking again for an image clears its old round failure. The chosen image is not needed or changed. |
 | POST | `/api/projects/<id>/theme` | *async (queued)*. Ask the director for the theme (see Theme). 400 until the hero shot has an approved image and clip. A second request while one waits adds nothing. |
@@ -711,8 +737,11 @@ the setting (to use the default) or pick a model `codex` lists under `/model`.
 Errors (`last_error.reason`, `last_error.provider: "codex_cli"`): `not_installed`, `not_signed_in` ("run
 codex login and choose Sign in with ChatGPT"; also a pay-per-use login), `plan_limit` (the message says
 when to try again when the CLI does), `busy` (429, high demand, a server error), `offline`, `timeout`,
-`model_unsupported`, `too_old` (update the Codex CLI), `bad_answer`, `cli_error`. A build pauses on them as
-for the Claude CLI (the plan-limit message names the ChatGPT plan).
+`model_unsupported`, `too_old` (update the Codex CLI), `checking` (a check of the CLI was still running:
+"Try again in a moment"; never reported as not installed), `bad_answer`, `cli_error` (also a reference picture
+that can't be read). A build pauses on them as for the Claude CLI (the plan-limit message names the ChatGPT
+plan). `--no-subagents` and `--no-read-memories` are passed when `codex exec --help` lists them (older CLIs
+don't have them and get neither).
 
 **Money.** Covered by the ChatGPT plan: never counted against `monthly_budget_usd`, never stopped by it.
 Calls and tokens are counted (`director_plan_usage.by_provider.codex_cli`, `director_usage.plan_calls`);

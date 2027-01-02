@@ -40,6 +40,10 @@ DEFAULTS = {
     "auto_review": True,                # director reviews each finished image round
     "free_memory_between_stages": True,  # unload image models before video models (unified memory)
     "monthly_budget_usd": 20.0,         # limit for director spend per calendar month (0 = no limit)
+    "model_params": {},                 # per video model: {"ltxv_2b": {"strength": 1.0, "img_compression": 0}}
+                                        # (workflows.TUNABLE says which values and their ranges)
+    "still_clip_below": 4.0,            # a clip that moves less than this (0-255) is marked "Barely moves"
+    "alike_clips_below": 4.0,           # two takes closer than this (0-255) are marked as looking alike
 }
 EDITABLE = set(DEFAULTS)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -190,6 +194,29 @@ class Settings:
                 v = str(v or "").strip()
                 if v and not Path(v).expanduser().is_dir():
                     raise SettingsError(f"Folder not found: {v}")
+            if k == "model_params":
+                from .workflows import TUNABLE, clean_params
+                if not isinstance(v, dict) or not all(isinstance(a, str) and isinstance(b, dict) for a, b in v.items()):
+                    raise SettingsError('model_params must map model ids to values, e.g. {"ltxv_2b": {"strength": 0.6}}.')
+                for mid, vals in v.items():
+                    for name, val in vals.items():
+                        if name not in TUNABLE:
+                            raise SettingsError(f"model_params: {name} can't be tuned (only {', '.join(TUNABLE)}).")
+                        lo, hi, _ = TUNABLE[name]
+                        try:
+                            ok = not isinstance(val, bool) and lo <= float(val) <= hi
+                        except (TypeError, ValueError):
+                            ok = False
+                        if not ok:
+                            raise SettingsError(f"model_params: {name} must be a number from {lo} to {hi}.")
+                v = {mid.strip(): clean_params(vals) for mid, vals in v.items() if mid.strip()}
+            if k in ("still_clip_below", "alike_clips_below"):
+                try:
+                    v = round(float(v), 2)
+                except (TypeError, ValueError):
+                    raise SettingsError(f"{k} must be a number from 0 to 255.") from None
+                if isinstance(patch[k], bool) or not 0 <= v <= 255:
+                    raise SettingsError(f"{k} must be a number from 0 to 255.")
             if k == "file_overrides":
                 if not isinstance(v, dict) or not all(isinstance(a, str) and isinstance(b, str) for a, b in v.items()):
                     raise SettingsError('file_overrides must map file names to file names, e.g. {"a.safetensors": "b.safetensors"}.')

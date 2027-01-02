@@ -19,6 +19,19 @@ chose that, a few cents).
 Options: --image-model ID / --video-model ID to choose, --seconds 3, --comfy-url URL,
 --comfy-dir PATH, --models-dir PATH (paths may contain spaces: quote them).
 Exit code 0 = both steps worked, 1 = a step failed, 2 = couldn't start (ComfyUI or models).
+
+Choosing the LTX-Video settings (--sweep): several clips from the same image, the same seed and the
+same motion prompt, one per start-image strength and LTXVPreprocess compression, with the time and the
+measured movement of each (0-255: how far the frames get from the first; the nearly still clips
+measured about 1.5, a walking fox about 48). Only what you start runs, one clip after another:
+
+    .venv/bin/python scripts/real_test.py --use-photo --photo "/path/to/approved.png" \
+        --video-model ltxv_2b --seed 1234 --sweep 1.0:0,1.0:35,0.6:0,0.15:0 \
+        --motion "A red fox walks steadily forward through fresh snow..."
+
+Each item is strength:compression (compression 0 = off; it is used only when your ComfyUI has the
+LTXVPreprocess node). Put the best values into Settings as model_params, e.g.
+{"ltxv_2b": {"strength": 1.0, "img_compression": 0}}.
 """
 from __future__ import annotations
 
@@ -32,7 +45,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from studio import local_comfy, media  # noqa: E402
+from studio import local_comfy, media, motion, workflows  # noqa: E402
 from studio.director import DirectorError, OfflineDirector, make_director  # noqa: E402
 from studio.pipeline import Studio  # noqa: E402
 from studio.projects import ACTIVE, find_candidate  # noqa: E402
@@ -45,7 +58,8 @@ CARRY_OVER = ("comfy_url", "comfy_dir", "models_dir", "file_overrides", "directo
               "director_codex_model", "director_codex_effort", "codex_cli_path")
 PROMPT = ("A ceramic coffee cup on a wooden table by a sunny window, steam rising, soft morning light, "
           "shallow depth of field")
-MOTION = "Slow push-in towards the cup, steam drifting upwards, gentle light flicker"
+MOTION = ("Steam rises and curls steadily from the coffee cup from the first moment to the last while the "
+          "camera pushes in towards it and the morning light moves across the wooden table. Natural speed.")
 
 HINTS = [  # (text in the error, what it means in plain words)
     ("Can't reach ComfyUI", "ComfyUI stopped answering. Check it's still running (and hasn't crashed: see its window or log)."),
@@ -87,6 +101,23 @@ def load_main_settings(data_dir: Path) -> dict:
     except (OSError, ValueError):
         return {}
     return {k: saved[k] for k in CARRY_OVER if saved.get(k) not in (None, "")}
+
+
+def add_clip(studio: Studio, pid: str, sid: str, image_id: str, model_id: str, prompt: str, negative: str,
+             seed: int | None, params: dict | None) -> None:
+    """Queue one clip of the test with this prompt, seed and (for --sweep) LTX-Video values."""
+    from studio.projects import new_candidate
+    ids = []
+
+    def fn(p):
+        s = next(x for x in p["shots"] if x["id"] == sid)
+        extra = {"params": workflows.clean_params(params)} if params else {}
+        c = new_candidate("video", model_id, prompt, negative, seed, source_image_id=image_id, motion_intensity="medium",
+                          **extra)
+        s["videos"].append(c)
+        ids.append(c["id"])
+    studio.projects.mutate(pid, fn)
+    studio._enqueue(pid, ids)
 
 
 def wait_idle(studio: Studio, pid: str, timeout: float = 600) -> dict:
@@ -153,6 +184,32 @@ def run_queue(studio: Studio, pid: str, kind: str, timeout: float, label: str) -
             time.sleep(0.2)
 
 
+def parse_sweep(text: str) -> list[dict]:
+    """"1.0:0,1.0:35,0.15" -> [{"strength": 1.0, "img_compression": 0}, ...] (compression defaults to 0)."""
+    out = []
+    for item in [x.strip() for x in str(text or "").split(",") if x.strip()]:
+        strength, _, comp = item.partition(":")
+        try:
+            s, c = float(strength), int(comp or 0)
+        except ValueError:
+            raise ValueError(f"'{item}' isn't strength:compression, e.g. 1.0:35") from None
+        lo, hi, _ = workflows.TUNABLE["strength"]
+        clo, chi, _ = workflows.TUNABLE["img_compression"]
+        if not (lo <= s <= hi and clo <= c <= chi):
+            raise ValueError(f"'{item}': strength must be {lo}-{hi} and compression {clo}-{chi}.")
+        out.append({"strength": s, "img_compression": c})
+    if not out:
+        raise ValueError("Give at least one strength:compression, e.g. --sweep 1.0:0,0.15:0")
+    return out
+
+
+def movement_words(m: dict | None) -> str:
+    if not m:
+        return "not measured (needs ffmpeg)"
+    label = " (barely moves)" if m["movement"] < motion.THRESHOLDS["still_below"] else ""
+    return f"{m['movement']:.1f} of 255, first to last {m['first_to_last']:.1f}{label}"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--photo", help="a photo to animate if no image model is installed (JPG, PNG, HEIC...)")
@@ -163,6 +220,11 @@ def main(argv=None) -> int:
     ap.add_argument("--aspect", choices=["16:9", "9:16", "1:1", "4:5"],
                     help="default: from the photo's shape if you pass one, else 16:9")
     ap.add_argument("--prompt", default=PROMPT)
+    ap.add_argument("--motion", default=MOTION, help="the motion prompt for the clip(s)")
+    ap.add_argument("--negative", default=workflows.DEFAULT_VIDEO_NEGATIVE, help="the clip's negative prompt")
+    ap.add_argument("--seed", type=int, default=None, help="the clip's seed (the same for every --sweep clip)")
+    ap.add_argument("--sweep", help="several clips with different LTX-Video settings, e.g. 1.0:0,1.0:35,0.15:0 "
+                                    "(strength:compression each); same image, seed and prompt")
     ap.add_argument("--comfy-url")
     ap.add_argument("--comfy-dir")
     ap.add_argument("--models-dir")
@@ -170,6 +232,12 @@ def main(argv=None) -> int:
     ap.add_argument("--timeout", type=float, default=45 * 60, help="per step, in seconds (default 45 min)")
     ap.add_argument("--data-dir", default=str(REPO / "data"), help="where your studio settings are (default ./data)")
     args = ap.parse_args(argv)
+    try:
+        sweep = parse_sweep(args.sweep) if args.sweep else None
+    except ValueError as e:
+        raise SystemExit(f"--sweep: {e}")
+    if sweep and args.seed is None:
+        args.seed = 1234     # one seed for every clip, so only the settings differ
 
     main_data = Path(args.data_dir).expanduser()
     test_dir = main_data / "real_test"
@@ -196,7 +264,8 @@ def main(argv=None) -> int:
     studio._queue.clear()  # never resume leftovers from an earlier, interrupted test run
     studio.settings.override(live)  # this run only; nothing is saved
     report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": [], "ok": False}
-    print("Video Studio real test (1 image + 1 clip). Nothing will be downloaded.\n")
+    what = f"1 image + {len(sweep)} clips with different settings" if sweep else "1 image + 1 clip"
+    print(f"Video Studio real test ({what}). Nothing will be downloaded.\n")
 
     # 1. ComfyUI + models --------------------------------------------------------------
     t = time.time()
@@ -321,27 +390,37 @@ def main(argv=None) -> int:
         report["steps"][-1]["file"] = str(path)
         studio.select(pid, image["id"])
 
-        # 3. clip ------------------------------------------------------------------------
-        t = time.time()
-        print(f"\n[2/2] {args.seconds:g}-second clip: {uses(video_model)}  (usually ~{fmt(video_model.get('avg_seconds'))})"
-              + notes(video_model))
-        try:
-            studio.start_videos(pid, sid, {"models": [video_model["id"]],
-                                           "prompts": {video_model["id"]: {"prompt": MOTION, "negative_prompt": ""}}})
-            clip = run_queue(studio, pid, "video", args.timeout, "clip")
-        except RuntimeError as e:
-            clip = {"status": "failed", "error": str(e)}
-        step = {"step": "clip", "model": video_model["id"], "status": clip["status"],
-                "seconds": clip.get("elapsed_seconds") or round(time.time() - t, 1), "error": clip.get("error")}
-        report["steps"].append(step)
-        if clip["status"] == "done":
-            path = studio.projects.asset_path(pid, clip["file"])
-            step["file"] = str(path)
-            print(f"  done in {fmt(step['seconds'])}")
-            print(f"  file: {path}  ({clip.get('width')}x{clip.get('height')}, {clip.get('duration')} s at {clip.get('fps')} fps)")
-        else:
-            failed = True
-            print(f"  FAILED after {fmt(step['seconds'])}: {plain(clip.get('error'))}")
+        # 3. clip(s) -----------------------------------------------------------------------
+        if sweep and video_model.get("family") != "ltxv":
+            print(f"\nNote: strength and compression are LTX-Video settings; {video_model['name']} ignores them.")
+        runs = sweep or [None]
+        for i, params in enumerate(runs, 1):
+            t = time.time()
+            head = f"[2/2] {args.seconds:g}-second clip" if not sweep else \
+                f"[clip {i}/{len(runs)}] strength {params['strength']:g}, compression " + \
+                (f"{params['img_compression']}" if params["img_compression"] else "off")
+            print(f"\n{head}: {uses(video_model)}  (usually ~{fmt(video_model.get('avg_seconds'))})" + notes(video_model))
+            try:
+                add_clip(studio, pid, sid, image["id"], video_model["id"], args.motion, args.negative, args.seed, params)
+                clip = run_queue(studio, pid, "video", args.timeout, "clip")
+            except RuntimeError as e:
+                clip = {"status": "failed", "error": str(e)}
+            step = {"step": "clip", "model": video_model["id"], "status": clip["status"],
+                    "seconds": clip.get("elapsed_seconds") or round(time.time() - t, 1), "error": clip.get("error"),
+                    "seed": clip.get("seed"), "params": clip.get("params_used") or params}
+            report["steps"].append(step)
+            if clip["status"] == "done":
+                path = studio.projects.asset_path(pid, clip["file"])
+                step["file"] = str(path)
+                step["movement"] = motion.measure(path)
+                print(f"  done in {fmt(step['seconds'])}")
+                print(f"  file: {path}  ({clip.get('width')}x{clip.get('height')}, {clip.get('duration')} s at {clip.get('fps')} fps)")
+                print(f"  movement: {movement_words(step['movement'])}")
+                if clip.get("params_note"):
+                    print(f"  note: {clip['params_note']}")
+            else:
+                failed = True
+                print(f"  FAILED after {fmt(step['seconds'])}: {plain(clip.get('error'))}")
     else:
         print("\n[2/2] Clip: skipped, because there's no image to animate.")
 
@@ -357,6 +436,16 @@ def main(argv=None) -> int:
         what = s.get("model") or s.get("source")
         status = s.get("status", "done")
         print(f"  {s['step']:<6} {what:<28} {status:<7} {fmt(s.get('seconds')):>12}  {s.get('file') or ''}")
+    if sweep:
+        print(f"\nSettings compared (same image, seed {args.seed} and prompt):")
+        print(f"  {'strength':>8} {'compression':>11} {'time':>12}  movement")
+        for s in [x for x in report["steps"] if x["step"] == "clip"]:
+            pr = s.get("params") or {}
+            comp = pr.get("img_compression") or 0
+            print(f"  {pr.get('strength', 1.0):>8g} {(str(comp) if comp else 'off'):>11} {fmt(s.get('seconds')):>12}  "
+                  + (movement_words(s.get("movement")) if s.get("status") == "done" else s.get("status", "")))
+        print("  Watch them side by side before choosing: the most movement isn't always the best (a low strength "
+              "can drift from the approved picture).")
     print(f"\nFiles:  {report['project_dir']}")
     print(f"Report: {out}")
     if shutil.which("open") and not failed:

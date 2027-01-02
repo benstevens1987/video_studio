@@ -147,7 +147,7 @@ class MethodTests(CodexBase):
         self.assertEqual(r["pick_id"], "c1")
         self.assertEqual(opt(self.fake.last()["argv"], "--effort"), "medium", "review is always medium effort")
         r = d.video_prompts(BRIEF, [], concept, shot, VID, (PNG, "image/png"))
-        self.check_call(D._prompts_schema(["ltxv_2b"], with_motion=True))
+        self.check_call(D._video_prompts_schema(["ltxv_2b"]))
         self.assertEqual(r["prompts"][0]["motion_intensity"], "low")
         r = d.refine(BRIEF, IMG[0], "image", "a lighthouse", "blurry", "warmer", image=(PNG, "image/png"))
         self.check_call(D.REFINE_SCHEMA)

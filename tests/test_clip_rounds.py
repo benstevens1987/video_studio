@@ -141,7 +141,7 @@ class MockModeServerTest(unittest.TestCase):
         self.assertTrue(all(v["status"] == "done" for v in vids), [v["error"] for v in vids])
         self.assertEqual({v["source_image_id"] for v in vids}, {img_a, img_b})
         for img in (img_a, img_b):  # one video model, so the two clips of an image differ in movement
-            moves = [v["motion_intensity"] for v in vids if v["source_image_id"] == img]
+            moves = [v["motion_summary"] for v in vids if v["source_image_id"] == img]
             self.assertEqual(len(set(moves)), 2, moves)
         self.assertIsNone(p["shots"][0]["chosen_image_id"])  # the round never needed a chosen image
 
@@ -237,9 +237,10 @@ class ClipRoundTests(unittest.TestCase):
         self.assertEqual(len(vids), 6)
         for img in imgs:
             mine = [v for v in vids if v["source_image_id"] == img]
-            self.assertEqual(len({v["motion_intensity"] for v in mine}), 3)
+            # Each take is a different, complete movement with a few words on what it does.
+            self.assertEqual(len({v["motion_summary"] for v in mine}), 3, [v["motion_summary"] for v in mine])
             self.assertEqual(len({v["prompt"] for v in mine}), 3)
-            self.assertEqual([v["motion_variant"] for v in mine][0], "directed")
+            self.assertEqual([v["take"] for v in mine], [0, 1, 2])
         # Nothing new to make: every approved image already has clips.
         with self.assertRaises(Exception):
             s.start_clips(pid, {"models": VIDEO_MODELS})

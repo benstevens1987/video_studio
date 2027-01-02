@@ -183,6 +183,34 @@ def video_frame_jpeg(path: Path, at: float = 1.5) -> bytes | None:
     return r.stdout if r.returncode == 0 and r.stdout else None
 
 
+def frame_times(duration: float, count: int = 4) -> list[float]:
+    """``count`` moments spread across a clip, in order: just after the start to just before the end."""
+    duration = max(0.1, float(duration or 0))
+    if count <= 1:
+        return [round(duration / 2, 2)]
+    start, end = 0.05 * duration, 0.92 * duration
+    return [round(start + i * (end - start) / (count - 1), 2) for i in range(count)]
+
+
+def video_frames_jpeg(path: Path, times: list[float], max_edge: int = 512) -> list[tuple[bytes, float]]:
+    """JPEG frames of a clip at ``times`` (seconds), in that order, small enough to send several to a
+    vision model. Frames that can't be read are left out; empty without ffmpeg."""
+    ff = which("ffmpeg")
+    if not ff:
+        return []
+    out = []
+    for t in times:
+        try:
+            r = subprocess.run([ff, "-v", "error", "-ss", f"{max(0.0, float(t)):.3f}", "-i", str(path), "-frames:v", "1",
+                                "-vf", f"scale='min({max_edge},iw)':-2", "-f", "image2", "-c:v", "mjpeg", "-"],
+                               capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0 and r.stdout:
+            out.append((r.stdout, t))
+    return out
+
+
 # -- export ---------------------------------------------------------------
 
 FONT_CANDIDATES = ["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Helvetica.ttc",

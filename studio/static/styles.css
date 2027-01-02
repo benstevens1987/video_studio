@@ -259,6 +259,8 @@ main { max-width: 1440px; margin: 0 auto; padding: 32px 32px 48px; outline: none
 .cand .title { font: 700 18px/1.2 var(--font-head); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cand .by { color: var(--muted); font-size: 14px; white-space: nowrap; }
 .cand .note { color: var(--muted); font-size: 13px; margin-top: -6px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.cand .flag { display: flex; align-items: center; gap: 8px; margin-top: -6px; color: var(--danger); font-size: 14px; font-weight: 700; }
+.cand .flag .i { width: 16px; height: 16px; flex: none; }
 .cand .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .cand .actions.one { grid-template-columns: 1fr; }
 .cand .ask { display: flex; gap: 8px; }

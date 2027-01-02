@@ -316,7 +316,34 @@
       return text;
     }
 
+    // What a clip's take does, in a few words (the director's summary), for the card's note line.
+    // Older clips only have an intensity ("Low motion"); a new take says why it was made.
+    function clipTakeNote(c) {
+      if (!c) return "";
+      if (c.parent_id) return c.more_movement ? "New take with more movement" : "New take from your change";
+      if (c.motion_summary) return c.motion_summary;
+      return c.motion_intensity ? `${c.motion_intensity[0].toUpperCase()}${c.motion_intensity.slice(1)} motion` : "";
+    }
+    // The label from the check after each clip (server: motion_check). Only a label, never a retry.
+    function clipMotionFlag(c) {
+      const m = c && c.status === "done" && c.motion_check;
+      if (!m) return null;
+      const alike = (m.alike || []).length > 0;
+      if (!m.barely_moves && !alike) return null;
+      const bits = [];
+      if (m.barely_moves) bits.push("Barely moves");
+      if (alike) bits.push("Looks like another take");
+      return { text: bits.join(" · "), more: !!m.barely_moves,
+        title: `Measured movement ${m.movement} of 255` + (m.barely_moves ? ` (under ${m.still_below})` : "") };
+    }
+    // "Both clips use LTX-Video 2B, the only video model installed".
+    function onlyModelLine(count, name) {
+      if (!name || count < 2) return "";
+      return `${count === 2 ? "Both clips use" : `All ${count} clips use`} ${name}, the only video model installed.`;
+    }
+
     return {
+      clipTakeNote, clipMotionFlag, onlyModelLine,
       clipsMadeFrom, rejectImageWarning, sourceImageToSelect, pickFailure, pickBlocked, clipToReconcile,
       needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
       errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
@@ -1460,9 +1487,12 @@
     const title = h("span", { class: "title" });
     const by = h("span", { class: "by" });
     const note = h("p", { class: "note" });
+    const flag = h("p", { class: "flag", hidden: true });
+    const moreBtn = h("button", { type: "button", class: "btn", hidden: true }, icon("retry"), "Try again with more movement");
     const actions = h("div", { class: "actions" });
     const askBox = h("div", { class: "ask", hidden: true });
-    const el = h("article", { class: "cand" }, mediaBox, h("div", { class: "meta" }, title, by), note, actions, askBox);
+    const el = h("article", { class: "cand" }, mediaBox, h("div", { class: "meta" }, title, by), note, flag, actions, moreBtn, askBox);
+    if (handlers.more) moreBtn.onclick = () => handlers.more(c);
     let shownKey = null, c = null, mediaEl = null, overlay = null, playerParts = null;
 
     function setMedia(cand) {
@@ -1577,6 +1607,10 @@
         by.textContent = meta.by || "";
         note.textContent = meta.note || "";
         note.hidden = !meta.note;
+        const f = meta.flag;
+        flag.hidden = !f;
+        if (f) { setKids(flag, icon("alert"), f.text); flag.title = f.title || ""; }
+        moreBtn.hidden = !(f && f.more && handlers.more && cand.status === "done");
         setMedia(cand);
         setOverlay(cand, q);
         setActions(cand);
@@ -1932,6 +1966,14 @@
           update();
         } catch (e) { toastError(e); }
       },
+      // A clip that barely moves: the director rewrites its motion and a new take is made.
+      more: async (c) => {
+        try {
+          state.project = await api("POST", `/api/projects/${pid}/candidates/${c.id}/changes`, { more_movement: true });
+          toast("Asked for a new take with more movement.");
+          update();
+        } catch (e) { toastError(e); }
+      },
     };
 
     cancelBtn.onclick = async () => {
@@ -2015,6 +2057,14 @@
       if (waitingImages) lines.push(h("span", { class: "status-line" }, `Clips for ${plural(waitingImages, "more approved image")} will start next.`));
       if (q.ahead && active.length) lines.push(h("span", { class: "status-line" }, `Waiting behind ${plural(q.ahead, "job")} from other videos (about ${fmtDuration(q.aheadSeconds)}).`));
       if (lines.length) kids.push(h("p", { class: "muted", style: { display: "grid", gap: "4px", marginBottom: "20px" } }, lines));
+      // Only one video model installed: every clip comes from it, so say so and where to add another.
+      const only = state.models && state.models.install && state.models.install.only_video_model;
+      const sameModel = only && clips.length >= 2 && clips.every((v) => v.model_id === only.id);
+      const onlyLine = sameModel ? Logic.onlyModelLine(clips.length, only.short_name || only.name) : "";
+      if (onlyLine) {
+        kids.push(h("div", { class: "notice", "data-tone": "info", style: { marginBottom: "20px" } }, icon("camera"),
+          h("div", null, h("strong", { text: onlyLine }), h("p", { class: "muted", text: only.add_hint }))));
+      }
       status.replaceChildren(...kids);
 
       // Cards grouped by the still they animate.
@@ -2073,7 +2123,7 @@
         update: (it) => {
           card.el.style.setProperty("--ar", ar);
           const c = it.c;
-          card.update(c, it.q, { title: modelName(c.model_id), by: c.motion_intensity ? `${capital(c.motion_intensity)} motion` : "", note: c.parent_id ? "New take from your change" : "" });
+          card.update(c, it.q, { title: modelName(c.model_id), note: Logic.clipTakeNote(c), flag: Logic.clipMotionFlag(c) });
         },
       };
     }

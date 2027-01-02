@@ -32,7 +32,7 @@ or because the theme is no longer approved) | joining (the MP4 is being made) | 
 """
 from __future__ import annotations
 
-from .director import OfflineDirector, needs_look, normalise_prompts
+from .director import OfflineDirector, first_takes, needs_look, normalise_prompts
 from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, end_card_choice, find_candidate, hero_shot, is_rejected,
                        new_candidate, new_id, now, theme_status, wants_end_card)
 
@@ -41,7 +41,7 @@ IN_PROGRESS = ("image_prompts", "image", "clip_prompts", "clip")
 DIRECTOR_CALL_SECONDS = 25      # one director call (Claude or ChatGPT); the offline director takes about no time
 JOIN_SECONDS = 20               # ffmpeg joining the shots
 # Director failures that pause the build instead of failing the shot (the build carries on after Resume).
-PAUSE_ON = ("not_signed_in", "not_installed", "offline", "too_old", "busy", "timeout", "model_unsupported")
+PAUSE_ON = ("not_signed_in", "not_installed", "checking", "offline", "too_old", "busy", "timeout", "model_unsupported")
 TIMEOUTS_TO_FAIL = 2            # a shot whose director call timed out this many times in a row fails
 BASE_PICTURES = 4               # approved images the director sees when it writes a shot's prompt
 DEFAULT_DENOISE = 0.7
@@ -663,9 +663,8 @@ class BuildMixin:
                 shot = self._shot(snap, sid)
                 _, still_c = find_candidate(snap, image_id)
                 still = self._asset_for_vision(pid, still_c) if still_c else None
-                res = d.video_prompts(snap["brief"], self._references(snap["brief"]), self._shot_concept(snap, sid),
-                                      shot, [model], still, clip_seconds=self.clip_seconds())
-                return normalise_prompts(res, [model])
+                # The same motion rules as the example clips: the main action under way from the start.
+                return first_takes(self._motion_prompts(d, snap, sid, [model], still, {model["id"]: 1}))
 
             def done(p2, prompts):
                 b2, st2, s2 = self._build_live(p2, bid, sid, want, gen)
@@ -676,7 +675,7 @@ class BuildMixin:
                 s2["video_prompts"].update(prompts)
                 c = new_candidate("video", model["id"], pr.get("prompt", ""), pr.get("negative_prompt", ""),
                                   source_image_id=image_id, motion_intensity=pr.get("motion_intensity") or "medium",
-                                  build_id=bid)
+                                  motion_summary=pr.get("summary") or "", build_id=bid)
                 s2["videos"].append(c)
                 st2.update(state="clip", video_id=c["id"])
                 if b2["status"] == "running":
@@ -720,7 +719,7 @@ class BuildMixin:
                 # answer): every shot would likely fail the same way, so pause instead and let the person
                 # sort it out (or just wait a minute) and press Resume.
                 if b2["status"] == "running":
-                    hint = "Press Resume in a minute." if reason in ("busy", "timeout") else \
+                    hint = "Press Resume in a minute." if reason in ("busy", "timeout", "checking") else \
                         "Press Resume when that's sorted."
                     self._build_pause(p2, b2, reason, f"Paused at shot {n} of {total}: {message} Finished shots are "
                                                       f"kept. {hint}")

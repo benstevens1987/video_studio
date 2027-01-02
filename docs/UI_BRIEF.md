@@ -129,7 +129,13 @@ Never keep waiting steps in the browser.
   time" (`clip_count`, `finishes_in_seconds`). Refetch it when approvals change.
 - **Make example clips** → `POST /api/projects/<id>/clips`. 3-second clips from every approved image
   without clips, spread across the installed video models; with one video model (LTX-Video 2B) the
-  clips of an image differ in movement (`motion_intensity` / `motion_variant`: show e.g. "Low motion").
+  clips of an image differ in movement: show `motion_summary` under the model name (a few words on what
+  the take does, e.g. "Walks past the camera"; older clips: `motion_intensity` as "Low motion").
+  A clip with `motion_check.barely_moves` shows "Barely moves" and a "Try again with more movement"
+  button (`POST …/changes {more_movement: true}`); `motion_check.alike` adds "Looks like another take".
+  Labels only: nothing is redone by itself. With `install.only_video_model` (GET /api/models) and every
+  clip from it, a notice says "Both clips use LTX-Video 2B, the only video model installed" with its
+  `add_hint`.
 - While waiting: `exploration.clip_rounds[-1]` gives the round's `clip_count`, `status`
   (`planning` = the director is still writing motion prompts for `images_waiting`, `making`, `done`,
   `cancelled`) and counts; `clips_waiting` says how many approved images are still waiting for the
