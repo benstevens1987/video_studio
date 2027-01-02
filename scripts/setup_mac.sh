@@ -200,5 +200,8 @@ Setup complete. Nothing was downloaded${PRESET:+ except the '$PRESET' models you
   Test run (1 image + 1 clip):  .venv/bin/python scripts/real_test.py
   Start the studio:             ./scripts/start.sh
   Installed / missing models:   .venv/bin/python scripts/models_status.py
-  Director (Claude):            export ANTHROPIC_API_KEY=sk-ant-...   (or paste it in the studio's Settings)
+  Director, on your own plan (no API key), either one:
+    Claude:   install Claude Code, run  claude  in Terminal and sign in with your Claude account
+    ChatGPT:  brew install codex, then  codex login  and choose Sign in with ChatGPT
+  Director, billed per use (optional): the Claude API key in the studio's Settings (director "claude")
 EOF

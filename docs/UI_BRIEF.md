@@ -3,7 +3,8 @@
 You are designing and building the complete browser UI for **Video Studio**, a local app on
 a MacBook Pro (M1 Max) that makes professional-looking **short videos of any kind**: adverts,
 short films, music videos, explainers, documentaries and social clips (stills and video shots).
-A frontier AI (Claude) acts as the **creative director**: it writes concepts, prompts, reviews
+A frontier AI (Claude or ChatGPT, whichever the person has, each signed in with their own plan and no API
+key) acts as the **creative director**: it writes concepts, prompts, reviews
 and, for adverts, ad copy. Open-source models in **ComfyUI** on the Mac do the actual rendering to keep costs down.
 The backend is finished. Your job is the whole front end. It must feel like a modern,
 premium creative tool (think Linear × Runway × Figma), not a form on a page.
@@ -49,20 +50,25 @@ endpoints and fields documented there.
 App shell: collapsible **left sidebar** (Projects, Queue with live count badge, Models,
 Settings, theme toggle) and a **top status bar** showing: ComfyUI status (green "Connected ·
 Apple M1 Max" / amber "Demo mode" / red "ComfyUI offline"), director status from `health.director`
-(`summary`, e.g. "Claude · your plan · opus", "Claude API · claude-opus-5" or "Offline director"; amber with
-`claude_cli.message` when the Claude CLI isn't ready), queue chip ("3 jobs · ~14 min"; click opens the
+(`summary`, e.g. "Claude · your plan · opus", "ChatGPT · your plan · default model", "Claude API · claude-opus-5"
+or "Offline director"; amber with `claude_cli.message` / `codex_cli.message` when the CLI in use isn't ready;
+`api_key_unused: true` means an Anthropic API key is set but auto doesn't use it), queue chip ("3 jobs · ~14 min"; click opens the
 queue), and, for the API director only, its spend this month vs `monthly_budget_usd`
-(`settings.director_budget`, see 3c). With the Claude CLI director show Claude calls this month instead
-(`settings.director_plan_usage.month_calls`): they use the plan's limits, not money.
+(`settings.director_budget`, see 3c). With a CLI director (Claude or ChatGPT) show its calls this month instead
+(`settings.director_plan_usage.by_provider.<claude_cli|codex_cli>.month_calls`): they use the plan's limits, not money.
 
 ### 1. First-run / setup checklist
-If `/api/health` shows ComfyUI offline or no models installed or no Claude director ready, show a friendly
+If `/api/health` shows ComfyUI offline or no models installed or no AI director ready, show a friendly
 checklist card on the Projects page: ① Start ComfyUI (`./scripts/start.sh`), ② Download models
-(`python3 scripts/download_models.py --preset starter`, copy button), ③ Let Claude plan with your Claude
-plan: install Claude Code, open Terminal, run `claude` and sign in (copy button; no API key needed).
-`health.director.claude_cli.message` says what's missing; "Check again" → `GET /api/health?refresh=1`.
-Or carry on with the free offline director. ④ Or "Try demo mode" (toggles `mock_mode`). Dismissible, and
-it returns if things break. Never ask for or show the CLI's login: signing in happens only in Terminal.
+(`python3 scripts/download_models.py --preset starter`, copy button), ③ Link the AI you have (either one,
+no API key needed): **Claude**: install Claude Code, open Terminal, run `claude` and sign in; or **ChatGPT**:
+install the Codex CLI (`brew install codex`), run `codex login` and choose Sign in with ChatGPT (copy buttons).
+`health.director.claude_cli.message` and `health.director.codex_cli.message` say what's missing for each;
+"Check again" → `GET /api/health?refresh=1` (a status with `checking: true` is still being checked: show it as
+"checking…", not as an error). Or carry on with the free offline director. ④ Or "Try demo mode" (toggles
+`mock_mode`). Dismissible, and it returns if things break. Never ask for or show a CLI's login: signing in
+happens only in Terminal, with each person's own plan. If `codex_cli.login` is `"api_key"`, say the Codex CLI
+is signed in with an API key the studio won't use (the message says how to switch to ChatGPT).
 
 ### 2. Projects home (`#/projects`)
 Grid of project cards: thumbnail (chosen hero image or latest image, aspect-correct), name,
@@ -187,8 +193,8 @@ the design has to carry.
   (`shot_count`, `shots_to_make`, `shots_kept`), the models (`image_model.name`, `video_model.name`, from the
   approved theme: not chosen here), the time (`finishes_in_seconds`; a 30 s video is **over an hour** on the
   Mac, so say so plainly and that the page can be closed), the length it will come out at (`video_seconds`
-  vs `requested_seconds`), the director's cost (`director.message`, `director.fits_budget`; with the Claude
-  CLI, `director.plan: true` and `director.calls` Claude calls on the plan, not money) and `message`.
+  vs `requested_seconds`), the director's cost (`director.message`, `director.fits_budget`; with a CLI
+  director, `director.plan: true` and `director.calls` Claude or ChatGPT calls on the plan, not money) and `message`.
   Refetch when music or the end card changes.
 - **Options before starting** (all optional): music (an uploaded audio file: MP3, M4A, WAV…; references
   now accept audio, `kind: "audio"`), the end card (default `brief.end_card`), and, behind an "advanced"
@@ -208,9 +214,11 @@ the design has to carry.
   `…/cancel` (confirm; finished shots are kept, and starting again makes only what's missing).
 - **Why it paused** (`build.status: "paused"`, `build.pause_reason`): `you`; `budget` (the monthly director
   limit: show `build.message` as is and link to Settings; Resume once the limit is raised); `plan_limit` (the
-  Claude plan's usage limit: show `build.message` as is, it says when the limit resets when known; Resume
-  after that); `not_signed_in` / `not_installed` / `too_old` / `offline` (the Claude CLI: show the message,
-  which says what to do in Terminal; Resume when sorted); `theme` (the theme was changed: link to the theme
+  Claude or ChatGPT plan's usage limit: show `build.message` as is, it says when the limit resets when known;
+  Resume after that); `not_signed_in` / `not_installed` / `too_old` / `offline` (the CLI: show the message,
+  which says what to do in Terminal; Resume when sorted); `busy` / `timeout` (the AI's servers are busy or a
+  call was too slow: show the message; Resume in a minute); `model_unsupported` (the chosen ChatGPT model isn't
+  available to the account: link to Settings); `theme` (the theme was changed: link to the theme
   step; Resume after approving it again, and the build follows the new theme).
 - **A failed shot** (`state: "failed"`, `error`, `failed_step`): the other shots carry on; when they're done
   the build is `needs_retry` and `build.message` names the failed shots. Offer "Try again" on that shot
@@ -238,8 +246,9 @@ Details in `docs/API.md` ("Look", "Director cost").
   (or `POST /api/director/estimate {step, brief}` before the video exists). Show `message`, or
   `cost_usd` as "about $0.17" with `total_calls`; `calls[]` has a `label`, `count` and `cost_usd` per
   kind of call for a "what's included" list. `provider: "offline"` costs nothing. `plan: true`
-  (`provider: "claude_cli"`) means Claude calls on the person's Claude plan: show `message` ("N Claude calls
-  … use your plan's usage limits"), never dollars, and no budget warning. `priced: false` means
+  (`provider: "claude_cli"` or `"codex_cli"`) means Claude or ChatGPT calls on the person's own plan: show
+  `message` ("N Claude calls …" / "N ChatGPT calls … use your plan's usage limits"), never dollars, and no
+  budget warning. `priced: false` means
   the chosen model has no known price (`cost_usd: null`): say so, don't show $0. Refetch when the models,
   variations or approvals change.
 - **Monthly limit** (task 10): `GET /api/director/budget` or `settings.director_budget`: `spent_usd` of
@@ -249,9 +258,10 @@ Details in `docs/API.md` ("Look", "Director cost").
   (`max_call_cost_usd`), so a step can be stopped while the typical total would still fit (`worst_case_usd` is what it needs: the typical total plus the most the last call can cost above its typical cost). The limit can be passed slightly when a dearer fallback model answers or the real input is longer than counted; say "about" rather than promising it is never passed. When a call is stopped, `last_error.reason` is `"budget"` and `last_error.message` already
   says what happened and what to do (raise the budget in Settings, use the offline director, or wait for
   next month); offer a link to Settings instead of "Try again" until the budget is raised. The budget is
-  for the API director only: Claude CLI calls never count against it. Their errors (`last_error.reason`
-  `plan_limit` with `resets_at`, `not_signed_in`, `not_installed`, `offline`, `timeout`, `bad_answer`) go
-  in the same error notice with the message as is. Settings:
+  for the API director only: Claude CLI and ChatGPT (Codex CLI) calls never count against it. Their errors
+  (`last_error.reason` `plan_limit` with `resets_at`, `not_signed_in`, `not_installed`, `offline`, `busy`,
+  `timeout`, `bad_answer`, `model_unsupported`; `last_error.provider` says which) go in the same error notice
+  with the message as is. Settings:
   `monthly_budget_usd` input (0 = no limit) and a meter; `director_model_priced: false` warns that the
   model can't be estimated or kept to a budget.
 
@@ -350,15 +360,22 @@ running the Wan 14B model.
 
 ### 7. Settings (`#/settings`)
 Sections: **ComfyUI** (URL with "Test connection" using `/api/health`, device and memory info,
-**Demo mode** toggle explaining placeholder outputs), **Director** (provider: Auto (Claude on your plan
-when signed in, else offline) / Claude on your plan (`claude_cli`) / Claude API with a key (`claude`) /
-Offline. For the Claude CLI: its status line (`health.director.claude_cli`), model select `opus`
+**Demo mode** toggle explaining placeholder outputs), **Director** (provider, with the labels in
+`presets.director_provider_labels`: Auto (Claude on your plan when signed in, else ChatGPT on your plan when
+signed in, else offline; Claude first when both are) / Claude on your plan (`claude_cli`) / ChatGPT on your plan
+(`codex_cli`) / Claude API with a key (`claude`, an optional extra) / Offline. A video keeps the AI it started
+with under Auto; a project-level "use ChatGPT / use Claude for this video" control can call
+`POST /api/projects/<id>/director` (see API.md "A video keeps its director"). For ChatGPT: its status line
+(`health.director.codex_cli`), model (`director_codex_model`: empty = the CLI's own default, recommended; a
+free-text model name otherwise), effort (`director_codex_effort`: default / minimal … xhigh), the program path
+(`codex_cli_path`, optional); ChatGPT calls and tokens this month. There is no OpenAI API key field. For the Claude CLI: its status line (`health.director.claude_cli`), model select `opus`
 (default), `sonnet`, `haiku` (uses the plan's limits most slowly), `fable`, the program path
 (`claude_cli_path`, optional) and the time limit; Claude calls and tokens this month. For the API only: model
 select with `claude-opus-5` (default), `claude-opus-5-6` (newest Opus, cheaper),
 `claude-sonnet-5-6` (cheaper), `claude-haiku-5-5` (cheapest) and the others in `PRICING`, API key password
 field with "Saved (…abcd)" state and a Replace button, spend this month vs budget meter, budget input. The
-effort select is shared. An API key is never needed to use Claude), **Generation defaults** (clip length,
+Claude effort select is shared by both Claude directors; ChatGPT has its own. An API key is never needed to
+use Claude or ChatGPT), **Generation defaults** (clip length,
 variations, concepts count, auto-review toggle, free memory between stages
 toggle), **Appearance** (theme). Save each setting optimistically with a subtle "Saved" tick.
 

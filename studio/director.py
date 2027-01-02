@@ -19,10 +19,12 @@ The brief says what kind of video it is (``video_type``: advert, short film, mus
 video, explainer...). Prompts are worded for that kind; product, brand, audience and
 call to action only matter for adverts.
 
-Three directors share the prompts and schemas (``PromptDirector``): ``ClaudeCliDirector``
-(cli_director.py) runs the installed Claude CLI on the person's own Claude plan, with no API
-key; ``ClaudeDirector`` uses the Anthropic SDK (``pip install anthropic``) with an API key, only
-when the person chooses it; ``OfflineDirector`` is the free, template-based director.
+Four directors share the prompts and schemas (``PromptDirector``): ``ClaudeCliDirector``
+(cli_director.py) runs the installed Claude CLI on the person's own Claude plan, and
+``CodexCliDirector`` (codex_director.py) runs the installed Codex CLI signed in with the person's
+own ChatGPT account, both with no API key; ``ClaudeDirector`` uses the Anthropic SDK
+(``pip install anthropic``) with an API key, only when the person chooses it; ``OfflineDirector``
+is the free, template-based director.
 """
 from __future__ import annotations
 
@@ -403,11 +405,11 @@ class BaseDirector:
 class PromptDirector(BaseDirector):
     """The director's prompts and answer schemas, written once and shared by every director that
     asks a model: ``ClaudeDirector`` (the Anthropic API, with a key) and ``ClaudeCliDirector``
-    (the installed Claude Code CLI, on the person's Claude plan; studio/cli_director.py). A
+    (the installed Claude Code CLI, on the person's Claude plan; studio/cli_director.py) and
+    ``CodexCliDirector`` (ChatGPT through the installed Codex CLI; studio/codex_director.py). A
     subclass only says how one call is sent: ``_call(action, content, schema, effort)`` gets the
     content blocks (text, and images as base64 blocks) and the JSON schema of the answer, and
-    returns the answer as a dict. A ChatGPT director through the Codex CLI (task 06) would be one
-    more subclass of this class."""
+    returns the answer as a dict."""
     name = "prompts"
     # Directors that don't charge per call (a plan's usage limits instead) set this to True.
     plan_based = False
@@ -618,7 +620,10 @@ class ClaudeDirector(PromptDirector):
                 system=SYSTEM,
                 messages=[{"role": "user", "content": content}],
             )
-            # Refusal fallbacks route a declined request to another model server-side.
+            # Refusal fallbacks route a declined request to another model server-side. These options
+            # (fallbacks "default" with the server-side-fallback-2026-07-01 beta, adaptive thinking,
+            # output_config effort + json_schema format) were checked against Anthropic's current
+            # documentation on 2027-01-02.
             newer = {"fallbacks": "default",
                      "output_config": {"effort": effort or self.effort,
                                        "format": {"type": "json_schema", "schema": schema}}}
@@ -1051,30 +1056,64 @@ def offline_theme(director, brief, concept, hero, shots, image_models, video_mod
             "shots": plan, "note": note}
 
 
-def make_director(settings: dict, wait: bool = False) -> BaseDirector:
+CLI_PROVIDERS = ("claude_cli", "codex_cli")   # the directors on the person's own plan (no API key)
+
+
+def cli_director_for(provider: str, settings: dict) -> BaseDirector:
+    """The Claude CLI or the Codex CLI director, with that provider's own model and effort."""
+    from . import cli_director as cli      # cli_director imports this module
+    timeout = settings.get("director_cli_timeout_seconds") or cli.DEFAULT_TIMEOUT
+    if provider == "codex_cli":
+        from .codex_director import CodexCliDirector
+        return CodexCliDirector(settings.get("director_codex_model") or "", settings.get("director_codex_effort") or "",
+                                settings.get("codex_cli_path") or "", timeout)
+    return cli.ClaudeCliDirector(settings.get("director_cli_model") or cli.DEFAULT_CLI_MODEL,
+                                 settings.get("director_effort") or "high", settings.get("claude_cli_path") or "",
+                                 timeout)
+
+
+def auto_choice(settings: dict, wait: bool = False) -> str:
+    """What "auto" picks now: the Claude CLI when it is installed and signed in with a Claude plan,
+    else the Codex CLI when it is signed in with ChatGPT, else the offline templates."""
+    from . import cli_director as cli
+    from .codex_director import codex_status
+    if cli.cli_status(settings.get("claude_cli_path") or "", wait=wait)["ready"]:
+        return "claude_cli"
+    if codex_status(settings.get("codex_cli_path") or "", wait=wait)["ready"]:
+        return "codex_cli"
+    return "offline"
+
+
+def make_director(settings: dict, wait: bool = False, pinned: str | None = None) -> BaseDirector:
     """Pick the director from settings (``director_provider``):
 
     * ``claude_cli``: the installed Claude CLI on the person's Claude plan (no API key). If it isn't
       installed or signed in, each call fails with a plain message; it never switches to the templates.
+    * ``codex_cli``: ChatGPT through the installed Codex CLI, signed in with the person's ChatGPT
+      account (no API key). The same: it fails plainly, never switching.
     * ``claude``: the Anthropic API with the key in Settings (or ANTHROPIC_API_KEY). Only when chosen.
     * ``offline``: the free templates.
     * ``auto`` (the default): the Claude CLI when it is installed and signed in with a Claude plan,
-      otherwise the offline templates. Never the API key: that is used only when chosen.
+      else the Codex CLI when it is signed in with ChatGPT, else the offline templates. Never an API
+      key: that is used only when chosen.
+
+    ``pinned``: the CLI director a video already uses (``project["director_provider"]``). With "auto"
+    it is kept, so a video never switches from Claude to ChatGPT (or back) part way unless the
+    person chooses it: if that CLI stops working, its calls fail plainly instead.
 
     ``wait``: for a real call, wait for a status check of the CLI that is running right now (see
     ``cli_director.cli_status``) instead of taking "still checking" as "not ready".
     """
-    from . import cli_director as cli      # cli_director imports this module
     provider = settings.get("director_provider", "auto")
     if provider == "claude":
         return ClaudeDirector(settings.get("director_model") or DEFAULT_MODEL,
                               settings.get("director_effort") or "high", settings.get("anthropic_api_key") or None)
-    if provider in ("claude_cli", "auto"):
-        path = settings.get("claude_cli_path") or ""
-        if provider == "claude_cli" or cli.cli_status(path, wait=wait)["ready"]:
-            return cli.ClaudeCliDirector(settings.get("director_cli_model") or cli.DEFAULT_CLI_MODEL,
-                                         settings.get("director_effort") or "high", path,
-                                         settings.get("director_cli_timeout_seconds") or cli.DEFAULT_TIMEOUT)
+    if provider == "auto" and pinned in CLI_PROVIDERS:
+        provider = pinned
+    if provider == "auto":
+        provider = auto_choice(settings, wait)
+    if provider in CLI_PROVIDERS:
+        return cli_director_for(provider, settings)
     return OfflineDirector()
 
 

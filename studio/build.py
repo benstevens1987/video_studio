@@ -38,10 +38,10 @@ from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, end_card_choice, 
 
 BUILD_OPEN = ("running", "paused", "joining")        # a build that is still on its way
 IN_PROGRESS = ("image_prompts", "image", "clip_prompts", "clip")
-DIRECTOR_CALL_SECONDS = 25      # one director call (Claude); the offline director takes about no time
+DIRECTOR_CALL_SECONDS = 25      # one director call (Claude or ChatGPT); the offline director takes about no time
 JOIN_SECONDS = 20               # ffmpeg joining the shots
 # Director failures that pause the build instead of failing the shot (the build carries on after Resume).
-PAUSE_ON = ("not_signed_in", "not_installed", "offline", "too_old", "busy", "timeout")
+PAUSE_ON = ("not_signed_in", "not_installed", "offline", "too_old", "busy", "timeout", "model_unsupported")
 TIMEOUTS_TO_FAIL = 2            # a shot whose director call timed out this many times in a row fails
 BASE_PICTURES = 4               # approved images the director sees when it writes a shot's prompt
 DEFAULT_DENOISE = 0.7
@@ -175,7 +175,7 @@ class BuildMixin:
         return rid
 
     def _slow_director(self) -> bool:
-        """True when director calls take real time (Claude, through the API or the CLI)."""
+        """True when director calls take real time (Claude or ChatGPT, through an API or a CLI)."""
         try:
             d = self.director()
         except Exception:  # noqa: BLE001 - no director set up: the estimate uses the offline one
@@ -698,10 +698,11 @@ class BuildMixin:
                                       f"Resume. ({message})")
                 return
             if reason == "plan_limit":
-                # The Claude plan's usage limit (the Claude CLI director): pause, keep every finished shot.
+                # The plan's usage limit (a CLI director): pause, keep every finished shot.
+                product = "ChatGPT" if err.get("provider") == "codex_cli" else "Claude"
                 if b2["status"] == "running":
                     self._build_pause(p2, b2, "plan_limit",
-                                      f"Paused at shot {n} of {total}: your Claude plan's usage limit is reached, so "
+                                      f"Paused at shot {n} of {total}: your {product} plan's usage limit is reached, so "
                                       f"the director couldn't write this shot. Finished shots are kept. Press Resume "
                                       f"once the limit resets. ({message})")
                 return

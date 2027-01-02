@@ -120,7 +120,7 @@ MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\[\]:-]{0,79}$")
 class CliError(DirectorError):
     """A CLI director call that failed, with ``reason`` for the studio (the build pauses on some):
     not_installed | not_signed_in | plan_limit | offline | busy | timeout | bad_answer | cancelled |
-    too_old | cli_error. ``resets_at``: when the plan's limit resets (Unix seconds), if known."""
+    too_old | model_unsupported | cli_error. ``resets_at``: when the plan's limit resets (Unix seconds), if known."""
 
     def __init__(self, message: str, reason: str = "cli_error", resets_at: float | None = None):
         super().__init__(message)
@@ -553,12 +553,17 @@ class CliDirector(PromptDirector):
         return run_cli(args, data, clean_env(args[0], spec=self.spec), self.timeout, self.cancel_event, watch,
                        spec=self.spec)
 
+    @property
+    def stats_model(self) -> str:
+        """The name the measured tokens are kept under (Settings.director_stat)."""
+        return self.model
+
     def estimate_call(self, action: str, content: list, effort: str | None = None) -> dict:
         """Tokens for this call (no money: it is covered by the plan)."""
         eff = FIXED_EFFORT.get(action, effort or self.effort)
         chars = sum(len(b.get("text", "")) for b in content if b.get("type") == "text")
         images = sum(b.get("type") == "image" for b in content)
-        measured = self.stats(self.model, action, eff) if self.stats else None
+        measured = self.stats(self.stats_model, action, eff) if self.stats else None
         inp, out, basis = estimate_tokens(action, eff, images, text_chars=chars, measured=measured)
         return {"action": action, "input_tokens": inp, "output_tokens": out, "basis": basis, "cost_usd": None}
 

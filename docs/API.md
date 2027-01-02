@@ -76,9 +76,11 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
   "last_error": {"action": "image_prompts", "message": "…", "at": "…",
                  "image_id": "… (video_prompts of a clip round: the image it was for)",
                  "round_id": "…", "candidate_id": "… (refine: the image or clip the change was for)",
-                 "reason": "budget | plan_limit | not_signed_in | not_installed | offline | timeout | bad_answer | busy | too_old | cli_error",
+                 "reason": "budget | plan_limit | not_signed_in | not_installed | offline | timeout | bad_answer | busy | too_old | model_unsupported | cli_error",
                  // budget: the monthly budget stopped the call before it was sent (API director only);
-                 // the others come from the Claude CLI director (see "The director through the Claude CLI")
+                 // the others come from the CLI directors (see "The director through the Claude CLI" and
+                 // "ChatGPT as the director through the Codex CLI"); busy / timeout / offline also from the API director
+                 "provider": "claude_cli | codex_cli | claude",   // which director failed
                  "resets_at": 1798902000} | null,   // plan_limit: when the Claude plan's limit resets (Unix s), if known
   "pending": [PendingItem],         // director work waiting its turn (clip rounds, change requests)
   "clip_rounds": [ClipRound],       // example-clip rounds from approved images, oldest first
@@ -88,7 +90,10 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
   "build": Build | null,            // making the rest of the video from the approved theme (below); null until started
   "activity": [{"at": "…", "text": "Queued 5 images across 5 models."}],   // newest last, max 200
   "director_usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "calls": 0,
-                     "unpriced_calls": 0},   // calls on a model with no known price: counted, never priced
+                     "unpriced_calls": 0,    // calls on a model with no known price: counted, never priced
+                     "plan_calls": 0},       // calls on the person's Claude or ChatGPT plan (the CLI directors)
+  "director_provider": "claude_cli | codex_cli | null",   // the CLI director this video uses; with the setting
+                                    // auto it is kept (see "A video keeps its director"); POST …/director changes it
   "options": {"image_models": null, "video_models": null}
 }
 ```
@@ -318,15 +323,18 @@ director's monthly limit is reached, so it wasn't asked for this shot (nothing w
 are kept. Raise the monthly limit in Settings, or wait for next month, then press Resume."). No shot fails
 and nothing finished is lost. `plan.director` has the estimate and whether it fits the budget.
 
-**The Claude plan's limit** (the Claude CLI director): every shot needs two director calls, one after the
+**The plan's limit** (the Claude CLI or the Codex CLI director): every shot needs two director calls, one after the
 other (its image prompt, then its motion prompt). When the plan's usage limit is reached part way, the build
 is **paused** (`pause_reason: "plan_limit"`) with a plain message ("Paused at shot 4 of 10: your Claude
 plan's usage limit is reached, so the director couldn't write this shot. Finished shots are kept. Press
 Resume once the limit resets. (… it resets at 15:00 …)"). No shot fails and nothing finished is lost.
-The same happens when the CLI is signed out, missing, too old or can't reach Claude
-(`pause_reason: "not_signed_in" | "not_installed" | "too_old" | "offline"`): every shot would fail the
-same way, so the build waits for Resume instead. A call that times out or gives an answer that doesn't fit
-fails only that shot (retry it). `plan.director` says how many Claude calls the build makes.
+With ChatGPT the message names the ChatGPT plan. The same happens when the CLI is signed out, missing, too
+old, can't reach Claude or ChatGPT, their servers are busy (429, overloaded), a call takes longer than the
+time limit, or the chosen ChatGPT model isn't available to the account (`pause_reason: "not_signed_in" |
+"not_installed" | "too_old" | "offline" | "busy" | "timeout" | "model_unsupported"`): every shot would likely
+fail the same way, so the build waits for Resume instead of failing every shot in turn. A shot whose call
+times out twice in a row fails on its own (retry it later; an answer in between starts the count again), and
+an answer that doesn't fit fails only that shot. `plan.director` says how many Claude or ChatGPT calls the build makes.
 
 **The theme changes during the build** (an edit, a revision, another concept): the build pauses
 (`pause_reason: "theme"`) until the theme is approved again and Resume is pressed. Resume then follows the
@@ -347,7 +355,7 @@ with a message saying so; Resume joins again).
 ```jsonc
 // Build (GET /api/projects/<id> → build)
 {"id": "…", "status": "running | paused | joining | done | needs_retry | failed | cancelled",
- "pause_reason": "you | budget | plan_limit | not_signed_in | not_installed | too_old | offline | theme | null",
+ "pause_reason": "you | budget | plan_limit | not_signed_in | not_installed | too_old | offline | busy | timeout | model_unsupported | theme | null",
  "message": "… | null",   // plain words for the person
  "created_at": "…", "finished_at": "… | null",
  "theme_version": 3, "image_model": "juggernaut_xl", "video_model": "ltxv_2b_distilled",
@@ -503,10 +511,10 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 ### System
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/health?refresh=1` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: Director status (below), ffmpeg: bool, sips: bool, mock_mode: bool}`. The Claude CLI's status is cached (10 min when ready, 30 s when not); `refresh=1` checks again now. Checking uses none of the Claude plan. |
-| GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls` (all time), `director_budget` (Budget, below), `director_model_priced` (false: the studio has no price for `director_model`, so it can't estimate it or keep to a budget) and `director_plan_usage` (Claude CLI calls on your plan: `{calls, input_tokens, output_tokens, month, month_calls, month_input_tokens, month_output_tokens}`; never money). |
-| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude_cli`\|`claude`\|`offline`; see "Choosing the director"), `director_cli_model` (the Claude CLI director's model: `opus` (default), `sonnet`, `haiku`, `fable` or a full name such as `claude-sonnet-5`), `claude_cli_path` (the `claude` program; "" = find it; must exist), `director_cli_timeout_seconds` (30–1800, default 300), `director_model` (the API director's model, e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`, both Claude directors), `anthropic_api_key` (used only with `director_provider: "claude"`), `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `shot_denoise` (0.3–1.0, default 0.7: how much of the approved image each shot of the whole-video build redraws; 1.0 = from the words only), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
-| GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...]}` |
+| GET | `/api/health?refresh=1` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: Director status (below), ffmpeg: bool, sips: bool, mock_mode: bool}`. The Claude CLI's and the Codex CLI's status is cached (10 min when ready, 30 s when not); `refresh=1` checks again now. Checking uses none of either plan, and never holds up this call: while a check runs, the last known status comes back with `checking: true` (or `ready: false, checking: true` when none is known yet). |
+| GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls` (all time), `director_budget` (Budget, below), `director_model_priced` (false: the studio has no price for `director_model`, so it can't estimate it or keep to a budget) and `director_plan_usage` (CLI director calls on your plan, Claude and ChatGPT together: `{calls, input_tokens, output_tokens, month, month_calls, month_input_tokens, month_output_tokens, by_provider: {claude_cli: {…the same six…}, codex_cli: {…}}}`; never money). There is no OpenAI API key setting. |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude_cli`\|`codex_cli`\|`claude`\|`offline`; see "Choosing the director"), `director_cli_model` (the Claude CLI director's model: `opus` (default), `sonnet`, `haiku`, `fable` or a full name such as `claude-sonnet-5`), `claude_cli_path` (the `claude` program; "" = find it; must exist), `director_codex_model` (the ChatGPT director's model: "" (default) = the Codex CLI's own default, or a plain model name as `codex` lists them under `/model`), `director_codex_effort` ("" (default) = the model's default, or `minimal`\|`low`\|`medium`\|`high`\|`xhigh`), `codex_cli_path` (the `codex` program; "" = find it; must exist), `director_cli_timeout_seconds` (30–1800, default 300, both CLI directors), `director_model` (the API director's model, e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`, both Claude directors; ChatGPT has its own `director_codex_effort`), `anthropic_api_key` (used only with `director_provider: "claude"`), `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `shot_denoise` (0.3–1.0, default 0.7: how much of the approved image each shot of the whole-video build redraws; 1.0 = from the words only), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
+| GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...], director_providers: ["auto", "claude_cli", "codex_cli", "claude", "offline"], director_provider_labels: {auto: "Auto", claude_cli: "Claude (your Claude plan)", codex_cli: "ChatGPT (your ChatGPT plan)", claude: "Claude API (API key, billed per use)", offline: "Offline templates (free)"}, director_cli_models: [...], director_codex_efforts: ["", "minimal", …]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
 | GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
 | POST | `/api/queue/cancel` | `{project_id?}` cancels everything (or one project's work). |
@@ -589,21 +597,51 @@ See "Exploration round" above for the flow. The per-shot routes keep working alo
 ### Choosing the director
 | `director_provider` | Director | Paid how |
 | --- | --- | --- |
-| `auto` (default) | The Claude CLI when it is installed and signed in with a Claude plan, otherwise the offline templates | the plan, or free |
-| `claude_cli` | The Claude CLI (Claude Code) on this Mac | the Claude plan's usage limits; no API key |
-| `claude` | The Anthropic API with `anthropic_api_key` (or `ANTHROPIC_API_KEY`) | per use, in dollars, within `monthly_budget_usd` |
+| `auto` (default) | The Claude CLI when it is installed and signed in with a Claude plan; else the Codex CLI when it is signed in with ChatGPT; else the offline templates (Claude first when both are ready) | the person's plan, or free |
+| `claude_cli` | Claude through the Claude CLI (Claude Code) on this Mac | the Claude plan's usage limits; no API key |
+| `codex_cli` | ChatGPT through the Codex CLI on this Mac | the ChatGPT plan's usage limits; no API key |
+| `claude` | The Anthropic API with `anthropic_api_key` (or `ANTHROPIC_API_KEY`), an optional extra | per use, in dollars, within `monthly_budget_usd` |
 | `offline` | Free templates | free |
 
-The API key is used only when `claude` is chosen: `auto` never falls back to it. A failed Claude call
-(either kind) shows in the error notice (`last_error`) and is never quietly redone with the templates.
+Each person signs in with their own plan: the studio runs the `claude` or `codex` program on the Mac it runs
+on, with that person's own sign-in, and never reads, copies or stores a login.
+
+The API key is used only when `claude` is chosen: `auto` never falls back to it (with `auto` and a key set,
+the Director status has `api_key_unused: true` and the summary and start-up line say the key isn't used).
+There is no OpenAI API key or SDK. A failed director call (any kind) shows in the error notice
+(`last_error`, with `reason` and `provider`) and is never quietly redone with the templates or the other AI.
+
+**A video keeps its director.** With `auto`, the first answer a video gets records which CLI director it uses
+(`director_provider` on the project: `"claude_cli"`, `"codex_cli"` or `null` before any answer, or when the
+offline templates answered). Later calls for that video use it even when the other one is ready too, so a
+video never switches between Claude and ChatGPT part way by itself; if it stops working, its calls fail
+plainly (a build pauses). The person switches with the endpoint below, or by choosing a director other
+than `auto` in Settings (that wins for every video).
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/api/projects/<id>/director` | `{provider: "claude_cli" \| "codex_cli" \| "auto"}` Which director this video uses from now on, with the setting `auto` (`"auto"` or `null`: let auto choose again at the next call). Returns the project. 400 for anything else. |
 
 ```jsonc
 // Director status (GET /api/health → director)
-{"provider": "claude_cli | claude | offline",   // the director in use now
+{"provider": "claude_cli | codex_cli | claude | offline",   // the director in use now (for a new video)
  "setting": "auto",                              // director_provider
  "model": "opus", "effort": "high", "billing": "plan",   // claude_cli; the API director has priced instead
+                                                 // codex_cli: "model": "default" | the name, "model_setting": "",
+                                                 //   "effort": "default" | the level, "product": "ChatGPT"
  "ok": true, "error": "… (when not ok)",
  "summary": "Claude CLI on your Claude plan (opus, effort high): ready",   // the start-up line says the same
+                                                 // or "ChatGPT through the Codex CLI on your ChatGPT plan (model
+                                                 // default, effort default): ready"
+ "also_ready": ["codex_cli"],                    // auto: the other CLI is ready too (only when it is)
+ "api_key_unused": true,                         // auto with an Anthropic API key set: it isn't used (only then)
+ "codex_cli": {                                  // with setting auto or codex_cli (or refresh=1)
+   "installed": true, "path": "/opt/homebrew/bin/codex", "found_by": "PATH", "version": "0.180.0",
+   "signed_in": true,
+   "login": "chatgpt | api_key | other | none",  // only "chatgpt" is used; an API-key login is said ("a pay-per-use
+                                                 // OpenAI key") and refused
+   "plan": null, "ready": true, "checked_at": 1798900000, "checking": false,
+   "message": "Ready: the Codex CLI is signed in with your ChatGPT account."},
  "claude_cli": {                                 // with setting auto or claude_cli (or refresh=1)
    "installed": true, "path": "/Users/ben/.local/bin/claude", "found_by": "PATH | a usual install place | the claude_cli_path setting",
    "version": "2.1.281", "signed_in": true,
@@ -611,9 +649,10 @@ The API key is used only when `claude` is chosen: `auto` never falls back to it.
    "plan": "max", "ready": true, "checked_at": 1798900000,
    "message": "Ready: the Claude CLI is signed in with your Claude plan (max)."}}
 ```
-The studio keeps only these fields from `claude auth status`: never the account's email, organisation or
-any part of the login, which it never reads, copies or stores. Signing in is Anthropic's own flow: run
-`claude` in Terminal and sign in.
+The studio keeps only these fields from `claude auth status` and `codex login status`: never the account's
+email, organisation, the key hint an API-key login prints, or any part of the login, which it never reads,
+copies or stores. Signing in is Anthropic's or OpenAI's own flow: run `claude` in Terminal and sign in, or
+run `codex login` and choose Sign in with ChatGPT.
 
 ### The director through the Claude CLI
 `studio/cli_director.py`. Same methods, prompts, schemas and results as the API director. Each call runs
@@ -634,12 +673,50 @@ or the example clips, delete the video) and when the app closes.
 Errors, in plain words (`last_error.reason`): `not_installed`, `not_signed_in` ("Open Terminal, run claude
 and sign in…"), `plan_limit` (with `resets_at` and the time in the message when the CLI says it),
 `offline` (no internet connection), `timeout`, `bad_answer` (an answer that doesn't fit the form),
-`busy` (Claude's servers), `too_old` (run `claude update`), `cli_error`.
+`busy` (Claude's servers: 429, overloaded, a server error), `too_old` (run `claude update`), `cli_error`.
+A whole-video build pauses (finished shots kept, `pause_reason` = the reason) on `not_signed_in`,
+`not_installed`, `offline`, `too_old`, `busy`, `timeout`, `model_unsupported` and `plan_limit`, and carries
+on after Resume; a shot whose call times out twice in a row fails on its own (the other shots carry on).
+The API director's rate-limit, overloaded and timeout errors pause a build the same way (`busy`, `timeout`).
 
 **Money.** Claude CLI calls are covered by the plan: they never count against `monthly_budget_usd` and
 are never stopped by it (`budget.applies: false` in their estimates). Their calls and tokens are counted
 (`director_plan_usage`, and `director_usage.plan_calls` on the project). The CLI's `total_cost_usd` is
 only what a call would cost at API prices: it is never counted or shown as money spent.
+
+### ChatGPT as the director through the Codex CLI
+`studio/codex_director.py`. Same methods, prompts, schemas and results as the Claude directors, and the
+same process handling (time limit `director_cli_timeout_seconds`, cancelling, stopped when the app closes,
+an empty temporary folder). Each call runs the installed `codex` once: `codex exec --json --ephemeral
+--ignore-user-config --ignore-rules --skip-git-repo-check --sandbox read-only --web-search disabled
+--output-schema <schema file> --output-last-message <answer file> [--model <director_codex_model>]
+[--effort <level>] [--image <picture> …] --color never -`. The request goes on stdin (`-`): the director's
+instructions first, then the same text as the API call, with "[Picture 2 of 5 is attached here]" where
+each picture belongs; the pictures are files in a private temporary folder, removed afterwards. Nothing
+from the brief is on the command line or passes through a shell. The answer is the answer file (or the
+last `agent_message` of the `--json` stream), checked against the schema. If Codex starts a command, a
+tool, a web search or a file change instead of answering, the studio stops it at once (`bad_answer`).
+
+Never an API key: the environment gets the same short allow-list as the Claude CLI (no `OPENAI_API_KEY`,
+`CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `OPENAI_*`, nothing ending in `_API_KEY` or `_TOKEN`; `CODEX_HOME` is
+kept so the CLI finds its own login), and `config.toml` (other providers, MCP servers, profiles) isn't
+loaded. Before every call `codex login status` must say "Logged in using ChatGPT"; an API-key login (or
+any other kind) is refused with a plain message (`not_signed_in`) and nothing is sent.
+
+Model: no model name is fixed. With `director_codex_model` empty the CLI's own default is used (checked
+working with a ChatGPT account, codex-cli 0.180.0). A model the account doesn't have ("… is not supported
+when using Codex with a ChatGPT account") gives `reason: "model_unsupported"` and a message saying to clear
+the setting (to use the default) or pick a model `codex` lists under `/model`.
+
+Errors (`last_error.reason`, `last_error.provider: "codex_cli"`): `not_installed`, `not_signed_in` ("run
+codex login and choose Sign in with ChatGPT"; also a pay-per-use login), `plan_limit` (the message says
+when to try again when the CLI does), `busy` (429, high demand, a server error), `offline`, `timeout`,
+`model_unsupported`, `too_old` (update the Codex CLI), `bad_answer`, `cli_error`. A build pauses on them as
+for the Claude CLI (the plan-limit message names the ChatGPT plan).
+
+**Money.** Covered by the ChatGPT plan: never counted against `monthly_budget_usd`, never stopped by it.
+Calls and tokens are counted (`director_plan_usage.by_provider.codex_cli`, `director_usage.plan_calls`);
+estimates say e.g. "6 ChatGPT calls through the Codex CLI on your ChatGPT plan (about 70,000 tokens)".
 
 ### Director cost: estimate before starting, and the monthly limit
 Show the estimate before a round or a whole video starts, and the budget next to it (tasks 09 and 10
@@ -653,8 +730,8 @@ put them on screen). Estimates change nothing and send nothing.
 
 ```jsonc
 // Estimate
-{"step": "images", "provider": "claude | claude_cli | offline", "model": "claude-opus-5 | opus | null", "effort": "high | null",
- "plan": false,                  // true (claude_cli): calls and tokens on your Claude plan, cost_usd 0.0, no money;
+{"step": "images", "provider": "claude | claude_cli | codex_cli | offline", "model": "claude-opus-5 | opus | default | null", "effort": "high | null",
+ "plan": false,                  // true (claude_cli, codex_cli): calls and tokens on your Claude or ChatGPT plan, cost_usd 0.0, no money;
                                  // message e.g. "18 Claude calls through the Claude CLI on your Claude plan (about
                                  // 90,000 tokens). They use your plan's usage limits, not money, so the monthly
                                  // budget doesn't apply." Each call's cost_usd is null.

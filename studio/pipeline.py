@@ -22,9 +22,10 @@ from pathlib import Path
 
 from . import local_comfy, media, workflows
 from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
-from . import cli_director
-from .director import (DIRECTOR_MAX_TOKENS, FIXED_EFFORT, BudgetError, DirectorError, OfflineDirector, call_cost, estimate_tokens,
-                       fill_look, make_director, model_price, needs_look, normalise_prompts)
+from . import cli_director, codex_director
+from .director import (CLI_PROVIDERS, DIRECTOR_MAX_TOKENS, FIXED_EFFORT, BudgetError, DirectorError, OfflineDirector,
+                       call_cost, estimate_tokens, fill_look, make_director, model_price, needs_look,
+                       normalise_prompts)
 from .models import ModelRegistry
 from .projects import (ACTIVE, END_CARD_SECONDS, LOOK_FIELDS, end_card_choice, THEME_EDITABLE, ProjectError, ProjectStore, apply_look,
                        clean_brief, find_candidate, hero_clips_approved, hero_shot, is_rejected, new_candidate, new_id, new_shot,
@@ -32,6 +33,9 @@ from .projects import (ACTIVE, END_CARD_SECONDS, LOOK_FIELDS, end_card_choice, T
 from .build import BuildMixin
 from .references import ReferenceStore
 from .settings import Settings
+
+PROVIDER_LABELS = {"claude_cli": "the Claude CLI", "codex_cli": "ChatGPT (the Codex CLI)", "claude": "the Claude API",
+                   "offline": "the offline templates", "auto": "auto"}
 
 MOTION_BUCKETS = {"low": 60, "medium": 127, "high": 200}
 # Other takes of the same clip when a video model is used more than once for an image (e.g. only
@@ -126,12 +130,18 @@ class Studio(BuildMixin):
             return MockComfy()
         return ComfyClient(self.settings.get("comfy_url"))
 
-    def director(self, wait: bool = False):
-        """The director to use now. ``wait``: for a real call (see ``make_director``)."""
+    def director(self, pid: str | None = None, wait: bool = False):
+        """The director to use now, for the video ``pid`` when given: with the setting "auto", a video
+        keeps the CLI director it already uses (``director_provider``; see ``make_director``).
+        ``wait``: for a real call (see ``make_director``)."""
+        pinned = None
+        if pid is not None and self._director_override is None:
+            p = self.projects.get(pid)
+            pinned = (p or {}).get("director_provider")
         d = self._director_override if self._director_override is not None else \
-            make_director(self.settings.all(), wait=wait)
+            make_director(self.settings.all(), wait=wait, pinned=pinned)
         # Paid calls are checked against the monthly budget before they are sent, and counted after.
-        # Calls on the Claude plan (the Claude CLI) are never held against the budget.
+        # Calls on the person's plan (the Claude CLI, the Codex CLI) are never held against the budget.
         if hasattr(d, "budget"):
             d.budget = None if getattr(d, "plan_based", False) else self.settings
             d.stats = self.settings.director_stat
@@ -185,32 +195,67 @@ class Studio(BuildMixin):
         checking uses none of the plan, and page loads don't start a process every time."""
         return cli_director.cli_status(self.settings.get("claude_cli_path") or "", refresh=refresh)
 
+    def codex_status(self, refresh: bool = False) -> dict:
+        """Is the Codex CLI installed and signed in with a ChatGPT account? Cached the same way."""
+        return codex_director.codex_status(self.settings.get("codex_cli_path") or "", refresh=refresh)
+
+    def set_project_director(self, pid: str, provider) -> dict:
+        """The person chooses which director this video uses from now on, with the setting "auto":
+        ``claude_cli`` or ``codex_cli``, or None to let "auto" choose again at the next call. (A
+        video otherwise keeps the one it started with.) An explicit setting other than auto wins."""
+        if provider in ("", "auto"):
+            provider = None
+        if provider is not None and provider not in CLI_PROVIDERS:
+            raise ProjectError("provider must be claude_cli, codex_cli or auto.")
+
+        def fn(p):
+            old = p.get("director_provider")
+            p["director_provider"] = provider
+            if old != provider:
+                self.projects.log(p, "This video's director is now " + (
+                    PROVIDER_LABELS[provider] if provider else "chosen again by auto at the next step") + ".")
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
     def director_status(self, refresh: bool = False) -> dict:
-        """Which director is in use and whether it can work, for /api/health and the start-up line."""
+        """Which director is in use and whether it can work, for /api/health and the start-up line.
+        ``claude_cli`` / ``codex_cli``: each CLI's status (cached; ``refresh`` checks again now)."""
         provider = self.settings.get("director_provider", "auto")
-        cli = None
-        if self._director_override is None and (provider in ("auto", "claude_cli") or refresh):
-            cli = self.cli_status(refresh)
+        statuses = {}
+        if self._director_override is None:
+            if provider in ("auto", "claude_cli") or refresh:
+                statuses["claude_cli"] = self.cli_status(refresh)
+            if provider in ("auto", "codex_cli") or refresh:
+                statuses["codex_cli"] = self.codex_status(refresh)
         try:
             d = self.director()
             out = {**d.info(), "ok": True, "setting": provider}
         except DirectorError as e:
             out = {"provider": provider, "ok": False, "error": str(e), "setting": provider}
-        if cli is not None:
-            out["claude_cli"] = cli
-            if out.get("provider") == "claude_cli" and not cli["ready"]:
-                out.update(ok=False, error=cli["message"])
+        out.update(statuses)
         name = out.get("provider")
+        st = statuses.get(name)
+        if st is not None and not st["ready"]:
+            out.update(ok=False, error=st["message"])
         if name == "claude_cli":
             out["summary"] = (f"Claude CLI on your Claude plan ({out.get('model')}, effort {out.get('effort')}): "
-                              + ("ready" if out["ok"] else "not ready. " + (cli or {}).get("message", out.get("error", ""))))
+                              + ("ready" if out["ok"] else "not ready. " + (st or {}).get("message", out.get("error", ""))))
+        elif name == "codex_cli":
+            out["summary"] = (f"ChatGPT through the Codex CLI on your ChatGPT plan (model {out.get('model')}, effort "
+                              f"{out.get('effort')}): "
+                              + ("ready" if out["ok"] else "not ready. " + (st or {}).get("message", out.get("error", ""))))
         elif name == "claude":
             out["summary"] = f"Claude API with your API key ({out.get('model')}), billed per use"
         elif name == "offline":
+            why = [f"{PROVIDER_LABELS[k]} isn't ready: {v['message']}" for k, v in statuses.items() if not v["ready"]]
             out["summary"] = "the free offline templates" + (
-                f" (the Claude CLI isn't ready: {cli['message']})" if cli and not cli["ready"] and provider == "auto" else "")
+                " (" + "; ".join(why) + ")" if why and provider == "auto" else "")
         else:
             out["summary"] = str(name)
+        if provider == "auto" and name in CLI_PROVIDERS:
+            other = [k for k in CLI_PROVIDERS if k != name and (statuses.get(k) or {}).get("ready")]
+            if other:
+                out["also_ready"] = other
         if provider == "auto" and (self.settings.get("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY")):
             # "auto" never uses an API key; say so, so nobody thinks the key is being used (or charged).
             out["api_key_unused"] = True
@@ -537,9 +582,9 @@ class Studio(BuildMixin):
             du["cost_usd"] = round(du["cost_usd"] + u["cost_usd"], 5)
         du["calls"] += 1
         if u.get("plan"):
-            # On the Claude plan (the Claude CLI): counted as calls and tokens, never as spend.
+            # On the person's plan (the Claude CLI, the Codex CLI): counted as calls and tokens, never as spend.
             du["plan_calls"] = du.get("plan_calls", 0) + 1
-            self.settings.record_plan_call(u)
+            self.settings.record_plan_call(u, getattr(director, "name", "claude_cli"))
         # The month's spend (Settings) is counted by the director itself (budget.settle); a director
         # without the budget hook (tests, other providers) is counted here.
         elif getattr(director, "budget", None) is None:
@@ -569,7 +614,7 @@ class Studio(BuildMixin):
         def run():
             director = None
             try:
-                director = self.director(wait=True)
+                director = self.director(pid, wait=True)
                 if hasattr(director, "cancel_event"):
                     director.cancel_event = stop          # a CLI director stops its process when this is set
                 self._director_live[pid] = {"event": stop, "action": action, "pending_id": pending_id,
@@ -580,6 +625,10 @@ class Studio(BuildMixin):
                 def finish(p):
                     p["busy"] = None
                     self._record_usage(p, director)
+                    name = getattr(director, "name", None)
+                    if name in CLI_PROVIDERS and p.get("director_provider") != name:
+                        # The video now uses this CLI director: "auto" keeps it (see make_director).
+                        p["director_provider"] = name
                     drop_pending(p)
                     done(p, result)
                 self.projects.mutate(pid, finish)
@@ -606,10 +655,12 @@ class Studio(BuildMixin):
                     p["last_error"] = {"action": action, "message": str(e), "at": now(), **(error_extra or {})}
                     if reason:
                         # budget: stopped before sending, nothing was charged; plan_limit, not_signed_in,
-                        # not_installed, offline, timeout, bad_answer...: from the Claude CLI director.
+                        # not_installed, offline, busy, timeout, bad_answer...: from a CLI director.
                         p["last_error"]["reason"] = reason
                     if getattr(e, "resets_at", None):
                         p["last_error"]["resets_at"] = e.resets_at
+                    if getattr(director, "name", None):
+                        p["last_error"]["provider"] = director.name      # which director failed
                     if on_error:
                         on_error(p, str(e))
                     self.projects.log(p, f"Director error ({action}): {e}")
@@ -1905,11 +1956,11 @@ class Studio(BuildMixin):
             if p is None:
                 raise KeyError(pid)
         try:
-            d = self.director()
+            d = self.director(pid)
         except DirectorError:
             d = OfflineDirector()
         claude = not isinstance(d, OfflineDirector) and getattr(d, "name", "") != "offline"
-        # On the Claude plan (the Claude CLI): calls and tokens, no money, and the budget doesn't apply.
+        # On the person's plan (a CLI director): calls and tokens, no money, and the budget doesn't apply.
         plan = claude and bool(getattr(d, "plan_based", False))
         paid = claude and not plan
         model = getattr(d, "model", None) or self.settings.get("director_model")
@@ -2017,9 +2068,11 @@ class Studio(BuildMixin):
                 x["cost_usd"] = None
             budget["fits"] = True
             budget["applies"] = False
-            message = (f"{n_calls} Claude call{'s' if n_calls != 1 else ''} through the Claude CLI on your Claude plan "
-                       f"(about {total_in + total_out:,} tokens). They use your plan's usage limits, not money, so "
-                       f"the monthly budget doesn't apply." if n_calls else "No Claude calls are needed for this.")
+            spec = getattr(d, "spec", None) or cli_director.CLAUDE
+            message = (f"{n_calls} {spec.product} call{'s' if n_calls != 1 else ''} through {spec.cli} on your "
+                       f"{spec.product} plan (about {total_in + total_out:,} tokens). They use your plan's usage limits, "
+                       f"not money, so the monthly budget doesn't apply." if n_calls else
+                       f"No {spec.product} calls are needed for this.")
         elif not paid:
             message = "The offline director is free: this costs nothing."
         elif not priced:
@@ -2358,7 +2411,7 @@ class Studio(BuildMixin):
         if s.get(f"{c['kind']}_review") or p.get("busy"):
             return
         try:
-            d = self.director()
+            d = self.director(pid)
         except DirectorError:
             return
         if isinstance(d, OfflineDirector):
