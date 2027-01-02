@@ -487,14 +487,16 @@ class ExportMusicTests(unittest.TestCase):
     def test_short_music_never_cuts_the_video(self):
         cmd = self.ffmpeg_cmd(music=True)
         graph = cmd[cmd.index("-filter_complex") + 1]
-        self.assertIn("apad[outa]", graph, "music is padded with silence to the video's length")
-        self.assertIn("-shortest", cmd)
+        self.assertIn("apad=whole_dur=6.000,atrim=duration=6.000[outa]", graph,
+                      "music is padded with silence and trimmed to the video's length")
+        self.assertNotIn("-shortest", cmd, "the music never decides the length")
+        self.assertEqual(cmd[cmd.index("-t") + 1], "6.000")
         self.assertIn("[outa]", cmd)
         self.assertIn("tpad=stop_mode=clone:stop_duration=3.000,trim=duration=3.000", graph)
 
     def test_no_music_no_audio(self):
         cmd = self.ffmpeg_cmd(music=False)
-        self.assertNotIn("-shortest", cmd)
+        self.assertNotIn("[outa]", cmd)
 
     @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg is not installed")
     def test_real_export_with_short_music_is_as_long_as_the_video(self):
@@ -510,6 +512,11 @@ class ExportMusicTests(unittest.TestCase):
             out = Path(tmp, "o.mp4")
             media.export_ad(clips, out, 320, 180, None, song, shot_seconds=3.0)
             self.assertAlmostEqual(media.duration_seconds(out), 12.0, delta=0.3)
+            long_song = Path(tmp, "long.m4a")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
+                            "-c:a", "aac", str(long_song)], check=True, timeout=60)
+            media.export_ad(clips, out, 320, 180, None, long_song, shot_seconds=3.0)
+            self.assertAlmostEqual(media.duration_seconds(out), 12.0, delta=0.3, msg="long music is cut")
 
 
 class ReviewFixTests(Base):

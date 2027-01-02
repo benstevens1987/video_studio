@@ -238,16 +238,37 @@ def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_ca
     maps = ["-map", "[outv]"]
     if music and music.exists():
         cmd += ["-i", str(music)]
-        # apad: silence after the music ends, so the audio is never the shorter stream and
-        # -shortest ends the file with the video (it used to end it with the music).
-        filters.append(f"[{len(labels)}:a]apad[outa]")
-        maps += ["-map", "[outa]", "-c:a", "aac", "-shortest"]
+        # The video sets the length (the old export ended the file with the music). The music is
+        # padded with silence and trimmed to exactly the video's length. ``apad`` + ``-shortest``
+        # would be simpler but never finishes in a filter graph, so the length is worked out here.
+        total = _video_length(clips, shot_seconds, 2.5 if end_card else 0.0)
+        if total:
+            t = f"{total:.3f}"
+            filters.append(f"[{len(labels)}:a]apad=whole_dur={t},atrim=duration={t}[outa]")
+        else:   # a clip's length can't be read: keep the music as it is and never cut the video
+            filters.append(f"[{len(labels)}:a]anull[outa]")
+        maps += ["-map", "[outa]", "-c:a", "aac"]
+        if total:
+            maps += ["-t", f"{total:.3f}"]
     cmd += ["-filter_complex", ";".join(filters), *maps, "-c:v", "libx264", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", str(out_path)]
     r = subprocess.run(cmd, capture_output=True, timeout=600)
     if r.returncode != 0:
         raise RuntimeError("ffmpeg failed: " + r.stderr.decode(errors="replace")[-800:])
     return out_path
+
+
+def _video_length(clips: list[Path], shot_seconds: float | None, extra: float) -> float | None:
+    """Length of the joined video in seconds, or None when a clip's length can't be read."""
+    if shot_seconds:
+        return len(clips) * float(shot_seconds) + extra
+    total = 0.0
+    for clip in clips:
+        d = duration_seconds(clip)
+        if not d:
+            return None
+        total += d
+    return total + extra
 
 
 def duration_seconds(path: Path) -> float | None:
