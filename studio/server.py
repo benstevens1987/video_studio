@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .comfy import ComfyError
 from .cli_director import CLI_MODELS
+from .codex_director import CODEX_EFFORTS
 from .director import DirectorError
 from .jobs import JobStore
 from .pipeline import Studio
@@ -234,7 +235,8 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         # -- studio: system ----------------------------------------------------
         @route("GET", r"/api/health")
         def health(self):
-            # ?refresh=1 checks the Claude CLI again now; otherwise its status is cached (cli_director).
+            # ?refresh=1 checks the Claude CLI and the Codex CLI again now; otherwise their status is cached
+            # (cli_director) and a check that is running never holds this up.
             self._json(200, self._need_studio().health(refresh=self._query().get("refresh") in ("1", "true")))
 
         @route("GET", r"/api/settings")
@@ -254,8 +256,13 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
                              "video_types": [{"id": k, "label": v} for k, v in VIDEO_TYPES.items()],
                              "reference_roles": list(ROLES) + ["logo"], "aspect_ratios": ["16:9", "9:16", "1:1", "4:5"],
                              "director_efforts": ["low", "medium", "high", "xhigh", "max"],
-                             "director_providers": ["auto", "claude_cli", "claude", "offline"],
-                             "director_cli_models": list(CLI_MODELS)})
+                             "director_providers": ["auto", "claude_cli", "codex_cli", "claude", "offline"],
+                             "director_provider_labels": {"auto": "Auto", "claude_cli": "Claude (your Claude plan)",
+                                                          "codex_cli": "ChatGPT (your ChatGPT plan)",
+                                                          "claude": "Claude API (API key, billed per use)",
+                                                          "offline": "Offline templates (free)"},
+                             "director_cli_models": list(CLI_MODELS),
+                             "director_codex_efforts": [""] + list(CODEX_EFFORTS)})
 
         @route("GET", r"/api/models")
         def models(self):
@@ -457,6 +464,12 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
                 raise ProjectError("brief must be an object.")
             self._json(200, self._need_studio().director_estimate(None, body))
 
+        @route("POST", rf"/api/projects/{ID}/director")
+        def project_director(self, pid):
+            # {"provider": "claude_cli" | "codex_cli" | "auto"}: which director this video uses from now on.
+            body = self._json_body() or {}
+            self._json(200, self._need_studio().set_project_director(pid, body.get("provider")))
+
         @route("GET", r"/api/director/budget")
         def director_budget(self):
             self._json(200, self._need_studio().settings.budget_state())
@@ -603,10 +616,11 @@ def main() -> None:
     print(f"  ComfyUI:  {'demo mode' if h['mock_mode'] else ('connected' if h['comfyui']['ok'] else 'not reachable')}"
           f" ({h['comfyui'].get('url')})")
     print(f"  Director: {h['director'].get('summary') or h['director'].get('provider')}", flush=True)
-    cli = h["director"].get("claude_cli")
-    if cli and h["director"].get("provider") != "claude_cli" and cli.get("message") \
-            and cli["message"] not in (h["director"].get("summary") or ""):
-        print(f"  Claude CLI: {cli.get('message')}", flush=True)
+    for key, label in (("claude_cli", "Claude CLI"), ("codex_cli", "Codex CLI")):
+        cli = h["director"].get(key)
+        if cli and h["director"].get("provider") != key and cli.get("message") \
+                and cli["message"] not in (h["director"].get("summary") or ""):
+            print(f"  {label}: {cli.get('message')}", flush=True)
 
     def closing(*_):
         raise KeyboardInterrupt

@@ -12,8 +12,9 @@ With ComfyUI running, it:
 
 It runs in its own folder (data/real_test/) so it never touches your projects or queue, but it
 reads your ComfyUI address and folders from data/settings.json. The director is the free
-offline one unless you add --director (which uses your Claude settings: the Claude CLI on your
-Claude plan, or the API key if you chose that, a few cents).
+offline one unless you add --director (which uses your director settings: Claude through the Claude
+CLI on your Claude plan, ChatGPT through the Codex CLI on your ChatGPT plan, or the API key if you
+chose that, a few cents).
 
 Options: --image-model ID / --video-model ID to choose, --seconds 3, --comfy-url URL,
 --comfy-dir PATH, --models-dir PATH (paths may contain spaces: quote them).
@@ -40,7 +41,8 @@ from studio.settings import Settings  # noqa: E402
 # Settings used from data/settings.json for this run (never saved into data/real_test/). The API key
 # is deliberately not in this list: with --director the director is made from your main settings.
 CARRY_OVER = ("comfy_url", "comfy_dir", "models_dir", "file_overrides", "director_provider", "director_model",
-              "director_effort", "director_cli_model", "claude_cli_path", "director_cli_timeout_seconds")
+              "director_effort", "director_cli_model", "claude_cli_path", "director_cli_timeout_seconds",
+              "director_codex_model", "director_codex_effort", "codex_cli_path")
 PROMPT = ("A ceramic coffee cup on a wooden table by a sunny window, steam rising, soft morning light, "
           "shallow depth of field")
 MOTION = "Slow push-in towards the cup, steam drifting upwards, gentle light flicker"
@@ -164,7 +166,7 @@ def main(argv=None) -> int:
     ap.add_argument("--comfy-url")
     ap.add_argument("--comfy-dir")
     ap.add_argument("--models-dir")
-    ap.add_argument("--director", action="store_true", help="use your Claude director instead of the free offline one")
+    ap.add_argument("--director", action="store_true", help="use your director (Claude or ChatGPT) instead of the free offline one")
     ap.add_argument("--timeout", type=float, default=45 * 60, help="per step, in seconds (default 45 min)")
     ap.add_argument("--data-dir", default=str(REPO / "data"), help="where your studio settings are (default ./data)")
     args = ap.parse_args(argv)
@@ -184,9 +186,9 @@ def main(argv=None) -> int:
 
     if args.director:
         try:  # from your main settings, so the API key is never copied into data/real_test/
-            director = make_director(Settings(main_data).all())
+            director = make_director(Settings(main_data).all(), wait=True)
         except DirectorError as e:
-            print(f"Couldn't use the Claude director: {e}")
+            print(f"Couldn't use the director: {e}")
             return 2
     else:
         director = OfflineDirector()

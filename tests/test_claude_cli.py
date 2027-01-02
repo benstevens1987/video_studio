@@ -241,7 +241,7 @@ class ErrorTests(CliBase):
     def test_a_pay_per_use_key_is_stopped_before_anything_is_asked(self):
         e = self.err("api_key", api_key_source="ANTHROPIC_API_KEY")
         self.assertEqual(e.reason, "not_signed_in")
-        self.assertIn("stopped it before it asked anything", str(e))
+        self.assertIn("stopped it as soon as it said so", str(e))
         self.assert_gone(self.fake.last()["pid"])
 
     def test_messages_dont_trip_the_apps_api_key_wording(self):
@@ -371,7 +371,7 @@ class FindTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != cli.ENV_PATH}
         env["PATH"] = "/nonexistent"
         with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(cli, "USUAL_PLACES", ("~/.nvm/versions/node/*/bin/claude",)):
+                mock.patch.object(cli.CLAUDE, "usual_places", ("~/.nvm/versions/node/*/bin/claude",)):
             self.assertEqual(cli.find_cli("", home=self.home.name)[0], str(nvm / "claude"))
 
     def test_the_setting_wins_and_a_wrong_one_says_so(self):

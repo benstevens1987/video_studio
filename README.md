@@ -4,7 +4,8 @@ A local video studio for your Mac. You describe a video in plain words (an adver
 film, a music video, an explainer, a documentary piece, a social clip...) and it plans it and
 makes professional-looking **stills and short video shots**, keeping costs down:
 
-- **A frontier AI (Claude) is the creative director.** It reads your brief and references,
+- **A frontier AI (Claude or ChatGPT, whichever you have) is the creative director.** Sign in with your own
+  Claude or ChatGPT plan and no API key is needed. It reads your brief and references,
   pitches concepts with shot lists, writes a tailored prompt for every model, reviews the
   results with vision, writes motion direction and (for adverts) ad copy, all worded
   for the kind of video you asked for. A 15 s video is a handful of small API calls (typically **$0.20–0.60** with Claude Opus 5, less with Sonnet).
@@ -257,14 +258,27 @@ it is cut at the end. Joining needs ffmpeg (`brew install ffmpeg`).
 
 | Setting | Director | Paid how |
 | --- | --- | --- |
-| `auto` (default) | The Claude CLI when it is installed and signed in with a Claude plan, otherwise the offline templates | Your Claude plan, or free |
-| `claude_cli` | The Claude CLI (Claude Code) on this Mac | Your Claude plan's usage limits, no API key |
-| `claude` | The Anthropic API with the key in Settings (`anthropic_api_key` or `ANTHROPIC_API_KEY`) | Per use, in dollars |
+| `auto` (default) | The Claude CLI when it is installed and signed in with a Claude plan; else ChatGPT through the Codex CLI when it is signed in with ChatGPT; else the offline templates. Claude first when both are ready | Your Claude or ChatGPT plan, or free |
+| `claude_cli` | Claude through the Claude CLI (Claude Code) on this Mac | Your Claude plan's usage limits, no API key |
+| `codex_cli` | ChatGPT through the Codex CLI on this Mac | Your ChatGPT plan's usage limits, no API key |
+| `claude` | The Anthropic API with the key in Settings (`anthropic_api_key` or `ANTHROPIC_API_KEY`), an optional extra | Per use, in dollars |
 | `offline` | Free template prompts | Free |
 
-The API key is used **only** when you choose `claude`: `auto` never falls back to it. And when Claude was
-chosen (or `auto` found the CLI ready), a failed call shows in the error notice and is never quietly redone
-with the templates.
+**Each person signs in with their own plan.** The studio runs the Claude or Codex program installed on the
+Mac it runs on, signed in with that person's own Claude or ChatGPT account; it never shares, reads, copies
+or stores anyone's sign-in. Someone else using the app on their own Mac signs in with their own plan.
+
+The API key is used **only** when you choose `claude`: `auto` never falls back to it (with `auto` and a key
+set, the start-up line and `/api/health` say the key isn't used). There is no OpenAI API key setting at all.
+When a director was chosen (or `auto` found a CLI ready), a failed call shows in the error notice and is
+never quietly redone with the templates or with the other AI.
+
+**A video keeps its director.** With `auto`, a video's first answer records which CLI director it uses
+(`director_provider` on the project: `claude_cli` or `codex_cli`) and later calls for that video keep it:
+it never switches from Claude to ChatGPT (or back) part way by itself. If that one stops working (signed
+out, its plan's limit reached), its calls fail with a plain message and a whole-video build pauses. To
+switch, choose the other one for that video (`POST /api/projects/<id>/director {"provider": "codex_cli"}`,
+or `"auto"` to let auto choose again) or pick a director other than `auto` in Settings.
 
 ### Claude through the Claude CLI (no API key)
 
@@ -300,6 +314,51 @@ project), and the estimate (`…/director/estimate`, `…/build/plan`) says how 
 and that they use your plan's usage limits. The CLI reports what a call *would* cost at API prices; that is
 only an estimate and is never shown as money spent.
 
+### ChatGPT through the Codex CLI (no API key)
+
+1. Install OpenAI's Codex CLI (`brew install codex`, or `npm install -g @openai/codex`), open Terminal, run
+   `codex login` and choose **Sign in with ChatGPT** (with a ChatGPT plan that includes Codex). That
+   sign-in is OpenAI's own; the studio never reads, copies or stores it (`~/.codex/auth.json`).
+2. Start the studio. The start-up line and `GET /api/health` say which director is in use and whether each CLI
+   is ready, e.g. `Director: ChatGPT through the Codex CLI on your ChatGPT plan (model default, effort default): ready`.
+   `codex login status` tells you the same in Terminal.
+
+Settings: `director_codex_model` (empty by default: **the CLI's own default model**; no model name is
+fixed, because an account may not have it), `director_codex_effort` (empty = the model's default, or
+`minimal`, `low`, `medium`, `high`, `xhigh`), `codex_cli_path` (the `codex` program, when it isn't on PATH or
+in a usual place such as `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, npm/bun/volta/nvm/cargo
+folders) and `director_cli_timeout_seconds` (300, shared with the Claude CLI). If you pick a model your
+account can't use (for example `gpt-5.6-sol` fails at once with "not supported when using Codex with a ChatGPT
+account"), the studio says so and tells you to clear the setting to use the default, or to pick a model
+`codex` lists under `/model`.
+
+How each call is kept small and safe (`studio/codex_director.py`, with the same process handling as the Claude
+CLI): the unmodified `codex exec` runs once per call with `--json --ephemeral --ignore-user-config
+--ignore-rules --skip-git-repo-check --sandbox read-only --web-search disabled`, the request on stdin (`-`)
+and never through a shell, the answer's schema as a file (`--output-schema`) and the answer written to a file
+(`-o`), pictures as files (`--image`, in a private temporary folder removed afterwards), in an empty
+temporary folder, with the same time limit. Your `config.toml` (MCP servers, profiles, other providers) and
+`.rules` files are not loaded, and no session is saved. Codex is an agent: the studio tells it not to run
+commands or use tools, and if it starts one anyway (or a web search, a file change), the studio stops it at
+once. It is stopped when the work is cancelled or the app closes, like the Claude CLI.
+
+**It never charges an API key by accident.** `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`,
+`OPENAI_*` and every other key or token are removed from its environment. Before every call the studio runs
+`codex login status` (local, uses none of your plan): if the CLI is signed in with an API key (or anything
+other than ChatGPT), the studio says so and doesn't use it. Run `codex logout`, then `codex login` and choose
+Sign in with ChatGPT.
+
+Plain messages when something is wrong: not installed, not signed in (run `codex login`), signed in with an
+API key, a model the account doesn't have, the plan's usage limit reached (with when to try again, when the
+CLI says), busy servers, no internet connection, too slow (stopped at the time limit), or an answer that
+doesn't fit the expected form. A whole-video build pauses (keeping finished shots) on all of these except
+an answer that doesn't fit; a shot that times out twice in a row fails on its own.
+
+**Money.** ChatGPT calls are covered by your plan, like Claude CLI calls: they never count against
+`monthly_budget_usd` and are never stopped by it. Their calls and tokens are counted
+(`director_plan_usage.by_provider.codex_cli` in Settings, and per project), and the estimate says how many
+ChatGPT calls a step needs.
+
 ### Claude through the API (per use)
 
 Default: `claude-opus-5` at `high` effort, with adaptive thinking, structured JSON outputs
@@ -333,11 +392,12 @@ python3 -m unittest -v
 
 The tests cover the workflow graphs for every model and aspect ratio, the full pipeline in
 demo mode (adverts and non-advert videos such as a 30 s short film), a fake ComfyUI server,
-a stubbed Anthropic client, a stand-in `claude` program for the Claude CLI director (every call, pictures,
-each error, the cleaned environment, cancelling, the budget left alone), finding an existing ComfyUI (several installs, spaces in paths, a shared
+a stubbed Anthropic client, a stand-in `claude` program for the Claude CLI director and a stand-in `codex`
+program for the ChatGPT director (every call, pictures, each error, the cleaned environment, the login check,
+cancelling, the budget left alone, choosing between Claude and ChatGPT), finding an existing ComfyUI (several installs, spaces in paths, a shared
 models folder), file-name matching, installed-only rounds, and `real_test.py` end to end against a fake
-ComfyUI. No GPU, API key or Claude sign-in is needed: the tests never run the real `claude`
-(`tests/__init__.py` sets `VIDEO_STUDIO_CLAUDE_CLI=none`).
+ComfyUI. No GPU, API key, Claude or ChatGPT sign-in is needed: the tests never run the real `claude` or
+`codex` (`tests/__init__.py` sets `VIDEO_STUDIO_CLAUDE_CLI=none` and `VIDEO_STUDIO_CODEX_CLI=none`).
 
 ## Code map
 
@@ -346,7 +406,8 @@ ComfyUI. No GPU, API key or Claude sign-in is needed: the tests never run the re
 | `studio/pipeline.py` | The orchestrator: director calls, GPU queue, candidate lifecycle, export |
 | `studio/build.py` | Making the rest of the video from the approved theme with one action (the whole-video build) |
 | `studio/director.py` | The shared prompts and JSON schemas (`PromptDirector`), the API director, the offline director |
-| `studio/cli_director.py` | The director through the Claude CLI on your Claude plan: finding it, the safe call, status, errors |
+| `studio/cli_director.py` | The director through the Claude CLI on your Claude plan, and the process handling shared by the CLI directors: finding the program, the safe call, status, errors |
+| `studio/codex_director.py` | ChatGPT as the director through the Codex CLI on your ChatGPT plan: the call, the login check, errors |
 | `studio/comfy.py` | ComfyUI HTTP/websocket client and the demo-mode backend |
 | `studio/workflows.py` | ComfyUI graph builders per model family |
 | `studio/models.py` | Model registry (files, URLs, settings, timings, other names files are saved under) |

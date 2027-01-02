@@ -649,6 +649,9 @@ class ProjectStore:
              "busy": None, "last_error": None, "activity": [], "pending": [], "clip_rounds": [],
              "theme": None, "theme_required": True,
              "director_usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "calls": 0},
+             # The CLI director this video uses (claude_cli | codex_cli), set by its first answer: with
+             # the setting "auto" it is kept, so a video never switches between Claude and ChatGPT part way.
+             "director_provider": None,
              "options": {"image_models": data.get("image_models"), "video_models": data.get("video_models")}}
         with self.lock:
             self._projects[p["id"]] = p
