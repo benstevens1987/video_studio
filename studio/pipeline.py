@@ -28,6 +28,7 @@ from .models import ModelRegistry
 from .projects import (ACTIVE, END_CARD_SECONDS, LOOK_FIELDS, THEME_EDITABLE, ProjectError, ProjectStore, apply_look,
                        clean_brief, find_candidate, hero_clips_approved, hero_shot, is_rejected, new_candidate, new_id, new_shot,
                        now, theme_approved, theme_status, wants_end_card)
+from .build import BuildMixin
 from .references import ReferenceStore
 from .settings import Settings
 
@@ -77,7 +78,7 @@ def missing_message(model: dict, missing: list[dict]) -> str:
             + " (or map a file you already have with the file_overrides setting).")
 
 
-class Studio:
+class Studio(BuildMixin):
     def __init__(self, data_dir, refs: ReferenceStore | None = None, backend=None, director=None,
                  start_worker: bool = True):
         self.data_dir = Path(data_dir)
@@ -107,6 +108,11 @@ class Studio:
             self._worker.start()
         # Director work that was waiting its turn (clip rounds, change requests) carries on.
         for pid in [pid for pid, p in list(self.projects._projects.items()) if p.get("pending")]:
+            self._advance(pid)
+        # A whole-video build that was running carries on where it was (build.py).
+        for pid in [pid for pid, p in list(self.projects._projects.items())
+                    if (p.get("build") or {}).get("status") == "running"]:
+            self._build_tick(pid)
             self._advance(pid)
 
     # -- plumbing ------------------------------------------------------------
@@ -142,11 +148,16 @@ class Studio:
                 for item in p.get("pending", []):
                     if item.get("running"):  # its director call was cut off: run it again
                         item["running"], changed = False, True
+                b = p.get("build") or {}
+                if b.get("status") == "joining":   # the join was cut off: join again
+                    b["status"], changed = "running", True
                 for s in p["shots"]:
                     for c in s["images"] + s["videos"]:
                         if c["status"] in ACTIVE:
                             c.update(status="queued", progress=0.0, stage="queued")
-                            self._queue.append((pid, c["id"]))
+                            # Work of a paused whole-video build waits for Resume (see build.py).
+                            if not (c.get("build_id") and c["build_id"] == b.get("id") and b.get("status") != "running"):
+                                self._queue.append((pid, c["id"]))
                             changed = True
                 if changed:
                     self.projects._save(p)
@@ -689,16 +700,22 @@ class Studio:
             s = self._shot(p, sid)
             if len(p["shots"]) == 1:
                 raise ProjectError("A project needs at least one shot.")
-            if s is hero_shot(p) and not self._theme_gate_open(p):
-                raise ProjectError("The first shot can't be deleted until the theme is approved: the theme is "
-                                   "agreed from its images and example clips.")
+            if s is hero_shot(p) and p.get("theme_required", True) and (
+                    s["images"] or s["videos"] or (p.get("theme") or {}).get("version")):
+                raise ProjectError("The first shot can't be deleted: the theme is agreed from its images and "
+                                   "example clips, and the rest of the video is made from them"
+                                   + (" (before and after the theme is approved)." if self._theme_gate_open(p) else "."))
             for c in s["images"] + s["videos"]:
                 if c["status"] in ACTIVE:
                     self._cancel_candidate(p, c)
             p["shots"].remove(s)
             for i, sh in enumerate(p["shots"]):
                 sh["index"] = i
+            ((p.get("build") or {}).get("shots") or {}).pop(sid, None)
+            p["pending"] = [x for x in p.get("pending", []) if x.get("running") or x.get("shot_id") != sid]
         self.projects.mutate(pid, fn)
+        self._build_tick(pid)
+        self._advance(pid)
         return self.projects.get(pid)
 
     # -- image round -----------------------------------------------------------
@@ -953,7 +970,7 @@ class Studio:
             for i in range(count):
                 seed = c["seed"] if keep_seed and i == 0 else (
                     int(payload["seed"]) if isinstance(payload.get("seed"), int) and i == 0 else None)
-                extra = {k: c.get(k) for k in ("init_reference_id", "denoise", "motion_intensity", "source_image_id")
+                extra = {k: c.get(k) for k in ("init_reference_id", "init_image_id", "denoise", "motion_intensity", "source_image_id")
                          if c.get(k) is not None}
                 n = new_candidate(c["kind"], c["model_id"], pr["prompt"], pr.get("negative_prompt", ""), seed,
                                   parent_id=c["id"], **extra)
@@ -1007,7 +1024,10 @@ class Studio:
             if not c:
                 raise ProjectError("Unknown candidate.")
             self._cancel_candidate(p, c)
-        self.projects.mutate(pid, fn)
+            return c.get("build_id")
+        if self.projects.mutate(pid, fn):
+            self._build_tick(pid)   # a build shot cancelled by hand is a failed shot to retry
+            self._advance(pid)
         return self.projects.get(pid)
 
     def _cancel_candidate(self, p: dict, c: dict) -> None:
@@ -1319,6 +1339,8 @@ class Studio:
                         started = self._start_change(p, item)
                     elif item["t"] == "theme":
                         started = self._start_theme(p, item)
+                    elif item["t"] == "build":
+                        started = self._start_build_step(p, item)
                     else:
                         started = False
                 except ProjectError as e:
@@ -1521,12 +1543,20 @@ class Studio:
             fresh = not t0.get("version") or theme_status({**snap, "pending": []}) == "needs_proposal"
             current = None if fresh else t0
             src.update(name=getattr(d, "name", "director"), model=(d.info() if hasattr(d, "info") else {}).get("model"),
-                       choices=choices)
+                       choices=choices, concept_id=snap.get("concept_id"))
             return d.theme(snap["brief"], self._references(snap["brief"]), self._concept(snap), hero, imgs, clips,
                            shots, self.clip_seconds(), models["image"], models["video"], current=current,
                            change=change, preferred=preferred)
 
+        concept_at_start = p.get("concept_id")
+
         def done(p2, res):
+            if p2.get("concept_id") != concept_at_start or src.get("concept_id", concept_at_start) != concept_at_start:
+                # The concept was switched while the theme was being written: that theme belongs to the
+                # other concept, so it is thrown away instead of being saved as this concept's theme.
+                self.projects.log(p2, "The concept was changed while the director wrote the theme, so that theme "
+                                      "was thrown away. Ask the director for a theme for the concept now chosen.")
+                return
             self._save_theme(p2, res or {}, base, src, change)
 
         def failed(p2, message):
@@ -1741,22 +1771,30 @@ class Studio:
 
     @staticmethod
     def _apply_theme_shots(p: dict, plan: list[dict]) -> None:
-        """Make the approved shot list the video's shots. The hero shot and any shot with images or
-        clips are kept as they are; empty shots take the theme's wording; empty extra shots go."""
+        """Make the approved shot list the video's shots. The hero shot is found by its id (not by
+        where it is in the list) and stands for the plan's first shot; the other shots, in their
+        current order, stand for the rest of the plan. A shot with images or clips is kept as it
+        is; an empty one takes the theme's wording; empty shots beyond the plan go; missing ones
+        are added at the end. Shots keep their places, so a hero moved after approval stays put."""
         shots = p["shots"]
-        for i, x in enumerate(plan):
-            if i < len(shots):
-                s = shots[i]
-                if i > 0 and not (s["images"] or s["videos"]):
+        hero = hero_shot(p)
+        others = [s for s in shots if s is not hero]
+        keep = {id(hero)} if hero else set()
+        added = []
+        for j, x in enumerate(plan[1:] if hero else plan):
+            if j < len(others):
+                s = others[j]
+                if not (s["images"] or s["videos"]):
                     s["description"], s["camera"] = x["description"], x["camera"]
+                keep.add(id(s))
             else:
-                shots.append(new_shot(i, x["description"], x["camera"]))
-        p["shots"] = shots[:len(plan)] + [s for s in shots[len(plan):] if s["images"] or s["videos"]]
+                added.append(new_shot(0, x["description"], x["camera"]))
+        p["shots"] = [s for s in shots if id(s) in keep or s["images"] or s["videos"]] + added
         for i, s in enumerate(p["shots"]):
             s["index"] = i
 
     # -- director cost estimate ----------------------------------------------------------------
-    ESTIMATE_STEPS = ("concepts", "images", "clips", "theme", "video")
+    ESTIMATE_STEPS = ("concepts", "images", "clips", "theme", "video", "rest")
     ESTIMATE_LABELS = {"concepts": "Creative concepts", "plan_image_prompts": "Plan the look + image prompts",
                        "image_prompts": "Image prompts", "review": "Review the candidates (vision)",
                        "video_prompts": "Motion prompts per image (vision)", "refine": "Rework a prompt",
@@ -1767,7 +1805,8 @@ class Studio:
         """What the director would cost for the next step of a video, before it starts. Changes nothing.
         ``step``: concepts | images (next image round) | clips (a clip round) | theme (writing the theme,
         or one revision of it) | video (the whole video: the theme when it isn't approved yet, every shot's
-        images and clips, plus the copy when the brief asks for it). With no ``pid`` the
+        images and clips, plus the copy when the brief asks for it) | rest (the whole-video build from
+        the approved theme: one image prompt and one motion prompt per shot still to make). With no ``pid`` the
         brief comes from ``payload["brief"]`` (a video not made yet)."""
         payload = payload or {}
         step = str(payload.get("step") or "images")
@@ -1827,6 +1866,15 @@ class Studio:
                 shot = self._hero(p)
                 if auto_review and plan["clip_count"] >= 2 and not shot.get("video_review"):
                     calls.append(("review", 1, min(12, plan["clip_count"])))
+        elif step == "rest":
+            if pid is None:
+                raise ProjectError("The rest of the video is estimated for a video with an approved theme.")
+            todo = self._build_todo(p)
+            pics = len(refs) + min(THEME_IMAGES, len(self._build_base_images(p)))
+            if todo["images"]:
+                calls.append(("image_prompts", todo["images"], pics))
+            if todo["clips"]:
+                calls.append(("video_prompts", todo["clips"], 1))
         elif step == "theme":
             if pid is None or not hero_clips_approved(p):
                 raise ProjectError("The theme is estimated for a video with an approved image and example clip.")
@@ -1951,9 +1999,19 @@ class Studio:
         music = None
         if payload.get("music_reference_id"):
             r = self.refs.get(payload["music_reference_id"])
-            music = self.refs.path_for(r) if r else None
+            if not r or r.kind not in ("audio", "video") or r.source != "upload":
+                raise ProjectError("Pick an uploaded music (audio) reference.")
+            music = self.refs.path_for(r)
+        shot_seconds = payload.get("shot_seconds")
+        if shot_seconds is not None:
+            try:
+                shot_seconds = max(0.5, min(30.0, float(shot_seconds)))
+            except (TypeError, ValueError):
+                raise ProjectError("shot_seconds must be a number.")
         export = {"id": new_id(), "status": "rendering", "created_at": now(), "file": None, "error": None,
-                  "shots": len(clips), "end_card": bool(end_card)}
+                  "shots": len(clips), "end_card": bool(end_card), "shot_seconds": shot_seconds,
+                  "music_reference_id": payload.get("music_reference_id") or None,
+                  "build_id": payload.get("build_id") or None}
         self.projects.mutate(pid, lambda p: p.setdefault("exports", []).append(export))
 
         def run():
@@ -1964,9 +2022,9 @@ class Studio:
                     out.write_bytes(clips[0].read_bytes())
                     note = "ffmpeg not installed: exported the chosen clip without an end card."
                 else:
-                    media.export_ad(clips, out, w, h, end_card, music)
+                    media.export_ad(clips, out, w, h, end_card, music, shot_seconds=shot_seconds)
                     note = None
-                result = {"status": "done", "file": name, "note": note}
+                result = {"status": "done", "file": name, "note": note, "duration": media.duration_seconds(out)}
             except Exception as e:  # noqa: BLE001
                 result = {"status": "failed", "error": str(e)}
 
@@ -1975,6 +2033,8 @@ class Studio:
                 if e:
                     e.update(result, finished_at=now())
                 self.projects.log(p, "Export finished." if result["status"] == "done" else f"Export failed: {result.get('error')}")
+                if export["build_id"]:
+                    self._build_joined(p, export["build_id"], export["id"], result)
             try:
                 self.projects.mutate(pid, fin)
             except KeyError:
@@ -2079,11 +2139,14 @@ class Studio:
                 return
             c = dict(c)
             brief = dict(p["brief"])
-            source_file = None
+            source_file = init_file = None
             src_id = c.get("source_image_id") or c.get("upscale_of")
             if src_id:
                 _, src = find_candidate(p, src_id)
                 source_file = self.projects.asset_path(pid, src["file"]) if src and src.get("file") else None
+            if c.get("init_image_id"):
+                _, src = find_candidate(p, c["init_image_id"])
+                init_file = self.projects.asset_path(pid, src["file"]) if src and src.get("file") else None
         model = self.registry.get(c["model_id"])
         started = time.time()
         self._update(pid, cid, status="running", stage="starting", started_at=now(), progress=0.0, error=None)
@@ -2115,6 +2178,10 @@ class Studio:
                     ref = self.refs.get(c["init_reference_id"])
                     if ref and self.refs.path_for(ref):
                         init = backend.upload_image(self.refs.path_for(ref))
+                elif c.get("init_image_id"):   # image-to-image from an approved image (whole-video build)
+                    if not init_file or not init_file.exists():
+                        raise ProjectError("The approved image this shot starts from is gone.")
+                    init = backend.upload_image(init_file)
                 graph = workflows.build_image(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
                                               brief["aspect_ratio"], init_image=init, denoise=c.get("denoise") or 0.65)
                 outputs = backend.run(graph, progress, cancelled)
@@ -2167,6 +2234,9 @@ class Studio:
                          stage="cancelled" if was_cancelled else "failed",
                          error=None if was_cancelled else str(e), finished_at=now(),
                          elapsed_seconds=round(time.time() - started, 1))
+        if c.get("build_id"):   # the whole-video build takes its next step
+            self._build_tick(pid)
+            self._advance(pid)
 
     def _after_done(self, pid: str, cid: str) -> None:
         """When a round finishes, let the director review it automatically."""
@@ -2179,8 +2249,8 @@ class Studio:
         if not p:
             return
         s, c = find_candidate(p, cid)
-        if not c or c["kind"] not in ("image", "video"):
-            return
+        if not c or c["kind"] not in ("image", "video") or c.get("build_id"):
+            return   # a whole-video build makes one take per shot: nothing to compare
         items = s[c["kind"] + "s"]
         if any(x["status"] in ACTIVE for x in items) or sum(x["status"] == "done" for x in items) < 2:
             return

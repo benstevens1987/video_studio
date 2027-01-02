@@ -82,6 +82,7 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
   "exploration": Exploration,       // computed on GET: the exploration round on the hero shot
   "theme": Theme | null,            // the theme of the whole video (below); null until it is asked for
   "theme_required": true,           // false only for projects saved before the theme step with work on later shots
+  "build": Build | null,            // making the rest of the video from the approved theme (below); null until started
   "activity": [{"at": "…", "text": "Queued 5 images across 5 models."}],   // newest last, max 200
   "director_usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "calls": 0,
                      "unpriced_calls": 0},   // calls on a model with no known price: counted, never priced
@@ -204,9 +205,10 @@ exploration round keep working. Everything already approved stays approved.
 
 The hero shot is remembered by id (`project.hero_shot_id`; projects saved before it use their first shot).
 Until the theme is approved (when `theme_required`), `PATCH …/shots/<sid> {index}` that would move the hero
-shot off index 0 or move another shot to index 0 is refused (400), and so is `DELETE` of the hero shot;
-later shots can still be reordered among themselves. After approval, shots may be reordered freely and the
-hero shot stays the one with that id.
+shot off index 0 or move another shot to index 0 is refused (400); later shots can still be reordered among
+themselves. After approval, shots may be reordered freely and the hero shot stays the one with that id.
+`DELETE` of the hero shot is refused (400) before **and after** approval once it has images or clips or a
+theme exists: the theme and the rest of the video are made from its approved work.
 
 **Every shot after the hero shot follows the approved theme.** Their image prompts, motion prompts, reviews
 and prompt rewrites get the look **as approved** (`theme.approved.theme`), plus its `lighting`,
@@ -250,9 +252,15 @@ revising and approving it are refused (400), and `POST …/theme` asks for a new
 Approving checks again that the hero shot still has an approved, finished image **and** clip, and that the
 theme belongs to the chosen concept; otherwise it is refused (400) with the reason. A waiting theme request
 that can no longer start (say the approved clip was withdrawn meanwhile) is not dropped silently: the
-activity log says so and `theme.error` keeps the message and the person's words (`text`). Approving saves the version, makes its shot list the video's shots (the hero shot
-and any shot with images or clips stay as they are; empty shots take the theme's wording; empty extra
-shots go) and sets `options.image_models` / `options.video_models` to the theme's models.
+activity log says so and `theme.error` keeps the message and the person's words (`text`). Approving saves the version, makes its shot list the video's shots and sets
+`options.image_models` / `options.video_models` to the theme's models. The shot list is matched **by id**:
+the hero shot (`hero_shot_id`, wherever it is in the list) stands for the plan's first shot and keeps its
+work and wording; the other shots, in their current order, stand for the rest of the plan; a shot with
+images or clips stays as it is, an empty one takes the theme's wording, empty shots beyond the plan go and
+missing ones are added at the end. Shots keep their places (a hero moved after approval stays put).
+
+**A concept switched while the theme is written**: the director's answer is thrown away, not saved as the
+new concept's theme (the activity log says so). Ask for a theme for the concept now chosen.
 
 **A change made while the director writes is kept.** Edits sent while a revision is being written win over
 what the director returns for those fields (`edited` records them; the activity log says "Kept your
@@ -262,6 +270,106 @@ recurring element, the models the approved work came from and a shot list starti
 change in words is added to the visual style, **replacing** the wording an earlier offline revision added
 (`theme.offline_change` records it). If the person edited the visual style since, their wording is kept and
 the change is added to it.
+
+### Build (the rest of the video from the approved theme)
+After the theme is approved, **one action** makes every shot that has no picked clip yet, then joins all
+the shots into one MP4:
+1. `GET /api/projects/<id>/build/plan` — before starting: the shot count, what will be made and how long it
+   should take (changes nothing).
+2. `POST /api/projects/<id>/build {music_reference_id?, end_card?, denoise?, base_image_id?}` — start.
+3. For each shot still to make, in order: the director writes its image prompt, the image is made, the
+   director writes its motion prompt from that image, the clip is made. Then the shots are joined.
+4. Watch `project.build` (or `GET …/build` for the time left). Pause, resume and cancel at any time; retry a
+   failed shot; redo any single shot.
+
+It uses the **image and video model of the approved theme** (`theme.approved.theme.image_model` /
+`video_model`; 400 if one isn't installed) and the **approved version of the theme's wording** for every
+shot's prompts (as for the per-shot routes; an edit made since approval is not used). Shots with a picked,
+finished clip (the hero shot, and any shot made by hand) are kept as they are (`kept: true`); a shot with a
+picked image but no clip only gets a clip.
+
+**Consistency: image-to-image from the approved image.** Each new image starts from the hero shot's
+approved image (the one whose clip was approved; else the first approved one; `base_image_id` picks another
+approved one) and is redrawn with the shot's prompt at `denoise` (default the `shot_denoise` setting, 0.7;
+0.3–1.0, lower = closer to the approved image, 1.0 = from the words only). The director also sees up to four
+approved images when it writes each shot's prompt. Only core ComfyUI nodes are used (no add-ons). See the
+README, "Making the rest of the video", for what this keeps and its limits.
+
+**The server runs it.** Director turns wait in `project.pending` (`t: "build"`, `step: "image" | "clip"`,
+`shot_id`, `build_id`) like clip rounds and theme requests; images and clips go through the one GPU queue,
+one job at a time. It carries on with the page closed and **after a restart** (a paused build stays paused).
+All image prompts are written first and each image is queued as soon as its prompt is ready; each clip
+follows its image.
+
+**A failed shot** (ComfyUI error, a job cancelled by hand, a director error) doesn't stop the others: it
+gets `state: "failed"` with `failed_step` and `error`, and when the rest are done the build is
+`needs_retry`. `POST …/build/shots/<sid>/retry` tries it again from the step that failed (an image that
+worked is kept when only the clip failed); when it is done the video is joined.
+**Redo one shot**: `POST …/build/shots/<sid>/redo {from: "image" | "clip"}` makes a new image and clip (or
+only a new clip from its image) for that shot alone, then joins the video again (a new export). Its current
+image and clip stay picked until the new clip is done.
+
+**The monthly limit**: director calls go through the monthly limit as everywhere. When the limit stops a
+call, the build is **paused** (`pause_reason: "budget"`) with a plain message ("Paused at shot 4 of 10: the
+director's monthly limit is reached, so it wasn't asked for this shot (nothing was charged). Finished shots
+are kept. Raise the monthly limit in Settings, or wait for next month, then press Resume."). No shot fails
+and nothing finished is lost. `plan.director` has the estimate and whether it fits the budget.
+
+**The theme changes during the build** (an edit, a revision, another concept): the build pauses
+(`pause_reason: "theme"`) until the theme is approved again and Resume is pressed.
+
+**The join**: the picked clips of every shot, in the order of `project.shots`, each held to exactly
+`clip_seconds` (a shorter clip holds its last frame, a longer one is trimmed), plus the end card when on
+(default `brief.end_card`), so the video is `shots × clip_seconds` (+ 2.5 s end card): a 30 s idea at 3 s
+clips is 10 shots = 30 s. Optional music (`music_reference_id`: an uploaded audio file, or a video whose
+sound is used) plays under the whole video; **music shorter than the video is followed by silence and never
+cuts the video short**, longer music is cut at the end. Needs ffmpeg (without it the build ends `failed`
+with a message saying so; Resume joins again).
+
+```jsonc
+// Build (GET /api/projects/<id> → build)
+{"id": "…", "status": "running | paused | joining | done | needs_retry | failed | cancelled",
+ "pause_reason": "you | budget | theme | null", "message": "… | null",   // plain words for the person
+ "created_at": "…", "finished_at": "… | null",
+ "theme_version": 3, "image_model": "juggernaut_xl", "video_model": "ltxv_2b_distilled",
+ "base_image_id": "… | null", "denoise": 0.7,          // null base = images from the words only
+ "music_reference_id": "… | null", "end_card": null,   // null = brief.end_card
+ "shot_seconds": 3.0, "expected_seconds": 30.0,
+ "estimate": {"shot_count": 10, "shots_to_make": 9, "images_to_make": 9, "clips_to_make": 9,
+              "estimate_seconds": 4611, "finishes_in_seconds": 4611},   // as planned at the start
+ "export_id": "… | null",          // the finished MP4 (see exports); exports = every join of this build
+ "exports": ["…"], "duration": 30.0,
+ // computed on GET:
+ "shots": [{"shot_id": "…", "index": 2, "description": "…",
+            "state": "waiting | image_prompts | image | clip_prompts | clip | done | failed",
+            "kept": false, "makes_image": true, "image_id": "… | null", "video_id": "… | null",
+            "progress": 0.4,           // the image or clip being made, else null
+            "error": "… | null", "failed_step": "image | clip | null", "attempts": 0,
+            "can_retry": false, "can_redo": true}],
+ "counts": {"kept": 1, "made": 4, "failed": 0, "in_progress": 2, "waiting": 3},
+ "shot_count": 10, "fraction": 0.47}   // progress of the whole video, 0–1 (the join counts as one step)
+```
+`GET …/build` returns the same plus `remaining_seconds` (GPU time left, one job at a time, from measured
+times once there are any). `GET /api/projects` summaries have `build_status`.
+
+```jsonc
+// GET /api/projects/<id>/build/plan?music_reference_id=&end_card=true|false&denoise=0.7
+{"shot_count": 10, "shots_to_make": 9, "shots_kept": 1, "images_to_make": 9, "clips_to_make": 9,
+ "shots": [{"shot_id": "…", "index": 0, "kept": true, "make_image": false, "make_clip": false}],
+ "image_model": {"id": "juggernaut_xl", "name": "Juggernaut XL v9", "eta_seconds": 120, "basis": "default | measured"},
+ "video_model": {"id": "ltxv_2b_distilled", "name": "LTX-Video 2B distilled", "eta_seconds": 390, "basis": "default"},
+ "director_calls": 18, "estimate_seconds": 4611, "queue_ahead_seconds": 0, "finishes_in_seconds": 4611,
+ "one_at_a_time": true, "clip_seconds": 3.0, "end_card": false, "video_seconds": 30.0, "requested_seconds": 30,
+ "consistency": {"method": "image_to_image | text", "base_image_id": "…", "denoise": 0.7, "approved_images_shown": 2},
+ "music_reference_id": null,
+ "director": {"cost_usd": 0.0, "message": "The offline director is free: this costs nothing.", "fits_budget": true},
+ "message": "9 images and 9 clips to make for 10 shots, one job at a time: about 77 min."}
+```
+The time is the GPU work (images × the image model's time + clips × the video model's time, one job at a
+time), plus the first director call and the join, plus whatever is already queued. Each model's time is
+the average of its real runs on this Mac once there are any (`basis: "measured"`), else the built-in time
+(`basis: "default"`; measured on an M1 Max: Juggernaut XL 2 min per 1344×768 image, LTX-Video 2B 6.5 min
+per 3 s clip). A 30 s video is well over an hour.
 
 ### Shot
 ```jsonc
@@ -292,7 +400,9 @@ the change is added to it.
  "source": "generated | upload", "parent_id": "… | null",
  "upscale_of": "… (only on upscaled images)", "source_image_id": "… (videos: the still they animate)",
  "motion_intensity": "medium (videos)", "init_reference_id": "… | null", "denoise": 0.65,
- "round_id": "… (clips from a clip round)", "motion_variant": "directed | calm | lively | steady (clips from a clip round)"}
+ "round_id": "… (clips from a clip round)", "motion_variant": "directed | calm | lively | steady (clips from a clip round)",
+ "init_image_id": "… (images of the whole-video build: the approved image it was made from, image-to-image)",
+ "build_id": "… (made by the whole-video build)"}
 ```
 
 ### AdCopy
@@ -309,7 +419,10 @@ e.g. a music video). Only show it by default when `brief.ad_copy` is true. Note:
 ### Export
 ```jsonc
 {"id": "…", "status": "rendering | done | failed", "file_url": "… | null", "error": "… | null",
- "note": "… | null", "shots": 3, "end_card": true, "created_at": "…", "finished_at": "…"}
+ "note": "… | null", "shots": 3, "end_card": true, "created_at": "…", "finished_at": "…",
+ "shot_seconds": 3.0,          // each clip held to this length (null = as long as it is)
+ "music_reference_id": "… | null", "duration": 30.0,   // seconds of the MP4 (null when ffprobe is missing)
+ "build_id": "… | null"}       // set when the whole-video build made it
 ```
 
 ### Model (from `/api/models`)
@@ -370,7 +483,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | --- | --- | --- |
 | GET | `/api/health` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: {provider: "claude"\|"offline", model?, effort?, ok, error?}, ffmpeg: bool, sips: bool, mock_mode: bool}` |
 | GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls` (all time), `director_budget` (Budget, below) and `director_model_priced` (false: the studio has no price for `director_model`, so it can't estimate it or keep to a budget). |
-| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `shot_denoise` (0.3–1.0, default 0.7: how much of the approved image each shot of the whole-video build redraws; 1.0 = from the words only), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
 | GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
 | GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
@@ -381,7 +494,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/api/references` | Newest first. |
-| POST | `/api/references/upload?filename=…&role=…&notes=…` | Body = raw file bytes; `Content-Type` = file type. Images ≤ 25 MB (JPG, PNG, GIF, WebP, HEIC, AVIF), videos ≤ 500 MB (MP4, MOV, WebM, MKV, AVI). Use `XMLHttpRequest` for upload progress. |
+| POST | `/api/references/upload?filename=…&role=…&notes=…` | Body = raw file bytes; `Content-Type` = file type. Images ≤ 25 MB (JPG, PNG, GIF, WebP, HEIC, AVIF), videos ≤ 500 MB (MP4, MOV, WebM, MKV, AVI), music ≤ 100 MB (MP3, M4A, WAV, AAC, OGG, FLAC; `kind: "audio"`, for the export's music; never sent to the director). Use `XMLHttpRequest` for upload progress. |
 | POST | `/api/references/link` | `{url, role?, notes?, title?}` — image/video URLs, YouTube, Vimeo, TikTok, Loom, web pages. |
 | PATCH | `/api/references/<id>` | `{role?, notes?}` |
 | DELETE | `/api/references/<id>` | 204 |
@@ -390,7 +503,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 ### Projects
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/projects` | Summaries: `[{id, name, created_at, updated_at, stage, aspect_ratio, product, video_type, thumbnail_url, shots, busy, failed, theme_status, director_cost_usd}]`. `failed` is `{step: "images"\|"clips", error}` when the hero shot's work all stopped (every image failed, every clip of the chosen image failed, or the director failed before any image was made), else `null`. |
+| GET | `/api/projects` | Summaries: `[{id, name, created_at, updated_at, stage, aspect_ratio, product, video_type, thumbnail_url, shots, busy, failed, theme_status, build_status, director_cost_usd}]`. `failed` is `{step: "images"\|"clips", error}` when the hero shot's work all stopped (every image failed, every clip of the chosen image failed, or the director failed before any image was made), else `null`. |
 | POST | `/api/projects` | `{name?, brief: {...Brief fields}, image_models?, video_models?, auto_concepts?: bool}` → 201 Project. The smallest brief is `{"description": "…"}`. `name` defaults to the product, else the start of the description. With `auto_concepts: true` the director starts on concepts right away. |
 | GET | `/api/projects/<id>` | Full Project. |
 | PATCH | `/api/projects/<id>` | `{name?, brief?: {partial brief}, image_models?, video_models?}`. Changing `video_type` to a different kind without sending `end_card` / `ad_copy` resets those to the new type's defaults; sending the same type again, or an empty/`null` one, leaves them as they are. |
@@ -420,7 +533,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | POST | `/api/projects/<id>/shots/<sid>/videos` | *async*. Requires a chosen image. `{models?: [ids], variations?: 1-4, prompts?: {model_id: {prompt, negative_prompt, motion_intensity}}, reuse_prompts?: bool}`. The director looks at the chosen still and writes a motion prompt per video model, then ~3 s clips queue (one per model). |
 | POST | `/api/projects/<id>/copy` | *async (director)*. Writes headline, tagline, CTA, caption, hashtags, voiceover, end-card colour (worded as titles and narration, not sales, when the video isn't an advert). Works for any project; offer it by default only when `brief.ad_copy` is true. |
 | PATCH | `/api/projects/<id>/copy` | Edit any AdCopy field (`hashtags` as array or comma string). |
-| POST | `/api/projects/<id>/export` | *async*. `{shot_ids?: [order], end_card?: bool, headline?, cta?, color?, music_reference_id?}` → concatenates the chosen clips (+ an optional 2.5 s end card with headline + CTA; `end_card` defaults to `brief.end_card`) into one MP4 (needs ffmpeg). Watch `project.exports`. |
+| POST | `/api/projects/<id>/export` | *async*. `{shot_ids?: [order], end_card?: bool, headline?, cta?, color?, music_reference_id?, shot_seconds?}` → concatenates the chosen clips (+ an optional 2.5 s end card with headline + CTA; `end_card` defaults to `brief.end_card`) into one MP4 (needs ffmpeg). `shot_seconds` (0.5–30) holds every clip to that length. `music_reference_id`: an uploaded audio file (or video) laid under the whole video; shorter music is followed by silence and no longer cuts the video short; 400 for an unknown or non-uploaded one. Watch `project.exports`. |
 
 ### Exploration round: several images → example clips from all of them
 See "Exploration round" above for the flow. The per-shot routes keep working alongside these.
@@ -439,13 +552,25 @@ See "Exploration round" above for the flow. The per-shot routes keep working alo
 | POST | `/api/projects/<id>/theme/approve` | `{approved?: true\|false}` (default true; anything else → 400). Approves the current version (400 while it is being written, or when its model isn't installed any more); `false` withdraws the approval. |
 | POST | `/api/projects/<id>/clips/cancel` | Drops clip work still waiting for the director, cancels queued and running clips of the hero shot, marks active rounds `cancelled`, and drops clips a director call already under way would add. Finished clips are kept. |
 
+### The rest of the video: one action (see "Build")
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/projects/<id>/build/plan?music_reference_id=&end_card=true\|false&denoise=&base_image_id=` | Changes nothing. Shot count, images and clips to make, models, time estimate, director estimate (example above). 400 until the theme is approved, or when its image or video model isn't installed (plain message). |
+| POST | `/api/projects/<id>/build` | *async (queued)*. `{music_reference_id?, end_card?: bool, denoise?: 0.3-1.0, base_image_id?}` → 202 Project with `build.status: "running"`. 400 before the theme is approved, or while a build is running, paused or joining. Starting again after a cancel (or after it finished) makes only what is still missing. |
+| GET | `/api/projects/<id>/build` | The Build with `remaining_seconds`; `{status: "none", message}` before one was started. |
+| POST | `/api/projects/<id>/build/pause` | Nothing new starts (its waiting director turns and queued jobs are held); the job running now finishes. 400 unless running. |
+| POST | `/api/projects/<id>/build/resume` | *async*. Carries on (also joins again after a failed join). 400 while the theme isn't approved. |
+| POST | `/api/projects/<id>/build/cancel` | Stops it: waiting director turns dropped, queued and running jobs cancelled. Finished shots (their images and clips) are kept. |
+| POST | `/api/projects/<id>/build/shots/<sid>/retry` | *async*. A failed shot again, from the step that failed. 400 unless the shot failed. |
+| POST | `/api/projects/<id>/build/shots/<sid>/redo` | *async*. `{from: "image" (default) \| "clip"}` Make this one shot again and join the video again; the other shots aren't touched. 400 while that shot is being made, while joining, or after a cancel. |
+
 ### Director cost: estimate before starting, and the monthly limit
 Show the estimate before a round or a whole video starts, and the budget next to it (tasks 09 and 10
 put them on screen). Estimates change nothing and send nothing.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/projects/<id>/director/estimate?step=images&models=a,b&variations=1` | Estimate (below). `step`: `images` (the next image round on the hero shot; includes planning the look when there is none yet, and the automatic review), `clips` (a clip round: `image_ids`, `models`, `clips_per_image` as for `clips/plan`; 400 when no image needs clips), `theme` (writing the theme or one revision: one vision call with the approved stills and clip frames; 400 before an image and a clip are approved), `video` (the whole video: the theme while it isn't approved, then every shot of the theme's shot list: image prompts, reviews and motion prompts, plus the copy when `brief.ad_copy`), `concepts`. Other values → 400. |
+| GET | `/api/projects/<id>/director/estimate?step=images&models=a,b&variations=1` | Estimate (below). `step`: `images` (the next image round on the hero shot; includes planning the look when there is none yet, and the automatic review), `clips` (a clip round: `image_ids`, `models`, `clips_per_image` as for `clips/plan`; 400 when no image needs clips), `theme` (writing the theme or one revision: one vision call with the approved stills and clip frames; 400 before an image and a clip are approved), `video` (the whole video: the theme while it isn't approved, then every shot of the theme's shot list: image prompts, reviews and motion prompts, plus the copy when `brief.ad_copy`), `rest` (the whole-video build: one image prompt per shot still needing an image, with the reference pictures and up to four approved images, and one motion prompt per clip to make), `concepts`. Other values → 400. |
 | POST | `/api/director/estimate` | `{step, brief: {...Brief fields}, models?, variations?}` Same, for a video not created yet (nothing is saved). |
 | GET | `/api/director/budget` | Budget (below). |
 
@@ -510,9 +635,11 @@ other model has none and is never priced as another one.
 `GET/POST /api/jobs`: the original simple request queue (`{output_type, prompt, aspect_ratio, duration_seconds, reference_ids}`), kept for compatibility.
 
 ## Timing guide (MacBook Pro M1 Max)
-Each model's `avg_seconds` is the best ETA. Rough defaults: SDXL models 25–75 s per image,
-FLUX schnell ~2 min, FLUX dev ~7 min; LTX-Video distilled ~1.5 min per 3 s clip, LTX full ~5 min,
-SVD ~4 min, Wan 2.2 5B ~12 min, Wan 2.1 14B 30+ min. Jobs run **one at a time** (they share
-the Mac's unified memory), so a full round of 5 images is ~12 min and 4 clips ~25 min. With Juggernaut
-XL + RealVisXL and LTX-Video 2B distilled, two images are ~2.5 min and 2 approved images × 2 clips ~6 min. Show
-ETAs and let people keep working (edit copy, add shots) while the queue runs.
+Each model's `avg_seconds` is the best ETA (the average of its real runs on this Mac). Built-in times,
+corrected after a real run (Juggernaut XL 1 min 59 s for a 1344×768 image, LTX-Video 2B 6 min 24 s for a
+3 s 768×448 clip, one job at a time): Juggernaut XL and RealVisXL ~2 min per image, DreamShaper Lightning
+~40 s, FLUX schnell ~3 min, FLUX dev ~11 min; LTX-Video 2B ~6.5 min per 3 s clip, LTX full ~20 min, SVD
+~8 min, Wan 2.2 5B ~25 min, Wan 2.1 14B an hour (the models not measured are scaled from those runs and
+still rough). Jobs run **one at a time** (they share the Mac's unified memory): two images are ~4 min,
+2 approved images × 2 clips ~26 min, and **a whole 30 s video (9 more images and clips) is about 77 min**.
+Show ETAs and let people keep working (edit copy, add shots) while the queue runs.

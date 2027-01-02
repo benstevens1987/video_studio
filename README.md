@@ -49,7 +49,12 @@ Everything is planned around a **MacBook Pro M1 Max** (Apple silicon, Metal/MPS,
   result), prompt editing, favourites, 2× upscale, and automatic director scoring plus a pick.
 - **Video round**: 3-second image-to-video clips from LTX-Video (distilled + full),
   Wan 2.2 5B and Stable Video Diffusion (Wan 2.1 14B optional), each with its own motion prompt.
-- **Finish**: optional ad copy (or titles and narration), optional end card, and ffmpeg export that stitches the chosen shots into one MP4.
+- **The rest of the video in one action**: once the theme is approved, one button makes every remaining
+  shot (image, then clip) and joins them into one MP4 of the requested length, with optional music.
+  Pause, resume, cancel, retry a failed shot, redo any single shot; it carries on after a restart
+  (see "Making the rest of the video" below).
+- **Finish**: optional ad copy (or titles and narration), optional end card, and ffmpeg export that stitches the chosen shots into one MP4
+  (music shorter than the video is followed by silence; it never cuts the video short).
 - **Queue** with live progress (from ComfyUI's websocket), ETAs learnt from your Mac's real run
   times, cancel, and automatic recovery after a restart.
 - **Models page data**: install status per model (read from your existing ComfyUI), files used under other
@@ -175,16 +180,19 @@ export ANTHROPIC_API_KEY=sk-ant-...         # or paste it into Settings in the a
 
 | | Model | Why | ~Time on M1 Max |
 | --- | --- | --- | --- |
-| Image | Juggernaut XL v9 | photoreal products & people | ~75 s |
-| Image | RealVisXL V5 | natural, cinematic realism | ~75 s |
-| Image | DreamShaper XL Lightning | fast, stylised | ~25 s |
-| Image | FLUX.1 schnell Q8 (GGUF) | best prompt-following, renders text | ~2 min |
-| Image | FLUX.1 dev Q8 (GGUF) | finest detail (non-commercial licence: check terms) | ~7 min |
-| Video | LTX-Video 2B distilled | fast previews, smooth camera moves | ~1.5 min |
-| Video | LTX-Video 2B full | more detail | ~5 min |
-| Video | Wan 2.2 TI2V 5B | most realistic motion that fits comfortably | ~12 min |
-| Video | Stable Video Diffusion XT | subtle, faithful motion | ~4 min |
-| Video | Wan 2.1 I2V 14B Q4 (off by default) | top quality, heavy | 30+ min |
+| Image | Juggernaut XL v9 | photoreal products & people | ~2 min (measured: 1 min 59 s at 1344×768) |
+| Image | RealVisXL V5 | natural, cinematic realism | ~2 min |
+| Image | DreamShaper XL Lightning | fast, stylised | ~40 s |
+| Image | FLUX.1 schnell Q8 (GGUF) | best prompt-following, renders text | ~3 min |
+| Image | FLUX.1 dev Q8 (GGUF) | finest detail (non-commercial licence: check terms) | ~11 min |
+| Video | LTX-Video 2B distilled | smooth camera moves | ~6.5 min per 3 s clip (measured: 6 min 24 s at 768×448) |
+| Video | LTX-Video 2B full | more detail | ~20 min |
+| Video | Wan 2.2 TI2V 5B | most realistic motion that fits comfortably | ~25 min |
+| Video | Stable Video Diffusion XT | subtle, faithful motion | ~8 min |
+| Video | Wan 2.1 I2V 14B Q4 (off by default) | top quality, heavy | ~1 hour |
+
+The two measured times come from a real run on an M1 Max, one job at a time; the others are scaled
+from them and still rough. As soon as a model has run on your Mac, its own average is used instead.
 
 - **No fp8 weights anywhere.** The MPS backend can't run float8, so everything is fp16 or
   GGUF-quantised (FLUX and Wan 14B through the ComfyUI-GGUF node).
@@ -199,6 +207,43 @@ export ANTHROPIC_API_KEY=sk-ant-...         # or paste it into Settings in the a
 You can add or tweak models without code in `data/models.json` (same fields as
 `studio/models.py`, e.g. `[{"id": "flux_dev", "default": false}]` or a new SDXL checkpoint
 with `"family": "sdxl"`).
+
+## Making the rest of the video
+
+Once you approve the theme, **Make the rest of the video** (`POST /api/projects/<id>/build`) makes every
+shot that has no clip yet, in order, with the theme's image and video model, then joins all the shots into
+one MP4. Before it starts, `GET …/build/plan` gives the number of shots and a time estimate (from your
+Mac's measured times once there are any). A 30 s video is 10 shots of 3 s: with Juggernaut XL and LTX-Video
+2B that is about **77 minutes** of GPU work, so the server does it by itself: it keeps going with the page
+closed, carries on after a restart, and can be paused, resumed or cancelled (finished shots are always
+kept). If a shot fails, the others are finished and that one can be retried; any single shot can be
+redone without redoing the rest. If the monthly director limit is reached, it pauses and says so.
+
+**How the shots are kept consistent.** Each new shot's image is made **image-to-image from the approved
+image** of the first shot (the one whose clip you approved): ComfyUI starts from that picture, adds noise
+and redraws it following the new shot's prompt. `denoise` (setting `shot_denoise`, default 0.7) is how much
+is redrawn: lower keeps more of the approved image, 1.0 ignores it. The prompt itself is written by the
+director from the **approved theme** (look, palette, lighting, camera style, the recurring people and
+objects) and the shot's description, and the director sees up to four approved images while it writes it.
+Each clip is then made image-to-video from its own new image with the theme's video model. This uses only
+core ComfyUI nodes, so it works with the installed Juggernaut XL, RealVisXL and LTX-Video 2B and no add-ons.
+
+**Its limits.** Image-to-image passes on colours, light, overall composition and texture, not identity:
+- A recurring person or product is kept by its description in every prompt, not by the pixels, so faces,
+  logos and small details can change from shot to shot. Keeping a face or a product exactly the same needs
+  add-ons that aren't assumed to be installed (IP-Adapter or a trained LoRA); without them, keep recurring
+  people described in detail in the theme, or use your own photo for a shot.
+- The approved image's layout shows through. At 0.7 most shots look like variations of the first shot's
+  framing; a very different shot (a wide landscape after a close-up) may need a higher `denoise` (0.8–0.9)
+  or a redo. Lower values (0.5) keep the look tighter but the shots become alike.
+- Every shot starts from the same approved image rather than from the shot before it, so errors don't
+  build up along the video, but it also means there's no continuity of action from shot to shot.
+- The clip follows its own image only; motion and camera style come from the theme's words.
+
+**The joined video** has every shot in order, each held to exactly the clip length (3 s), plus the end card
+when it is on, so it comes out at the length you asked for. Music is optional (upload an MP3, M4A, WAV...);
+if it is shorter than the video, the rest is silent (it no longer cuts the video short), and if it is longer
+it is cut at the end. Joining needs ffmpeg (`brew install ffmpeg`).
 
 ## Director settings
 
@@ -241,6 +286,7 @@ ComfyUI. No GPU or API key is needed.
 | Path | What |
 | --- | --- |
 | `studio/pipeline.py` | The orchestrator: director calls, GPU queue, candidate lifecycle, export |
+| `studio/build.py` | Making the rest of the video from the approved theme with one action (the whole-video build) |
 | `studio/director.py` | Claude director + offline director, prompt style guides, JSON schemas |
 | `studio/comfy.py` | ComfyUI HTTP/websocket client and the demo-mode backend |
 | `studio/workflows.py` | ComfyUI graph builders per model family |

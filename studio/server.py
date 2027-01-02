@@ -499,6 +499,43 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def approve_theme(self, pid):
             self._json(200, self._need_studio().approve_theme(pid, self._flag("approved")))
 
+        # -- the rest of the video from the approved theme: one action, then progress -------------------
+        @route("GET", rf"/api/projects/{ID}/build/plan")
+        def build_plan(self, pid):
+            q = self._query()
+            body = {k: q[k] for k in ("music_reference_id", "denoise", "base_image_id") if q.get(k)}
+            if q.get("end_card") in ("true", "false"):
+                body["end_card"] = q["end_card"] == "true"
+            self._json(200, self._need_studio().build_plan(pid, body))
+
+        @route("GET", rf"/api/projects/{ID}/build")
+        def build_view(self, pid):
+            self._json(200, self._need_studio().build_view(pid))
+
+        @route("POST", rf"/api/projects/{ID}/build")
+        def start_build(self, pid):
+            self._json(202, self._need_studio().start_build(pid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/build/pause")
+        def pause_build(self, pid):
+            self._json(200, self._need_studio().pause_build(pid))
+
+        @route("POST", rf"/api/projects/{ID}/build/resume")
+        def resume_build(self, pid):
+            self._json(202, self._need_studio().resume_build(pid))
+
+        @route("POST", rf"/api/projects/{ID}/build/cancel")
+        def cancel_build(self, pid):
+            self._json(200, self._need_studio().cancel_build(pid))
+
+        @route("POST", rf"/api/projects/{ID}/build/shots/{ID}/retry")
+        def retry_build_shot(self, pid, sid):
+            self._json(202, self._need_studio().retry_build_shot(pid, sid))
+
+        @route("POST", rf"/api/projects/{ID}/build/shots/{ID}/redo")
+        def redo_build_shot(self, pid, sid):
+            self._json(202, self._need_studio().redo_build_shot(pid, sid, str(self._json_body().get("from") or "image")))
+
         @route("POST", rf"/api/projects/{ID}/copy")
         def ad_copy(self, pid):
             self._json(202, self._need_studio().ad_copy(pid))

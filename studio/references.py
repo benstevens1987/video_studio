@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 MAX_IMAGE_BYTES = 25 * 1024 * 1024      # 25 MB
 MAX_VIDEO_BYTES = 500 * 1024 * 1024     # 500 MB
+MAX_AUDIO_BYTES = 100 * 1024 * 1024     # 100 MB (music for the finished video)
 
 IMAGE_TYPES = {
     "image/jpeg": ".jpg",
@@ -39,8 +40,18 @@ VIDEO_TYPES = {
     "video/x-msvideo": ".avi",
     "video/mpeg": ".mpeg",
 }
-_EXT_TO_TYPE = {ext: mt for mt, ext in {**IMAGE_TYPES, **VIDEO_TYPES}.items()}
-_EXT_TO_TYPE.update({".jpeg": "image/jpeg", ".m4v": "video/mp4", ".mpg": "video/mpeg"})
+AUDIO_TYPES = {   # music laid under the finished video (export / whole-video build)
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/wav": ".wav",
+    "audio/aac": ".aac",
+    "audio/ogg": ".ogg",
+    "audio/flac": ".flac",
+}
+_EXT_TO_TYPE = {ext: mt for mt, ext in {**IMAGE_TYPES, **VIDEO_TYPES, **AUDIO_TYPES}.items()}
+_EXT_TO_TYPE.update({".jpeg": "image/jpeg", ".m4v": "video/mp4", ".mpg": "video/mpeg", ".wave": "audio/wav"})
+_AUDIO_ALIASES = {"audio/mp3": "audio/mpeg", "audio/x-wav": "audio/wav", "audio/wave": "audio/wav",
+                  "audio/x-m4a": "audio/mp4", "audio/m4a": "audio/mp4", "audio/x-flac": "audio/flac"}
 
 # Hosts whose links are videos even without a file extension.
 VIDEO_HOSTS = ("youtube.com", "youtu.be", "vimeo.com", "tiktok.com", "loom.com")
@@ -68,6 +79,16 @@ def _sniff(head: bytes) -> Optional[str]:
         return "image/webp"
     if head[:4] == b"RIFF" and head[8:12] == b"AVI ":
         return "video/x-msvideo"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "audio/mpeg"
+    if head[:2] in (b"\xff\xf1", b"\xff\xf9"):
+        return "audio/aac"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    if head[:4] == b"fLaC":
+        return "audio/flac"
     if head[:2] == b"BM":
         return "image/bmp"
     if head[4:8] == b"ftyp":
@@ -80,6 +101,8 @@ def _sniff(head: bytes) -> Optional[str]:
             return "image/avif"
         if brand == b"qt  ":
             return "video/quicktime"
+        if brand in (b"M4A ", b"M4B "):
+            return "audio/mp4"
         return "video/mp4"
     if head.startswith(b"\x1a\x45\xdf\xa3"):
         # EBML: webm or mkv
@@ -94,6 +117,8 @@ def kind_for_type(media_type: str) -> Optional[str]:
         return "image"
     if media_type in VIDEO_TYPES:
         return "video"
+    if media_type in AUDIO_TYPES:
+        return "audio"
     return None
 
 
@@ -106,7 +131,7 @@ def _safe_name(name: str) -> str:
 class Reference:
     id: str
     source: str            # "upload" | "link"
-    kind: str              # "image" | "video" | "link"
+    kind: str              # "image" | "video" | "audio" | "link"
     title: str
     created_at: str
     media_type: Optional[str] = None
@@ -161,19 +186,20 @@ class ReferenceStore:
         media_type = _sniff(data[:64])
         if media_type is None:
             guess = (declared_type or "").split(";")[0].strip().lower()
+            guess = _AUDIO_ALIASES.get(guess, guess)
             if not kind_for_type(guess):
                 guess = _EXT_TO_TYPE.get(Path(filename or "").suffix.lower(), "")
             media_type = guess or None
         kind = kind_for_type(media_type or "")
         if not kind:
             raise ReferenceError(
-                "Unsupported file type. Upload an image (JPG, PNG, GIF, WebP, HEIC, AVIF) "
-                "or a video (MP4, MOV, WebM, MKV, AVI).")
-        limit = MAX_IMAGE_BYTES if kind == "image" else MAX_VIDEO_BYTES
+                "Unsupported file type. Upload an image (JPG, PNG, GIF, WebP, HEIC, AVIF), "
+                "a video (MP4, MOV, WebM, MKV, AVI) or music (MP3, M4A, WAV, AAC, OGG, FLAC).")
+        limit = {"image": MAX_IMAGE_BYTES, "audio": MAX_AUDIO_BYTES}.get(kind, MAX_VIDEO_BYTES)
         if len(data) > limit:
-            raise ReferenceError(f"File is too large; {kind}s are limited to {limit // (1024 * 1024)} MB.")
+            raise ReferenceError(f"File is too large; {kind} files are limited to {limit // (1024 * 1024)} MB.")
         ref_id = uuid.uuid4().hex[:12]
-        stored = f"{ref_id}{IMAGE_TYPES.get(media_type) or VIDEO_TYPES[media_type]}"
+        stored = f"{ref_id}{IMAGE_TYPES.get(media_type) or VIDEO_TYPES.get(media_type) or AUDIO_TYPES[media_type]}"
         (self.files_dir / stored).write_bytes(data)
         ref = Reference(
             id=ref_id, source="upload", kind=kind, title=_safe_name(filename),
