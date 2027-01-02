@@ -25,7 +25,7 @@ from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
 from .director import (DIRECTOR_MAX_TOKENS, FIXED_EFFORT, BudgetError, DirectorError, OfflineDirector, call_cost, estimate_tokens,
                        fill_look, make_director, model_price, needs_look, normalise_prompts)
 from .models import ModelRegistry
-from .projects import (ACTIVE, END_CARD_SECONDS, LOOK_FIELDS, THEME_EDITABLE, ProjectError, ProjectStore, apply_look,
+from .projects import (ACTIVE, END_CARD_SECONDS, LOOK_FIELDS, end_card_choice, THEME_EDITABLE, ProjectError, ProjectStore, apply_look,
                        clean_brief, find_candidate, hero_clips_approved, hero_shot, is_rejected, new_candidate, new_id, new_shot,
                        now, theme_approved, theme_status, wants_end_card)
 from .build import BuildMixin
@@ -1973,8 +1973,11 @@ class Studio(BuildMixin):
         self.projects.mutate(pid, fn)
         return self.projects.get(pid)
 
-    def export(self, pid: str, payload: dict | None = None) -> dict:
+    def export(self, pid: str, payload: dict | None = None, build_id: str | None = None) -> dict:
+        """Join the picked clips into one MP4. ``build_id`` is set only by the whole-video build
+        (build.py), never from a request: a ``build_id`` in ``payload`` is ignored."""
         payload = payload or {}
+        end_card_choice(payload)
         p0 = self.projects.get(pid)
         if p0 is None:
             raise KeyError(pid)
@@ -2011,7 +2014,7 @@ class Studio(BuildMixin):
         export = {"id": new_id(), "status": "rendering", "created_at": now(), "file": None, "error": None,
                   "shots": len(clips), "end_card": bool(end_card), "shot_seconds": shot_seconds,
                   "music_reference_id": payload.get("music_reference_id") or None,
-                  "build_id": payload.get("build_id") or None}
+                  "build_id": build_id or None}
         self.projects.mutate(pid, lambda p: p.setdefault("exports", []).append(export))
 
         def run():

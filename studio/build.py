@@ -32,7 +32,7 @@ longer approved) | joining (the MP4 is being made) | done | needs_retry (some sh
 from __future__ import annotations
 
 from .director import OfflineDirector, needs_look, normalise_prompts
-from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, find_candidate, hero_shot, is_rejected,
+from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, end_card_choice, find_candidate, hero_shot, is_rejected,
                        new_candidate, new_id, now, theme_status, wants_end_card)
 
 BUILD_OPEN = ("running", "paused", "joining")        # a build that is still on its way
@@ -204,8 +204,8 @@ class BuildMixin:
         work = todo["images"] * img_eta + todo["clips"] * vid_eta + (director_s if calls else 0) + JOIN_SECONDS
         ahead = self.queue()["total_eta_seconds"]
         clip = self.clip_seconds()
-        end_card = payload.get("end_card")
-        end_card = wants_end_card(p["brief"]) if end_card is None else bool(end_card)
+        chosen = end_card_choice(payload)
+        end_card = wants_end_card(p["brief"]) if chosen is None else chosen
         n = len(p["shots"])
         try:
             cost = self.director_estimate(pid, {"step": "rest"})
@@ -252,7 +252,7 @@ class BuildMixin:
                  "theme_version": p["theme"]["approved"]["version"],
                  "image_model": plan["image_model"]["id"], "video_model": plan["video_model"]["id"],
                  "base_image_id": plan["consistency"]["base_image_id"], "denoise": plan["consistency"]["denoise"],
-                 "music_reference_id": plan["music_reference_id"], "end_card": payload.get("end_card"),
+                 "music_reference_id": plan["music_reference_id"], "end_card": end_card_choice(payload),
                  "shot_seconds": plan["clip_seconds"], "expected_seconds": plan["video_seconds"],
                  "estimate": {k: plan[k] for k in ("shot_count", "shots_to_make", "images_to_make", "clips_to_make",
                                                    "estimate_seconds", "finishes_in_seconds")},
@@ -312,13 +312,56 @@ class BuildMixin:
             if b["status"] not in ("paused", "failed"):
                 raise ProjectError("There is nothing to resume: start the rest of the video again, or redo a shot.")
             self._build_gate(p)
-            self._build_models(p)
+            self._build_sync_theme(p, b)
             b.update(status="running", pause_reason=None, message=None, resumed_at=now())
             self.projects.log(p, "Carrying on with the rest of the video.")
         self.projects.mutate(pid, fn)
         self._build_tick(pid)
         self._advance(pid)
         return self.projects.get(pid)
+
+    def _build_sync_theme(self, p: dict, b: dict) -> None:
+        """On Resume: carry on with the theme approved now. When it was changed and approved again,
+        the build takes its image and video model and version, and its shot list: shots it added
+        are made too, shots it dropped go (``_build_tick``). Finished shots are kept; a shot still on
+        its way starts again with the new models (its queued or running jobs are cancelled)."""
+        img_m, vid_m = self._build_models(p)
+        version = p["theme"]["approved"]["version"]
+        changed = (b.get("theme_version"), b.get("image_model"), b.get("video_model")) != \
+            (version, img_m["id"], vid_m["id"])
+        if changed:
+            for s in p["shots"]:
+                st = b["shots"].get(s["id"])
+                if not st or st.get("kept") or st["state"] in ("done", "failed"):
+                    continue
+                for c in s["images"] + s["videos"]:
+                    if c.get("build_id") == b["id"] and c["id"] in (st.get("image_id"), st.get("video_id")) \
+                            and c["status"] in ACTIVE:
+                        if c["status"] == "queued":
+                            c.update(status="cancelled", stage="cancelled", finished_at=now())
+                        else:
+                            self._cancel_candidate(p, c)
+                # A new image too when the build was making one: the old one has the old model and look.
+                remake = bool(st.get("makes_image"))
+                st.update(state="waiting", video_id=None, gen=st.get("gen", 0) + 1,
+                          new_image=remake or st.get("new_image", False))
+                if remake:
+                    st["image_id"] = None
+        added = 0
+        for x in self._build_todo(p)["shots"]:
+            if x["shot_id"] not in b["shots"]:
+                b["shots"][x["shot_id"]] = {"state": "done" if x["kept"] else "waiting", "kept": x["kept"],
+                                           "makes_image": x["make_image"], "attempts": 0}
+                added += not x["kept"]
+        if changed or added:
+            n = len(p["shots"])
+            b.update(theme_version=version, image_model=img_m["id"], video_model=vid_m["id"],
+                     expected_seconds=round(n * (b.get("shot_seconds") or self.clip_seconds())
+                                            + (END_CARD_SECONDS if (wants_end_card(p["brief"]) if b.get("end_card") is None
+                                                                    else b["end_card"]) else 0), 1))
+            self.projects.log(p, f"The build follows the theme approved now (version {version}): {img_m['name']} "
+                                 f"and {vid_m['name']}, {n} shots" + (f", {added} added" if added else "")
+                                 + ". Finished shots are kept.")
 
     def cancel_build(self, pid: str) -> dict:
         """Stop the build: nothing new starts, queued and running jobs are cancelled. Finished shots
@@ -527,12 +570,16 @@ class BuildMixin:
             if not queued and cid not in enqueue:
                 enqueue.append(cid)       # held while paused, or after a restart
 
-    def _build_live(self, p: dict, bid: str, sid: str, state: str):
-        """(build, shot state, shot) when the director's answer still belongs to this step, else Nones."""
+    def _build_live(self, p: dict, bid: str, sid: str, state: str, gen: int | None = None):
+        """(build, shot state, shot) when the director's answer still belongs to this step, else Nones.
+        ``gen``: the shot's restart count when the call started (a shot restarted since, e.g. for a
+        newly approved theme, is in the same state again but the answer is for the old one)."""
         b = p.get("build") or {}
         st = (b.get("shots") or {}).get(sid)
         s = next((x for x in p["shots"] if x["id"] == sid), None)
         if b.get("id") != bid or b.get("status") not in ("running", "paused") or not st or st["state"] != state or not s:
+            return None, None, None
+        if gen is not None and st.get("gen", 0) != gen:
             return None, None, None
         return b, st, s
 
@@ -555,9 +602,15 @@ class BuildMixin:
         b, st, s = self._build_live(p, bid, sid, want)
         if st is None:
             return False
+        gen = st.get("gen", 0)
         model = self.registry.get(b["image_model"] if step == "image" else b["video_model"])
         if not model:
-            self._build_fail(p, st, step, "The theme's model is no longer known.")
+            self._build_fail(p, st, step, f"The theme's {step if step == 'image' else 'video'} model is no longer "
+                                          f"known. Choose another one in the theme and approve it again.")
+            # Nothing else will tick the build for this shot: move on now (needs_retry when the rest is done).
+            if item in p.get("pending", []):
+                p["pending"].remove(item)
+            self._build_tick(pid)
             return False
         total = len(p["shots"])
         n = s["index"] + 1
@@ -575,7 +628,7 @@ class BuildMixin:
                 return normalise_prompts(res, [model])
 
             def done(p2, prompts):
-                b2, st2, s2 = self._build_live(p2, bid, sid, want)
+                b2, st2, s2 = self._build_live(p2, bid, sid, want, gen)
                 if st2 is None:
                     return            # cancelled, redone or deleted while the director wrote
                 pr = prompts.get(model["id"]) or {}
@@ -601,7 +654,7 @@ class BuildMixin:
                 return normalise_prompts(res, [model])
 
             def done(p2, prompts):
-                b2, st2, s2 = self._build_live(p2, bid, sid, want)
+                b2, st2, s2 = self._build_live(p2, bid, sid, want, gen)
                 if st2 is None:
                     return
                 pr = prompts.get(model["id"]) or {}
@@ -615,7 +668,7 @@ class BuildMixin:
                     self._enqueue(pid, [c["id"]])
 
         def failed(p2, message):
-            b2, st2, _ = self._build_live(p2, bid, sid, want)
+            b2, st2, _ = self._build_live(p2, bid, sid, want, gen)
             if st2 is None:
                 return
             if (p2.get("last_error") or {}).get("reason") == "budget":
@@ -655,13 +708,13 @@ class BuildMixin:
         if b.get("id") != bid:
             return
         body = {"shot_ids": [s["id"] for s in p["shots"] if s.get("chosen_video_id")],
-                "shot_seconds": b.get("shot_seconds") or self.clip_seconds(), "build_id": bid}
+                "shot_seconds": b.get("shot_seconds") or self.clip_seconds()}
         if b.get("music_reference_id"):
             body["music_reference_id"] = b["music_reference_id"]
         if b.get("end_card") is not None:
             body["end_card"] = bool(b["end_card"])
         try:
-            self.export(pid, body)
+            self.export(pid, body, build_id=bid)
         except (ProjectError, KeyError) as e:
             def fn(p2):
                 b2 = p2.get("build") or {}

@@ -504,8 +504,8 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def build_plan(self, pid):
             q = self._query()
             body = {k: q[k] for k in ("music_reference_id", "denoise", "base_image_id") if q.get(k)}
-            if q.get("end_card") in ("true", "false"):
-                body["end_card"] = q["end_card"] == "true"
+            if "end_card" in q:   # only true or false; anything else is refused (end_card_choice)
+                body["end_card"] = {"true": True, "false": False}.get(q["end_card"], q["end_card"])
             self._json(200, self._need_studio().build_plan(pid, body))
 
         @route("GET", rf"/api/projects/{ID}/build")
