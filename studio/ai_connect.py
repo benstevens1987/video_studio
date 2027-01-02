@@ -124,7 +124,7 @@ class SignIns:
         self.poll = float(poll)
         self._lock = threading.Lock()
         self._runs: dict[str, dict] = {}    # program -> the running or last sign-in
-        self._terminal: dict[str, float] = {}   # program -> when Terminal was opened for its sign-in
+        self._terminal: dict[str, float] = {}   # program -> when Terminal was opened for its sign-in (under _lock)
         self._threads: list[threading.Thread] = []
 
     # -- status ----------------------------------------------------------------------------------
@@ -146,7 +146,8 @@ class SignIns:
             # Signing in in Terminal: ask the program's own status again, so the card turns ready soon after.
             st = cli.cli_status(configured, refresh=True, spec=spec)
         if st.get("ready"):
-            self._terminal.pop(name, None)
+            with self._lock:
+                self._terminal.pop(name, None)
             watching = False
         run = self.current(name)
         signing = bool(run and run["status"] == "running")
@@ -195,9 +196,9 @@ class SignIns:
                                           "status": "running", "started_at": int(time.time()),
                                           "ends_at": int(time.time() + self.seconds), "message": None,
                                           "_cancel": threading.Event()}
+                self._terminal.pop(name, None)      # this sign-in replaces one started in Terminal
         if busy:
             return self.program_status(name)
-        self._terminal.pop(name, None)          # this sign-in replaces one started in Terminal
         try:
             proc, folder = self._launch(name, run)
         except BaseException:
@@ -223,7 +224,7 @@ class SignIns:
         if not path:
             raise ConnectError(f"{info['program']} isn't installed on this Mac yet. Install it first with the "
                                f"command in the panel, then sign in.")
-        if cli.cli_status(configured, refresh=True, spec=spec).get("ready"):
+        if cli.cli_status(configured, spec=spec, fresh=True).get("ready"):
             self._end(run, "done", f"{info['name']} is already signed in with your plan.")
             return None, None
         folder = tempfile.mkdtemp(prefix="video-studio-sign-in-")
@@ -284,7 +285,7 @@ class SignIns:
                     self._end(run, "cancelled", "Sign-in stopped: the studio was closing.")
                     return
                 if code is not None:
-                    st = cli.cli_status(configured, refresh=True, spec=spec)
+                    st = cli.cli_status(configured, spec=spec, fresh=True)
                     if st.get("ready"):
                         self._end(run, "done", f"Signed in to {info['name']} with your plan.")
                     elif st.get("signed_in"):
@@ -297,7 +298,10 @@ class SignIns:
                     return
                 if time.monotonic() >= next_check:
                     next_check = time.monotonic() + self.poll
-                    if cli.cli_status(configured, refresh=True, spec=spec).get("ready"):
+                    st = cli.cli_status(configured, refresh=True, spec=spec)
+                    # "checking": another check is running and this is the answer from before it, so
+                    # it's no answer yet: ask again at the next poll instead of trusting it.
+                    if st.get("ready") and not st.get("checking"):
                         # Signed in. Let the program end by itself (it may still be saving), then stop it.
                         try:
                             proc.wait(timeout=EXIT_GRACE)
@@ -359,7 +363,8 @@ class SignIns:
         return script
 
     def _terminal_watch(self, name: str) -> bool:
-        at = self._terminal.get(name)
+        with self._lock:
+            at = self._terminal.get(name)
         return bool(at and time.time() - at < self.seconds)
 
     def open_terminal(self, name: str, opener=None) -> dict:
@@ -368,7 +373,8 @@ class SignIns:
             raise ConnectError(f"Open a terminal on this computer and run {info['sign_in_command']}.")
         script = self.terminal_script(name)
         self.cancel(name)          # one sign-in per program: the one in Terminal replaces the studio's
-        self._terminal[name] = time.time()
+        with self._lock:
+            self._terminal[name] = time.time()
         run = opener or _open_in_terminal
         try:
             run(script)

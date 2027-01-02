@@ -213,6 +213,89 @@ class SignInTests(Base):
                 self.s.start(bad)
 
 
+class OverlappingCheckTests(Base):
+    """Review of PR 16: a status check already running when the sign-in ends asked before it ended, so
+    its answer ("signed out") is old. The studio waits for a fresh answer instead of reporting a
+    sign-in that worked as failed, and an older check never stores "signed out" over a newer "ready"."""
+
+    def setUp(self):
+        super().setUp()
+        self.s.poll = 60          # only the program ending is looked at, not the regular poll
+
+    def slow_check_when_the_program_starts(self, name, spec):
+        """Start a status check (slow, see auth_delay) as soon as the sign-in program has started, so
+        it is still running, with the old answer, when the program ends."""
+        fake = self.claude if name == "claude" else self.codex
+        configured = str(fake.path)
+
+        def run():
+            wait_until(lambda: (fake.dir / "login.pid").exists(), timeout=15, step=0.01)
+            cli.cli_status(configured, refresh=True, spec=spec)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return t
+
+    def check_running_at_exit(self, name, spec):
+        t = self.slow_check_when_the_program_starts(name, spec)
+        self.s.start(name)
+        wait_until(lambda: not alive(int((self.fake(name).dir / "login.pid").read_text()))
+                   if (self.fake(name).dir / "login.pid").exists() else False, timeout=15, step=0.01)
+        self.assertTrue(cli._CHECKING, "a status check was still running when the sign-in program ended")
+        run = self.ended(name, timeout=30)
+        t.join(15)
+        self.assertEqual(run["status"], "done", run)
+        self.assertEqual(self.s.program_status(name)["state"], "ready")
+
+    def fake(self, name):
+        return self.claude if name == "claude" else self.codex
+
+    def test_claude_a_check_running_when_the_sign_in_ends(self):
+        self.claude.set("ok", auth={"loggedIn": False, "authMethod": "none"}, auth_delay=1.5,
+                        login={"mode": "ok", "delay": 0.4})
+        self.check_running_at_exit("claude", cli.CLAUDE)
+
+    def test_chatgpt_a_check_running_when_the_sign_in_ends(self):
+        self.codex.set("ok", login="none", login_delay=1.5, sign_in={"mode": "ok", "delay": 0.4})
+        self.check_running_at_exit("chatgpt", ai_connect.PROGRAMS["chatgpt"]["spec"])
+
+    def test_an_old_ready_doesnt_skip_the_sign_in(self):
+        # Ready earlier (cached), signed out since, and a check is running with the old "ready".
+        self.claude.set("ok", auth={"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"})
+        self.assertTrue(cli.cli_status(str(self.claude.path), refresh=True)["ready"])
+        self.claude.set("ok", auth={"loggedIn": False, "authMethod": "none"}, auth_delay=1.0, login={"mode": "hang"})
+        t = threading.Thread(target=lambda: cli.cli_status(str(self.claude.path), refresh=True), daemon=True)
+        t.start()
+        wait_until(lambda: cli._CHECKING, step=0.01)
+        old = cli.cli_status(str(self.claude.path), refresh=True)
+        self.assertTrue(old["ready"] and old["checking"], "the old answer, while the check runs")
+        st = self.s.start("claude")
+        t.join(15)
+        self.assertEqual(st["state"], "signing_in", st)
+        wait_until(lambda: self.logins(self.claude, ["auth", "login", "--claudeai"]))
+        self.s.cancel("claude")
+
+    def test_an_older_check_never_stores_signed_out_over_a_newer_ready(self):
+        key = cli._status_key("x", cli.CLAUDE)
+        release = threading.Event()
+        answers = iter([{"ready": False, "signed_in": False}, {"ready": True, "signed_in": True}])
+
+        def check(configured, spec):
+            a = next(answers)
+            if not a["ready"]:
+                release.wait(10)        # the older check: slow, asked before the sign-in
+            return {**a, "checked_at": int(time.time())}
+        with mock.patch.object(cli, "_check", check):
+            t = threading.Thread(target=lambda: cli.cli_status("x", refresh=True))
+            t.start()
+            wait_until(lambda: key in cli._CHECKING, step=0.01)
+            with cli._STATUS_LOCK:
+                cli._CHECKING.pop(key)   # as if it were forgotten: a newer check runs alongside it
+            self.assertTrue(cli.cli_status("x", refresh=True)["ready"])
+            release.set()
+            t.join(10)
+            self.assertTrue(cli.cli_status("x")["ready"], "the newer ready is kept")
+
+
 class TimeLimitTests(Base):
     seconds = 1
 
