@@ -25,6 +25,7 @@
     </nav>
     <div class="topbar-end">
       <span class="conn" id="conn" role="status"><span class="dot"></span><span class="conn-text">Connecting…</span></span>
+      <button type="button" class="btn ai-btn" id="ai-btn" aria-haspopup="dialog" aria-controls="ai-dialog"><span class="dot" aria-hidden="true"></span><span class="long">Connect your AI</span><span class="short">Connect AI</span></button>
       <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to light theme">
         <svg class="i" aria-hidden="true"><use href="#i-sun"/></svg>
       </button>
@@ -42,6 +43,14 @@
     <form method="dialog"><button class="icon-btn lightbox-close" aria-label="Close"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button></form>
     <div class="lightbox-body"></div>
     <p class="lightbox-caption"></p>
+  </dialog>
+
+  <dialog class="ai-dialog" id="ai-dialog" aria-labelledby="ai-dialog-title">
+    <div class="ai-dialog-head">
+      <div><h2 id="ai-dialog-title">Connect your AI</h2><p class="muted">Choose who plans your videos.</p></div>
+      <button type="button" class="icon-btn" id="ai-dialog-close" aria-label="Close"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="ai-dialog-body"></div>
   </dialog>
 
   <!-- Icon sprite (inline so the app works offline). -->
@@ -77,6 +86,8 @@
       <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5 20c.8-3.8 3.6-5.8 7-5.8s6.2 2 7 5.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
       <symbol id="i-bottle" viewBox="0 0 24 24"><path d="M10 3h4v4.2l1.6 2.6V20a1 1 0 0 1-1 1H9.4a1 1 0 0 1-1-1V9.8L10 7.2zM8.4 13h7.2M8.4 17h7.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
       <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s-6.5-6.2-6.5-11.2a6.5 6.5 0 0 1 13 0C18.5 14.8 12 21 12 21z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="9.8" r="2.4" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6.5 9l3 3-3 3M12 15h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V7a1 1 0 011-1h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     </defs>
   </svg>
 

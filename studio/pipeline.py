@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import local_comfy, media, motion, tiers, workflows
 from .comfy import DEFAULT_TIME_LIMIT, ComfyClient, ComfyError, ComfyValidationError, MockComfy, plain_duration
-from . import cli_director, codex_director
+from . import ai_connect, cli_director, codex_director
 from .director import (CLI_PROVIDERS, DIRECTOR_MAX_TOKENS, FIXED_EFFORT, BudgetError, DirectorError, OfflineDirector,
                        call_cost, estimate_tokens, fill_look, first_takes, make_director, model_price, needs_look,
                        normalise_prompts, normalise_video_prompts)
@@ -137,6 +137,8 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         self._backend_override = backend
         self._director_override = director
         self._director_live: dict[str, dict] = {}     # pid -> the director call running now (to stop it)
+        # Signing in to Claude or ChatGPT from the "Connect your AI" panel (task 06b): one per program.
+        self.signins = ai_connect.SignIns(self.settings.get, self.data_dir)
         self._queue: list[tuple[str, str]] = []      # (project_id, candidate_id)
         self._cancel: set[str] = set()
         self._running: tuple[str, str] | None = None
@@ -220,6 +222,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             self._qcond.notify_all()
         for live in list(self._director_live.values()):
             live["event"].set()
+        self.signins.stop_all(wait=min(3.0, max(0.0, float(wait or 0))))   # a sign-in still running stops too
         cli_director.stop_all()
         end = time.time() + max(0.0, float(wait or 0))
         for th in [self._worker, *list(self._threads)]:
@@ -2668,8 +2671,9 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                     out.write_bytes(clips[0].read_bytes())
                     note = "ffmpeg not installed: exported the chosen clip without an end card."
                 else:
-                    media.export_ad(clips, out, w, h, end_card, music, shot_seconds=shot_seconds)
-                    note = None
+                    notes: list[str] = []
+                    media.export_ad(clips, out, w, h, end_card, music, shot_seconds=shot_seconds, notes=notes)
+                    note = " ".join(notes) or None
                 result = {"status": "done", "file": name, "note": note, "duration": media.duration_seconds(out)}
             except Exception as e:  # noqa: BLE001
                 result = {"status": "failed", "error": str(e)}

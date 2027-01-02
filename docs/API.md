@@ -1,8 +1,8 @@
 # Video Studio API
 
 Base URL: `http://127.0.0.1:8000`. All bodies are JSON unless noted. Errors return
-`{"error": "human readable message"}` with status 400 (bad input), 404 (unknown id) or
-502 (director / ComfyUI failure). Show `error` to the user as-is; it's written for them.
+`{"error": "human readable message"}` with status 400 (bad input), 403 (a route that starts a program,
+not sent by the studio's own page: see "Connect your AI"), 404 (unknown id) or 502 (director / ComfyUI failure). Show `error` to the user as-is; it's written for them.
 404 means only that the project, shot, candidate or reference doesn't exist; any other fault inside the
 studio is a 500 ("Something went wrong inside the studio"), with its traceback in the server's log.
 Connections are kept alive (HTTP/1.1): the server reads every request's body before it answers, even
@@ -493,6 +493,17 @@ e.g. a music video). Only show it by default when `brief.ad_copy` is true. Note:
  "music_reference_id": "… | null", "duration": 30.0,   // seconds of the MP4 (null when ffprobe is missing)
  "build_id": "… | null"}       // set when the whole-video build made it
 ```
+`note` says plainly what differs from the usual export. With an ffmpeg that has no `drawtext` filter (some
+builds can't write text; checked with `ffmpeg -filters`), the end card is drawn by the studio itself as a
+picture, the same colour with the words in white in a built-in block font (capitals, digits and common
+punctuation; accents are dropped), so the finished video is still made, and `note` says so: "This Mac's
+ffmpeg can't write text (it has no drawtext filter), so the studio drew the end card's words itself in a
+simple block font…". Words in a script that font doesn't have (or emoji) are left off the card, and the note
+says which ("the headline had letters that font can't draw, so it was left off"). Words too long for the
+card even at the smallest size are cut at a word and end with "...", and the note says so ("the headline
+was too long to fit the card, so it was shortened at a word and ends with "...""). When the filter list
+can't be read, drawtext is tried as before. Show `note` with the finished video. With `drawtext`, the end
+card is made as before.
 
 ### Model (from `/api/models`)
 ```jsonc
@@ -571,7 +582,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | --- | --- | --- |
 | GET | `/api/health?refresh=1` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: Director status (below), ffmpeg: bool, sips: bool, mock_mode: bool}`. The Claude CLI's and the Codex CLI's status is cached (10 min when ready, 30 s when not); `refresh=1` checks again now. Checking uses none of either plan, and never holds up this call: while a check runs, the last known status comes back with `checking: true` (or `ready: false, checking: true` when none is known yet). |
 | GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls` (all time), `director_budget` (Budget, below), `director_model_priced` (false: the studio has no price for `director_model`, so it can't estimate it or keep to a budget) and `director_plan_usage` (CLI director calls on your plan, Claude and ChatGPT together: `{calls, input_tokens, output_tokens, month, month_calls, month_input_tokens, month_output_tokens, by_provider: {claude_cli: {…the same six…}, codex_cli: {…}}}`; never money). There is no OpenAI API key setting. |
-| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude_cli`\|`codex_cli`\|`claude`\|`offline`; see "Choosing the director"), `director_cli_model` (the Claude CLI director's model: `opus` (default), `sonnet`, `haiku`, `fable` or a full name such as `claude-sonnet-5`), `claude_cli_path` (the `claude` program; "" = find it; must exist), `director_codex_model` (the ChatGPT director's model: "" (default) = the Codex CLI's own default, or a plain model name as `codex` lists them under `/model`), `director_codex_effort` ("" (default) = the model's default, or `minimal`\|`low`\|`medium`\|`high`\|`xhigh`), `codex_cli_path` (the `codex` program; "" = find it; must exist), `director_cli_timeout_seconds` (30–1800, default 300, both CLI directors), `director_model` (the API director's model, e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`, both Claude directors; ChatGPT has its own `director_codex_effort`), `anthropic_api_key` (used only with `director_provider: "claude"`), `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `shot_denoise` (0.3–1.0, default 0.7: how much of the approved image each shot of the whole-video build redraws; 1.0 = from the words only), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true), `model_params` (per video model: `{"ltxv_2b": {"strength": 0-1, "img_compression": 0-100}}`; LTX-Video start-image strength, default 1.0 so the clip keeps the approved picture, and LTXVPreprocess compression, default 0 = off and used only when ComfyUI has the node; other names → 400), `still_clip_below` (0–255, default 4: a clip moving less is marked "Barely moves"), `alike_clips_below` (0–255, default 4: two takes closer than this are marked as looking alike), `heavy_image_seconds` (30–3600, default 180: an image model slower than this per picture, measured on this Mac or else estimated, is a stronger (heavy) one that waits for "Try the stronger model"), `review_good_enough` (1–10, default 7: when the review's best image score is under this, the images screen offers "Try again with these fixes"). Folders must exist (400 otherwise). Demo mode: start the server with `VIDEO_STUDIO_DEMO_MODELS=juggernaut_xl,z_image_turbo,qwen_image_2512` to pretend only those models are installed (to try the chooser and the offers). `POST …/candidates/<cid>/reject` also takes `{reason}`, which the director gets with the next fixes or stronger round. |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude_cli`\|`codex_cli`\|`claude`\|`offline`; see "Choosing the director"), `director_cli_model` (the Claude CLI director's model: `opus` (default), `sonnet`, `haiku`, `fable` or a full name such as `claude-sonnet-5`), `claude_cli_path` (the `claude` program; "" = find it; must exist), `director_codex_model` (the ChatGPT director's model: "" (default) = the Codex CLI's own default, or a plain model name as `codex` lists them under `/model`), `director_codex_effort` ("" (default) = the model's default, or `minimal`\|`low`\|`medium`\|`high`\|`xhigh`), `codex_cli_path` (the `codex` program; "" = find it; must exist), `director_cli_timeout_seconds` (30–1800, default 300, both CLI directors), `director_model` (the API director's model, e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`, both Claude directors; ChatGPT has its own `director_codex_effort`), `anthropic_api_key` (used only with `director_provider: "claude"`), `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `shot_denoise` (0.3–1.0, default 0.7: how much of the approved image each shot of the whole-video build redraws; 1.0 = from the words only), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true), `model_params` (per video model: `{"ltxv_2b": {"strength": 0-1, "img_compression": 0-100}}`; LTX-Video start-image strength, default 1.0 so the clip keeps the approved picture, and LTXVPreprocess compression, default 0 = off and used only when ComfyUI has the node; other names → 400), `still_clip_below` (0–255, default 4: a clip moving less is marked "Barely moves"), `alike_clips_below` (0–255, default 4: two takes closer than this are marked as looking alike), `heavy_image_seconds` (30–3600, default 180: an image model slower than this per picture, measured on this Mac or else estimated, is a stronger (heavy) one that waits for "Try the stronger model"), `review_good_enough` (1–10, default 7: when the review's best image score is under this, the images screen offers "Try again with these fixes"). Folders must exist (400 otherwise). Only from the studio's own page, with the same checks as the sign-in routes (JSON, `Host`, `Origin`, `Sec-Fetch-Site`; see "Connect your AI"), since the CLI paths, `comfy_url` and the folders name programs and places the studio runs: 403 otherwise. A script sends `Content-Type: application/json` and `Origin: http://<the Host it calls>` (as `scripts/demo_http_check.py` does). Demo mode: start the server with `VIDEO_STUDIO_DEMO_MODELS=juggernaut_xl,z_image_turbo,qwen_image_2512` to pretend only those models are installed (to try the chooser and the offers). `POST …/candidates/<cid>/reject` also takes `{reason}`, which the director gets with the next fixes or stronger round. |
 | GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...], director_providers: ["auto", "claude_cli", "codex_cli", "claude", "offline"], director_provider_labels: {auto: "Auto", claude_cli: "Claude (your Claude plan)", codex_cli: "ChatGPT (your ChatGPT plan)", claude: "Claude API (API key, billed per use)", offline: "Offline templates (free)"}, director_cli_models: [...], director_codex_efforts: ["", "minimal", …]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
 | GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, thing_id?, thing_name?, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds, expected_seconds, elapsed_seconds, over_estimate, tier, quality}], total_eta_seconds, running}` — the first item is the one running. A picture of one thing the video needs (06f) has `shot_id` and `shot_index` null and the thing's `thing_id` and `thing_name` instead. `stage` follows the workflow's phases for LTX 2.5 ("checking memory", "Loading the models", "Stage 1 of 2 (half size)", "Upscaling", "Stage 2 of 2 (full size)", "Decoding"). `eta_seconds` for the running job comes from the time spent as well as the bar, so it keeps counting down through a decode that sends no progress; `over_estimate: true` means it has run past its estimate (show "taking longer than expected", not 0 min); its `eta_seconds` is then 0, but `total_eta_seconds` and the later items' `finishes_in_seconds` still count what its bar shows left (at least a tenth of its estimate). |
@@ -713,8 +724,8 @@ than `auto` in Settings (that wins for every video).
 ```
 The studio keeps only these fields from `claude auth status` and `codex login status`: never the account's
 email, organisation, the key hint an API-key login prints, or any part of the login, which it never reads,
-copies or stores. Signing in is Anthropic's or OpenAI's own flow: run `claude` in Terminal and sign in, or
-run `codex login` and choose Sign in with ChatGPT.
+copies or stores. Signing in is Anthropic's or OpenAI's own flow: from the studio's "Connect your AI" panel
+(below), or in Terminal (`claude auth login`, or `codex login` and choose Sign in with ChatGPT).
 
 ### The director through the Claude CLI
 `studio/cli_director.py`. Same methods, prompts, schemas and results as the API director. Each call runs
@@ -782,6 +793,58 @@ don't have them and get neither).
 **Money.** Covered by the ChatGPT plan: never counted against `monthly_budget_usd`, never stopped by it.
 Calls and tokens are counted (`director_plan_usage.by_provider.codex_cli`, `director_usage.plan_calls`);
 estimates say e.g. "6 ChatGPT calls through the Codex CLI on your ChatGPT plan (about 70,000 tokens)".
+
+### Connect your AI: sign in to Claude or ChatGPT from the app (task 06b)
+`studio/ai_connect.py`. The "Connect your AI" panel (UI brief §8) signs in with the official programs'
+own sign-in, unmodified: `claude auth login --claudeai` (Claude Code, the person's Claude subscription) or
+`codex login` (the Codex CLI, "Sign in with ChatGPT"). The program opens the company's sign-in page in the
+browser and finishes the sign-in itself; the studio only waits, asking the program's own local status
+(`claude auth status`, `codex login status`) every 3 s, so the card turns ready by itself (no restart).
+It runs with the cleaned environment of `cli_director.clean_env` (no API keys) in a new, empty folder;
+its output is never read, shown or kept (it can hold the sign-in link) and nothing is ever typed into it.
+One sign-in per program at a time (a second request gets the one running), stopped after 10 minutes
+(`timed_out`), on Cancel (`cancelled`) and when the app closes. The studio never shows, asks for, reads,
+stores or logs a password, sign-in code, token, sign-in link or email address. A program that wants a
+code pasted back is finished in Terminal (`POST /api/ai/terminal`), never in the app. Signing out
+stays in the programs: `claude auth logout`, `codex logout`. The studio never downloads or runs an installer.
+
+**Only from the studio's own page.** The three POST routes start programs (and `PATCH /api/settings`
+names the programs and folders the studio runs), so they are refused with 403 unless: `Content-Type` is `application/json` (a form or a "simple" request from another site
+can't be one; the studio never answers a CORS preflight, so the browser won't send one cross-site);
+`Host` is this studio (`localhost`, `127.0.0.1` or `[::1]`, or the address given with `--host`, and its
+port: a page reaching the studio through a name of its own, DNS rebinding, is refused); `Origin` is
+exactly `http://<Host>`; and `Sec-Fetch-Site`, when the browser sends it, is `same-origin`. The body
+only names the program (`{"program": "claude" | "chatgpt"}`; anything else is a 400): every command
+line is fixed in the studio, and the program's path comes from the settings and the usual search.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/ai?refresh=1` | The panel: `{programs: {claude: Program, chatgpt: Program}, order: ["claude", "chatgpt"], director: {setting, in_use, choices: ["auto", "claude_cli", "codex_cli"]}, own_plan: true, api_key_needed: false}`. `director.setting` is `director_provider`; `in_use` the director a new video gets now (`claude_cli`, `codex_cli`, `offline`, or `claude` when the API director is chosen in Settings). Cached like `/api/health`; a program that wasn't installed is looked for again on every call (nothing runs), so an install shows up by itself. `refresh=1` checks again now. |
+| POST | `/api/ai/sign-in` | `{program}` → 202 Program (`state: "signing_in"`). Starts the official sign-in (see above). Already signed in with a plan: nothing runs, the Program comes back ready. Not installed: 400. |
+| POST | `/api/ai/sign-in/cancel` | `{program}` → 200 Program. Stops the running sign-in (its whole process group); `signin.status: "cancelled"`. |
+| POST | `/api/ai/terminal` | `{program}` → 200 Program with `terminal_opened: true`. On a Mac, opens Terminal with the program's own sign-in command (a small script in `<data>/sign-in/`, with no secrets: it leaves API-key variables out of that window's environment, then runs e.g. `claude auth login --claudeai`). Stops a sign-in the studio itself was running (one at a time); the status is then checked every 3 s for 10 minutes (`terminal_watch: true`). Not a Mac: 400 saying what to run. |
+
+To change who plans the videos, the panel uses `PATCH /api/settings` `{director_provider: "auto" | "claude_cli" | "codex_cli"}`.
+
+```jsonc
+// Program (GET /api/ai → programs.claude)
+{"id": "claude", "name": "Claude", "program": "Claude Code", "provider": "claude_cli",
+ "state": "checking | not_installed | signed_out | signing_in | ready | wrong_login | unknown",
+ // wrong_login: signed in, but not with a plan (an API key, a token…): the studio won't use it
+ "installed": true, "ready": false, "plan": "Pro",        // the plan's name when ready and the program says it
+ "version": "2.1.281", "checking": false, "message": "…",  // the same message as /api/health
+ "install": {"command": "curl -fsSL https://claude.ai/install.sh | bash",   // from the official page
+             "url": "https://code.claude.com/docs/en/setup", "other": "Homebrew: brew install --cask claude-code"},
+ // chatgpt: "curl -fsSL https://chatgpt.com/codex/install.sh | sh", "https://learn.chatgpt.com/docs/cli",
+ //          "npm: npm install -g @openai/codex"
+ "sign_in": {"command": "claude auth login --claudeai", "terminal": true},   // terminal: Open Terminal works here
+ "sign_out": {"command": "claude auth logout"},
+ "signin": {"id": "claude-1798900000000", "program": "claude",               // the running or last sign-in, or null
+            "status": "running | done | cancelled | timed_out | failed",
+            "started_at": 1798900000, "ends_at": 1798900600, "ended_at": 1798900042,
+            "message": "Signed in to Claude with your plan."},
+ "terminal_watch": false}
+```
 
 ### Director cost: estimate before starting, and the monthly limit
 Show the estimate before a round or a whole video starts, and the budget next to it (tasks 09 and 10

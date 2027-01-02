@@ -352,10 +352,29 @@ out, its plan's limit reached), its calls fail with a plain message and a whole-
 switch, choose the other one for that video (`POST /api/projects/<id>/director {"provider": "codex_cli"}`,
 or `"auto"` to let auto choose again) or pick a director other than `auto` in Settings.
 
+### Connect your AI from the app
+
+Click **Connect your AI** in the top bar (or the button on a director notice that says it isn't installed or
+signed in). The panel has a card each for Claude and ChatGPT and a choice of which one plans your videos:
+
+- **Not installed**: the official install command (from code.claude.com/docs/en/setup and
+  learn.chatgpt.com/docs/cli) with Copy and a link to the official page. Run it in Terminal; the card notices
+  the program by itself. The studio never downloads or runs an installer.
+- **Signed out**: **Sign in** runs the program's own sign-in (`claude auth login --claudeai`, `codex login`),
+  which opens the company's sign-in page in your browser. Finish there; the card turns ready by itself, no
+  restart. Cancel stops it; it also stops after 10 minutes and when the studio closes. If the browser shows a
+  code to paste back, use **Open Terminal**: the same command runs in Terminal and you paste the code there.
+  The studio never sees your email, password, codes or tokens.
+- **Sign out** in Terminal: `claude auth logout`, `codex logout`.
+
+It uses your own plan; no API key is needed. Those routes only answer the studio's own page (API.md,
+"Connect your AI"), so another website open in your browser can't start a sign-in.
+
 ### Claude through the Claude CLI (no API key)
 
-1. Install Claude Code (https://code.claude.com), open Terminal, run `claude` and sign in with your Claude
-   account (Pro or Max plan). That sign-in is Anthropic's own; the studio never reads, copies or stores it.
+1. Install Claude Code (`curl -fsSL https://claude.ai/install.sh | bash`, see https://code.claude.com/docs/en/setup)
+   and sign in with your Claude account (Pro or Max plan): from **Connect your AI** in the studio, or in
+   Terminal with `claude auth login`. That sign-in is Anthropic's own; the studio never reads, copies or stores it.
 2. Start the studio. The start-up line and `GET /api/health` say which director is in use and whether the
    CLI is ready, e.g. `Director: Claude CLI on your Claude plan (opus, effort high): ready`.
 
@@ -388,8 +407,10 @@ only an estimate and is never shown as money spent.
 
 ### ChatGPT through the Codex CLI (no API key)
 
-1. Install OpenAI's Codex CLI (`brew install codex`, or `npm install -g @openai/codex`), open Terminal, run
-   `codex login` and choose **Sign in with ChatGPT** (with a ChatGPT plan that includes Codex). That
+1. Install OpenAI's Codex CLI (`curl -fsSL https://chatgpt.com/codex/install.sh | sh`, or
+   `npm install -g @openai/codex`; see https://learn.chatgpt.com/docs/cli) and sign in with ChatGPT: from
+   **Connect your AI** in the studio, or in Terminal with `codex login` and choose **Sign in with ChatGPT**
+   (with a ChatGPT plan that includes Codex). That
    sign-in is OpenAI's own; the studio never reads, copies or stores it (`~/.codex/auth.json`).
 2. Start the studio. The start-up line and `GET /api/health` say which director is in use and whether each CLI
    is ready, e.g. `Director: ChatGPT through the Codex CLI on your ChatGPT plan (model default, effort default): ready`.
@@ -476,7 +497,8 @@ bottle of beer at the bar") to a finished MP4 (list, a picture of each thing, re
 change, approve, scenes, clips, theme, build) and the red fox (one thing, no list) at the same time, over
 HTTP, while a poller asks for the queue and both plans on one kept-alive connection. It fails on any 404,
 500 or 501 answer or a traceback in the server's log. Nothing is downloaded and ComfyUI isn't used. If
-your ffmpeg has no `drawtext` filter (some Linux builds), the beer build runs without its end card.
+your ffmpeg has no `drawtext` filter (some builds can't write text), the end card is drawn by the studio in a
+simple block font and the export's note says so.
 
 ## Code map
 

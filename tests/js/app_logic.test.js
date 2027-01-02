@@ -579,3 +579,64 @@ test("06f: the estimate is the server's count for the ticked models", () => {
   assert.equal(L.thingEstimate(plan, 0, 3).n, 0, "every thing has a photo");
   assert.equal(L.thingEstimate(plan, 2, null).n, 4, "chooser not loaded: the server's default models");
 });
+
+// 06b · Connect your AI ----------------------------------------------------------------------------
+const prog = (id, state, extra = {}) => ({ id, name: id === "claude" ? "Claude" : "ChatGPT", program: id === "claude" ? "Claude Code" : "Codex",
+  provider: id === "claude" ? "claude_cli" : "codex_cli", state, ready: state === "ready", plan: null, signin: null, ...extra });
+const ai = (claude, chatgpt, setting = "auto", inUse = "offline") => ({ programs: { claude, chatgpt }, order: ["claude", "chatgpt"],
+  director: { setting, in_use: inUse } });
+
+test("06b: a notice about a director not installed, signed out or offline offers the panel", () => {
+  assert.ok(L.connectNeeded("not_installed", ""));
+  assert.ok(L.connectNeeded("not_signed_in", ""));
+  assert.ok(L.connectNeeded("offline", ""));
+  assert.ok(L.connectNeeded(null, "Claude isn’t signed in on this Mac. Open Terminal, run claude and sign in…"));
+  assert.ok(L.connectNeeded(undefined, "The Claude CLI isn't installed any more where it was found."));
+  assert.ok(!L.connectNeeded("plan_limit", "Your Claude plan's usage limit is reached for now."));
+  assert.ok(!L.connectNeeded(null, "Your Mac ran out of memory."));
+});
+
+test("06b: the top bar says who plans the videos, with the plan", () => {
+  assert.equal(L.aiButton(null).long, "Connect your AI");
+  assert.equal(L.aiButton(ai(prog("claude", "signed_out"), prog("chatgpt", "not_installed"))).state, "none");
+  const b = L.aiButton(ai(prog("claude", "ready", { plan: "Pro" }), prog("chatgpt", "signed_out"), "auto", "claude_cli"));
+  assert.deepEqual([b.state, b.long, b.short], ["ready", "Claude · Pro", "Claude"]);
+  assert.equal(L.aiButton(ai(prog("claude", "signed_out"), prog("chatgpt", "ready"), "auto", "codex_cli")).long, "ChatGPT");
+});
+
+test("06b: the line under the choice says who plans, and what to do when they can't", () => {
+  assert.ok(L.aiNowLine(ai(prog("claude", "signed_out"), prog("chatgpt", "signed_out"))).warn);
+  assert.match(L.aiNowLine(ai(prog("claude", "ready"), prog("chatgpt", "signed_out"), "auto", "claude_cli")).text, /^Claude plans your videos/);
+  const n = L.aiNowLine(ai(prog("claude", "not_installed"), prog("chatgpt", "ready"), "claude_cli", "claude_cli"));
+  assert.deepEqual([n.text, n.warn], ["Claude isn’t ready yet: install it below.", true]);
+  assert.match(L.aiNowLine(ai(prog("claude", "ready"), prog("chatgpt", "ready"), "offline", "offline")).text, /offline templates/);
+});
+
+test("06b: each card state has its words, and a finished sign-in shows only when it didn't sign in", () => {
+  assert.equal(L.aiCardText(prog("claude", "signing_in")).line, "Finish signing in in your browser.");
+  assert.equal(L.aiCardText(prog("claude", "ready", { plan: "Max" })).line, "Connected with your Max plan.");
+  assert.equal(L.aiCardText(prog("chatgpt", "ready")).line, "Connected with your plan.");
+  assert.equal(L.aiCardText(prog("chatgpt", "signed_out")).tone, "next");
+  assert.equal(L.aiCardText(prog("chatgpt", "wrong_login")).tone, "error");
+  assert.equal(L.aiSignInResult(prog("claude", "ready", { signin: { status: "done" } })), null);
+  assert.equal(L.aiSignInResult(prog("claude", "signed_out", { signin: { status: "running" } })), null);
+  const r = L.aiSignInResult(prog("claude", "signed_out", { signin: { status: "failed", message: "It stopped." } }));
+  assert.deepEqual(r, { text: "It stopped.", error: true, terminal: true });
+  assert.equal(L.aiSignInResult(prog("claude", "signed_out", { signin: { status: "cancelled", message: "x" } })).error, false);
+});
+
+test("06b review: quick checks while signing in or Terminal is watched, also with the panel closed", () => {
+  const progs = (...states) => ({ programs: Object.fromEntries(states.map((s, i) => [`p${i}`, typeof s === "string" ? { state: s } : s])) });
+  // Panel closed: quick only while a sign-in runs or Terminal is watched, else the minute's check.
+  assert.equal(L.aiPollDelay(progs("signing_in", "ready"), 0), 2000);
+  assert.equal(L.aiPollDelay(progs({ state: "signed_out", terminal_watch: true }, "ready"), 0), 2000);
+  assert.equal(L.aiPollDelay(progs("signed_out", "ready"), 0), null);
+  assert.equal(L.aiPollDelay(progs("not_installed"), 0), null, "installing is watched by the open panel only");
+  assert.equal(L.aiPollDelay(null, 0), null);
+  // Panel open: as before.
+  assert.equal(L.aiPollDelay(progs("signing_in"), 1), 2000);
+  assert.equal(L.aiPollDelay(progs("not_installed", "ready"), 1), 2000);
+  assert.equal(L.aiPollDelay(progs("checking"), 1), 2000);
+  assert.equal(L.aiPollDelay(null, 1), 2000);
+  assert.equal(L.aiPollDelay(progs("ready", "signed_out"), 1), 8000);
+});

@@ -512,6 +512,71 @@
       return `${count === 2 ? "Both clips use" : `All ${count} clips use`} ${name}, the only video model installed.`;
     }
 
+    // 06b · Connect your AI. A director failure the panel can help with: not installed, signed out, offline.
+    const CONNECT_REASONS = ["not_installed", "not_signed_in", "offline", "checking"];
+    function connectNeeded(reason, message) {
+      if (CONNECT_REASONS.includes(reason || "")) return true;
+      return /isn[’']t installed|not installed|isn[’']t signed in|not signed in|sign in with your|signed in with a|couldn[’']t reach (claude|chatgpt)/i
+        .test(String(message || ""));
+    }
+    const aiByProvider = (ai, provider) => Object.values((ai && ai.programs) || {}).find((x) => x.provider === provider) || null;
+    // The top bar button: the AI that plans the videos (with its plan), or "Connect your AI".
+    function aiButton(ai) {
+      const use = ai && ai.director && ai.director.in_use;
+      const prog = aiByProvider(ai, use);
+      if (prog && prog.ready) return { state: "ready", long: prog.plan ? `${prog.name} · ${prog.plan}` : prog.name, short: prog.name };
+      return { state: ai ? "none" : "unknown", long: "Connect your AI", short: "Connect AI" };
+    }
+    // Under "Who plans your videos?": who does now, and what to do when that one isn't ready.
+    function aiNowLine(ai) {
+      const d = (ai && ai.director) || {};
+      if (d.setting === "auto") {
+        const p = aiByProvider(ai, d.in_use);
+        if (p && p.ready) return { text: `${p.name} plans your videos. Videos you’ve started keep the AI they began with.`, warn: false };
+        return { text: "No AI is connected yet, so the free templates plan your videos. Sign in below.", warn: true };
+      }
+      if (d.setting === "claude_cli" || d.setting === "codex_cli") {
+        const p = aiByProvider(ai, d.setting);
+        if (!p) return { text: "", warn: false };
+        if (p.ready) return { text: `${p.name} plans your videos.`, warn: false };
+        return { text: `${p.name} isn’t ready yet: ${p.state === "not_installed" ? "install it" : "sign in"} below.`, warn: true };
+      }
+      if (d.setting === "claude") return { text: "The Claude API director (billed per use) is chosen in Settings. Pick one above to use your own plan instead.", warn: false };
+      if (d.setting === "offline") return { text: "The free offline templates are chosen in Settings. Pick one above to use Claude or ChatGPT.", warn: false };
+      return { text: "", warn: false };
+    }
+    const AI_CHOICE_HELP = { auto: "Auto tries Claude first, then ChatGPT.", claude_cli: "Only Claude plans your videos.", codex_cli: "Only ChatGPT plans your videos." };
+    // What a card shows for a program's state: the chip and the line under the name.
+    function aiCardText(prog) {
+      const n = prog.name;
+      switch (prog.state) {
+        case "checking": return { chip: "Checking", tone: "wait", line: "Checking this Mac…" };
+        case "not_installed": return { chip: "Not installed", tone: "", line: `Install ${prog.program} to use ${n}: run this command in Terminal.` };
+        case "signed_out": return { chip: "Signed out", tone: "next", line: `Sign in through your browser with your ${n} account.` };
+        case "signing_in": return { chip: "Signing in", tone: "wait", line: "Finish signing in in your browser." };
+        case "ready": return { chip: "Ready", tone: "done", line: prog.plan ? `Connected with your ${prog.plan} plan.` : "Connected with your plan." };
+        case "wrong_login": return { chip: "Can’t use this login", tone: "error",
+          line: `${prog.program} is signed in with a login that’s billed per use, not your ${n} plan. Sign in with your plan instead.` };
+        default: return { chip: "Couldn’t check", tone: "error", line: prog.message || `Couldn’t check ${prog.program}. Check again in a moment.` };
+      }
+    }
+    // How soon to look at the programs again (ms), or null for not until the minute's check. Quick
+    // while a sign-in runs or Terminal is being watched, also with the panel closed (so the top bar
+    // and the notices turn ready by themselves); with the panel open, also while installing or checking.
+    function aiPollDelay(data, mounted) {
+      const progs = Object.values((data && data.programs) || {});
+      const signing = progs.some((x) => x.state === "signing_in" || x.terminal_watch);
+      if (signing) return 2000;
+      if (!mounted) return null;
+      return !data || progs.some((x) => ["not_installed", "checking"].includes(x.state)) ? 2000 : 8000;
+    }
+    // A finished sign-in worth a line on the card (not when it signed in: the card says Ready).
+    function aiSignInResult(prog) {
+      const r = prog && prog.signin;
+      if (!r || !["cancelled", "timed_out", "failed"].includes(r.status) || prog.state === "ready") return null;
+      return { text: r.message || "The sign-in didn’t finish.", error: r.status !== "cancelled", terminal: r.status === "failed" };
+    }
+
     return {
       clipTakeNote, clipMotionFlag, onlyModelLine, moreMovementPending, fullQualityOffer, clipEta, clipNote, strongerTimes, strongerOffer, runningText,
       clipsMadeFrom, rejectImageWarning, sourceImageToSelect, pickFailure, pickBlocked, clipToReconcile,
@@ -520,6 +585,7 @@
       notifyStep, shouldFetch, watchAfterCancel, imagesNeedingClips, bootstrapStep, runBootstrap,
       nameFrom, newProjectBody, plainError, chooserPlan, perImageText, imageOffer, strongerLine, mins, heroShot,
       thingEstimate, directorLabel, thingsSummary, changeRequestBody,
+      connectNeeded, aiButton, aiNowLine, AI_CHOICE_HELP, aiCardText, aiSignInResult, aiPollDelay,
     };
   })();
   if (typeof document === "undefined") {
@@ -1887,14 +1953,226 @@
   }
 
   // Dismiss only hides the notice; it never starts work again. "Try again" is the only retry.
-  function errorNotice(message, onRetry, onDismiss) {
+  // A failure the "Connect your AI" panel can help with (not installed, signed out, offline) also gets
+  // a button that opens it (``reason``: last_error.reason, when known; ``provider``: which AI failed).
+  function errorNotice(message, onRetry, onDismiss, reason, provider) {
     return h("div", { class: "notice", role: "alert" }, icon("alert"),
       h("div", null, h("strong", { text: "The director couldn't finish that." }),
         h("p", { text: Logic.plainError(message, "Something went wrong."), title: message || null }),
         h("div", { class: "actions" },
           onRetry ? h("button", { type: "button", class: "btn btn-selected", onclick: onRetry }, icon("retry"), "Try again") : null,
+          connectButton(reason, message, provider),
           h("button", { type: "button", class: "btn btn-quiet", text: "Dismiss", onclick: () => { onDismiss(); if (view && view.update) view.update(); } }))));
   }
+  function connectButton(reason, message, provider) {
+    if (!Logic.connectNeeded(reason, message)) return null;
+    const focus = provider === "codex_cli" ? "chatgpt" : provider === "claude_cli" ? "claude" : null;
+    return h("button", { type: "button", class: "btn", onclick: () => AiPanel.open(focus) }, "Connect your AI");
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 06b · Connect your AI: sign in to Claude or ChatGPT with the official programs, choose who plans
+  // the videos. ``AiPanel.panel()`` is the panel on its own (task 10 shows it on the Settings screen);
+  // ``AiPanel.open()`` shows it in the dialog. The studio never asks for or shows a password, code,
+  // token, sign-in link or email: the program's own sign-in page does all of that in the browser.
+  // ---------------------------------------------------------------------------------------------
+  const AiPanel = {
+    data: null, error: null, mounted: 0, timer: null, listeners: new Set(), busy: new Set(), seen: new Map(),
+    async load(refresh) {
+      try {
+        const data = await api("GET", refresh ? "/api/ai?refresh=1" : "/api/ai");
+        this.noteResults(data);
+        this.data = data; this.error = null;
+      } catch (e) { this.error = e.message; }
+      this.notify();
+      return this.data;
+    },
+    // A sign-in that just ended: say so once (the card shows the rest).
+    noteResults(data) {
+      for (const prog of Object.values((data && data.programs) || {})) {
+        const r = prog.signin;
+        if (!r) continue;
+        const before = this.seen.get(prog.id);
+        this.seen.set(prog.id, `${r.id}:${r.status}`);
+        if (!before || !before.startsWith(`${r.id}:`) || before === `${r.id}:${r.status}` || r.status === "running") continue;
+        if (r.status === "done") toast(`Signed in to ${prog.name}.`);
+      }
+    },
+    notify() { syncAiButton(); this.listeners.forEach((fn) => fn()); },
+    // Quick checks while something may change by itself (a sign-in, an install), slow ones otherwise.
+    schedule() {
+      clearTimeout(this.timer); this.timer = null;
+      const wait = Logic.aiPollDelay(this.data, this.mounted);
+      if (wait == null) return;
+      this.timer = setTimeout(() => this.load().then(() => this.schedule()), wait);
+    },
+    async act(path, program, body) {
+      this.busy.add(program); this.notify();
+      try {
+        const prog = await api("POST", path, { program, ...(body || {}) });
+        if (this.data && prog && prog.id) this.data.programs[prog.id] = prog;
+        if (prog && prog.signin) this.seen.set(prog.id, `${prog.signin.id}:${prog.signin.status}`);
+        if (prog && prog.terminal_opened) toast(`Terminal opened. Finish signing in to ${prog.name} there.`);
+        return prog;
+      } catch (e) { toastError(e); return null; }
+      finally { this.busy.delete(program); this.notify(); this.schedule(); }
+    },
+    async choose(provider) {
+      this.busy.add("choice"); this.notify();
+      try {
+        await api("PATCH", "/api/settings", { director_provider: provider });
+        await this.load();
+        loadHealth();
+      } catch (e) { toastError(e); }
+      finally { this.busy.delete("choice"); this.notify(); }
+    },
+    panel(opts = {}) {
+      const self = this;
+      const nowLine = h("p", { class: "ai-now muted", "aria-live": "polite" });
+      const help = h("p", { class: "muted small" });
+      const radios = ["auto", "claude_cli", "codex_cli"].map((v) => {
+        const input = h("input", { type: "radio", name: `ai-choice-${opts.id || "dlg"}`, value: v });
+        input.onchange = () => { if (input.checked) self.choose(v); };
+        return { v, input, label: h("label", null, input, h("span", null, icon("check"), v === "auto" ? "Auto" : v === "claude_cli" ? "Claude" : "ChatGPT")) };
+      });
+      const choice = h("fieldset", { class: "ai-choice" }, h("legend", { text: "Who plans your videos?" }),
+        h("div", { class: "segmented" }, radios.map((r) => r.label)), help, nowLine);
+      const cards = h("div", { class: "ai-cards" });
+      const cardEls = new Map();
+      const errBox = h("p", { class: "error-text", role: "alert" });
+      const foot = h("div", { class: "ai-foot" },
+        h("p", { text: "This uses your own Claude or ChatGPT plan. No API key is needed. Video Studio never sees your email, password, sign-in codes or tokens: you sign in on the company’s own page." }),
+        h("details", null, h("summary", { text: "How to sign out" }),
+          h("p", null, "Sign out in the official programs, in Terminal: ", h("code", { text: "claude auth logout" }), " for Claude, ",
+            h("code", { text: "codex logout" }), " for ChatGPT. This panel then shows them as signed out.")));
+      const el = h("div", { class: "ai-panel" }, choice, errBox, cards, foot);
+
+      function card(prog) {
+        const t = Logic.aiCardText(prog);
+        const busy = self.busy.has(prog.id);
+        const chip = h("span", { class: "ai-chip", "data-tone": t.tone === "wait" ? null : t.tone || null },
+          t.tone === "wait" ? h("span", { class: "spinner", "aria-hidden": "true" }) : t.tone === "done" ? icon("check") : t.tone === "error" ? icon("alert") : null, t.chip);
+        const kids = [h("div", { class: "ai-card-head" },
+          h("div", null, h("h3", { text: prog.name }), h("p", { class: "muted", text: prog.program })), chip)];
+        const recommended = prog.id === recommendedId();
+        const signInBtn = (label = "Sign in") => h("button", { type: "button", class: recommended ? "btn btn-primary" : "btn", disabled: busy,
+          onclick: () => self.act("/api/ai/sign-in", prog.id) }, label);
+        if (prog.state === "signing_in") {
+          kids.push(h("p", { class: "ai-line" }, h("strong", { text: t.line }),
+            `${prog.name}’s sign-in page opened in your browser. This card turns ready by itself.`));
+          kids.push(h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-quiet", disabled: busy, text: "Cancel",
+            onclick: () => self.act("/api/ai/sign-in/cancel", prog.id) })));
+          kids.push(terminalHelp(prog, "Browser showing a code, or no page opened?"));
+        } else {
+          kids.push(h("p", { class: "ai-line", text: t.line }));
+        }
+        if (prog.state === "not_installed") {
+          const cmd = prog.install.command;
+          kids.push(h("div", { class: "cmd-row" }, h("code", { class: "cmd", text: cmd }),
+            h("button", { type: "button", class: "btn", onclick: async () => {
+              try { await navigator.clipboard.writeText(cmd); toast("Install command copied."); } catch (_) { toast("Select the command and copy it."); }
+            } }, "Copy")));
+          kids.push(h("div", { class: "actions" },
+            h("a", { class: "text-link", href: prog.install.url, target: "_blank", rel: "noopener noreferrer" }, "Installation guide", icon("external")),
+            h("span", { class: "ai-watch", role: "status" }, h("span", { class: "pulse", "aria-hidden": "true" }), "Watching for the install…")));
+          if (prog.install.other) kids.push(h("p", { class: "muted small", text: `Or ${prog.install.other}. Video Studio doesn’t download or run an installer itself.` }));
+        }
+        if (prog.state === "signed_out" || prog.state === "wrong_login") kids.push(h("div", { class: "actions" }, signInBtn(prog.state === "wrong_login" ? "Sign in with your plan" : "Sign in")));
+        if (prog.state === "wrong_login") kids.push(h("p", { class: "muted small", text: `Or sign out first in Terminal with ${prog.sign_out.command}.` }));
+        if (prog.state === "unknown") kids.push(h("div", { class: "actions" }, h("button", { type: "button", class: "btn", text: "Check again", onclick: () => self.load(true) })));
+        const res = Logic.aiSignInResult(prog);
+        if (prog.terminal_watch && !["ready", "signing_in", "not_installed"].includes(prog.state)) {
+          kids.push(h("span", { class: "ai-watch", role: "status" }, h("span", { class: "pulse", "aria-hidden": "true" }),
+            "Waiting for you to finish in Terminal. This card turns ready by itself."));
+        } else if (res && prog.state !== "signing_in") {
+          kids.push(h("p", { class: `ai-result${res.error ? " err" : " muted"}`, role: res.error ? "alert" : "status", text: res.text }));
+          if (res.terminal) kids.push(terminalHelp(prog, "Finish in Terminal instead"));
+        }
+        return kids;
+      }
+      function terminalHelp(prog, title) {
+        const cmd = prog.sign_in.command;
+        return h("div", { class: "ai-help" }, h("strong", { text: title }),
+          prog.sign_in.terminal
+            ? h("p", { text: `Open Terminal runs ${cmd} there. Follow the steps in Terminal; if the browser shows a code, paste it into Terminal, not here.` })
+            : h("p", { text: `Open a terminal and run ${cmd}. If the browser shows a code, paste it there, not here.` }),
+          prog.sign_in.terminal
+            ? h("div", { class: "actions" }, h("button", { type: "button", class: "btn", disabled: self.busy.has(prog.id),
+              onclick: () => self.act("/api/ai/terminal", prog.id) }, icon("terminal"), "Open Terminal"))
+            : h("div", { class: "cmd-row" }, h("code", { class: "cmd", text: cmd })));
+      }
+      // The one next step that gets the yellow button: the first AI not ready, when none is ready.
+      function recommendedId() {
+        const progs = (self.data && self.data.order || []).map((k) => self.data.programs[k]);
+        if (progs.some((x) => x.ready)) return null;
+        const next = progs.find((x) => x.state === "signed_out" || x.state === "wrong_login");
+        return next ? next.id : null;
+      }
+      const keys = new Map();
+      function update() {
+        const d = self.data;
+        errBox.textContent = self.error && !d ? `Couldn’t check your AI: ${self.error}` : "";
+        if (!d) { cards.replaceChildren(h("p", { class: "status-line muted" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Checking this Mac…")); return; }
+        const setting = d.director.setting;
+        for (const r of radios) { r.input.checked = r.v === setting; r.input.disabled = self.busy.has("choice"); }
+        help.textContent = Logic.AI_CHOICE_HELP[setting] || "";
+        const now = Logic.aiNowLine(d);
+        nowLine.textContent = now.text;
+        nowLine.classList.toggle("warn", now.warn);
+        if (cards.firstChild && !cards.firstChild.classList.contains("ai-card")) cards.replaceChildren();
+        for (const id of d.order) {
+          const prog = d.programs[id];
+          let box = cardEls.get(id);
+          if (!box) { box = h("section", { class: "ai-card", id: `ai-card-${id}`, "aria-label": prog.name }); cardEls.set(id, box); cards.append(box); }
+          // Rebuilt only when something on it changed, so a poll never moves the keyboard focus.
+          const key = JSON.stringify([prog.state, prog.plan, prog.signin && [prog.signin.id, prog.signin.status], self.busy.has(id), recommendedId(), prog.sign_in.terminal, prog.terminal_watch]);
+          if (keys.get(id) !== key) { keys.set(id, key); box.replaceChildren(...card(prog)); }
+          box.classList.toggle("focus", opts.focus === id);
+        }
+      }
+      this.listeners.add(update);
+      this.mounted += 1;
+      update();
+      this.load().then(() => this.schedule());
+      return {
+        el, update,
+        focus(id) { opts.focus = id; update(); const c = cardEls.get(id); if (c) c.scrollIntoView({ block: "nearest" }); },
+        destroy() { self.listeners.delete(update); self.mounted = Math.max(0, self.mounted - 1); self.schedule(); },
+      };
+    },
+    current: null,
+    open(focus) {
+      const dlg = $("#ai-dialog");
+      if (!dlg) return;
+      if (!this.current) {
+        this.current = this.panel({ id: "dlg", focus: focus || null });
+        $(".ai-dialog-body", dlg).replaceChildren(this.current.el);
+        // Toasts go inside the dialog while it is open: a modal dialog covers everything else.
+        const toasts = $("#toasts");
+        dlg.append(toasts);
+        dlg.addEventListener("close", () => {
+          if (this.current) this.current.destroy();
+          this.current = null;
+          $(".ai-dialog-body", dlg).replaceChildren();
+          document.body.append(toasts);
+        }, { once: true });
+        if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", "");
+      }
+      if (focus) setTimeout(() => this.current && this.current.focus(focus), 50);
+    },
+  };
+  function syncAiButton() {
+    const btn = $("#ai-btn");
+    if (!btn) return;
+    const b = Logic.aiButton(AiPanel.data);
+    btn.dataset.state = b.state;
+    $(".long", btn).textContent = b.long;
+    $(".short", btn).textContent = b.short;
+    btn.setAttribute("aria-label", b.state === "ready" ? `${b.long} plans your videos. Connect your AI` : "Connect your AI");
+    btn.title = b.state === "ready" ? `${b.long} plans your videos` : "Connect your AI";
+  }
+  $("#ai-btn").addEventListener("click", () => AiPanel.open());
+  $("#ai-dialog-close").addEventListener("click", () => $("#ai-dialog").close());
 
   // ---------------------------------------------------------------------------------------------
   // Step 1: images
@@ -2087,6 +2365,7 @@
         h("strong", { text: "We couldn’t read your idea this time." }),
         h("p", { text: p.busy ? `The director is busy (${p.busy.message}). Try again when it’s done.` : "Try again, or make images of the whole idea." }),
         h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-selected", disabled: !!p.busy, onclick: readIdea }, icon("retry"), "Try again"),
+          p.last_error ? connectButton(p.last_error.reason, p.last_error.message, p.last_error.provider) : null,
           h("button", { type: "button", class: "btn btn-quiet", text: "Make images of the whole idea", onclick: () => tpost(`/api/projects/${pid}/things/skip`) }))));
       if (t.status === "single" || t.status === "whole_scene") return null;
       if (t.status === "scenes") return scenesSummary(p, t);
@@ -2437,7 +2716,7 @@
           !retry ? null
             : retry === "setup" ? () => { dismissError(p); retrySetup(); }
             : async () => { dismissError(p); try { state.project = await api("POST", `/api/projects/${pid}/shots/${shot.id}/images`, {}); update(); } catch (e) { toastError(e); } },
-          () => dismissError(p)));
+          () => dismissError(p), p.last_error.reason, p.last_error.provider));
       }
       const failShown = setup === "blocked" && bootFail && !bootFail.dismissed && !errorShown;
       if (failShown) statusKids.push(errorNotice(bootFail.message, retrySetup, () => BootFail.dismiss(pid)));
@@ -2753,7 +3032,7 @@
           if (!step) { toast("The image for those clips is no longer there. Approve an image to make new clips.", { tone: "error" }); update(); return; }
           api("POST", `/api/projects/${pid}/clips`, { image_ids: [step.image] })
             .then((fresh) => { state.project = fresh; update(); }).catch(toastError);
-        } : null, () => dismissError(p)));
+        } : null, () => dismissError(p), p.last_error.reason, p.last_error.provider));
       }
       const lines = [];
       if (directing) lines.push(h("span", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), `${p.busy.message}…`));
@@ -2852,6 +3131,7 @@
       if (view && view.update) view.update();
     }).catch(() => {});
     loadModels();
+    AiPanel.load().then(() => AiPanel.schedule());   // a sign-in running since before a reload: keep watching
     onRoute();
     // Resume pending steps for other projects (e.g. clips for a second image) after a reload.
     try {
@@ -2864,6 +3144,8 @@
     } catch (_) { /* storage unavailable */ }
     setInterval(() => { if (view && view.wantsList && state.projects) view.update(); }, 60000); // refresh "2m ago"
     setInterval(loadHealth, 60000);
+    // The top bar's AI, signed in elsewhere too (quicker while a sign-in runs: AiPanel.schedule).
+    setInterval(() => { if (!AiPanel.mounted && !AiPanel.timer) AiPanel.load().then(() => AiPanel.schedule()); }, 60000);
   }
   start();
 })();

@@ -31,7 +31,8 @@ non-interactive mode::
   credentials (``apiKeySource``); anything but the plan login ("none") and the process is stopped
   before it asks anything. ``--bare`` is not used: bare mode ignores the subscription login.
 * The studio never reads, copies or stores the CLI's login. Signing in happens only in Anthropic's
-  own flow: the person runs ``claude`` in Terminal and signs in. ``cli_status`` asks
+  own flow: from the studio's "Connect your AI" panel (``ai_connect``: it runs the official
+  ``claude auth login --claudeai``, which opens Anthropic's sign-in page), or in Terminal. ``cli_status`` asks
   ``claude auth status`` (local, uses none of the plan) and keeps only signed in yes/no, the kind
   of login and the plan name; the answer is cached (``STATUS_TTL_*``) so page loads don't start
   a process each time. A check never holds up anything else: one check runs at a time per
@@ -364,27 +365,44 @@ def _status_key(configured: str, spec: CliSpec) -> str:
 
 
 def _public(st: dict) -> dict:
-    return {k: v for k, v in st.items() if k != "_at"}
+    return {k: v for k, v in st.items() if not k.startswith("_")}
 
 
-def cli_status(configured: str = "", refresh: bool = False, spec: CliSpec | None = None, wait: bool = False) -> dict:
+def cli_status(configured: str = "", refresh: bool = False, spec: CliSpec | None = None, wait: bool = False,
+               fresh: bool = False) -> dict:
     """Whether the CLI (the Claude CLI, or ``spec``'s) is installed and signed in with the person's
     plan (cached; uses none of the plan: ``claude --version`` and ``claude auth status`` are local).
     Keeps only what the studio needs: never the account's email, organisation or any part of the login.
 
     Never holds anything up: one check runs at a time per program, and while it runs everyone else
     gets the last known status (marked ``checking``), or "checking" when none is known yet. Only a
-    real call passes ``wait`` (it then waits up to CHECK_WAIT seconds for the running check)."""
+    real call passes ``wait`` (it then waits up to CHECK_WAIT seconds for the running check).
+
+    ``fresh`` (a sign-in that may just have finished): the answer of a check that started after this
+    call, never an older one. A check already running may have asked before the sign-in ended, so
+    this waits for it and then checks again (or takes a check someone else started after this call)."""
     spec = spec or CLAUDE
+    if not fresh:
+        return _public(_status(configured, refresh, spec, wait))
+    asked = time.time()
+    end = time.monotonic() + 2 * CHECK_WAIT
+    while True:
+        st = _status(configured, True, spec, True)
+        if (st.get("_started") or 0) >= asked or time.monotonic() > end:
+            return _public(st)
+
+
+def _status(configured: str, refresh: bool, spec: CliSpec, wait: bool) -> dict:
     key = _status_key(configured, spec)
     with _STATUS_LOCK:
         cached = _STATUS.get(key)
         if cached and not refresh and time.time() - cached["_at"] < (
                 STATUS_TTL_READY if cached["ready"] else STATUS_TTL_NOT_READY):
-            return _public(cached)
+            return cached
         running = _CHECKING.get(key)
         mine = running is None
         if mine:
+            started = time.time()
             running = _CHECKING[key] = threading.Event()
     if not mine:
         if wait:
@@ -392,7 +410,7 @@ def cli_status(configured: str = "", refresh: bool = False, spec: CliSpec | None
             with _STATUS_LOCK:
                 cached = _STATUS.get(key) or cached
         if cached:
-            return {**_public(cached), "checking": not running.is_set()}
+            return {**cached, "checking": not running.is_set()}
         return {"installed": None, "path": None, "found_by": None, "version": None, "signed_in": None,
                 "login": None, "plan": None, "ready": False, "checking": True, "checked_at": None,
                 "message": f"Checking whether {spec.cli} is installed and signed in."}
@@ -402,10 +420,13 @@ def cli_status(configured: str = "", refresh: bool = False, spec: CliSpec | None
     finally:
         with _STATUS_LOCK:
             if st is not None:
-                _STATUS[key] = {**st, "_at": time.time()}
+                old = _STATUS.get(key)
+                # An older check never replaces a newer answer (say "signed out" over a new "ready").
+                if old is None or old.get("_started", 0) <= started:
+                    _STATUS[key] = {**st, "_at": time.time(), "_started": started}
             _CHECKING.pop(key, None)
         running.set()
-    return st
+    return {**st, "_started": started}
 
 
 def _check(configured: str, spec: CliSpec) -> dict:

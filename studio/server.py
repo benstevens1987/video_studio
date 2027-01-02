@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .ai_connect import ConnectError
 from .comfy import ComfyError
 from .cli_director import CLI_MODELS
 from .codex_director import CODEX_EFFORTS
@@ -35,6 +36,24 @@ DRAIN_LIMIT = 64 * 1024 * 1024   # an unread body up to this size is read and dr
 ID = r"([0-9a-f]+)"
 
 ROUTES: list[tuple[str, re.Pattern, str]] = []
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "[::1]")
+
+
+class Forbidden(Exception):
+    """A request the studio refuses (403): a route that starts a program, not sent by the studio's own page."""
+
+
+def allowed_host(host_header: str, bind_host: str, port: int) -> bool:
+    """Is ``host_header`` this studio (localhost, or the address it was started on, with its port)?
+    Refuses a page of another site that reaches the studio through a name of its own (DNS rebinding)."""
+    m = re.fullmatch(r"(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?", (host_header or "").strip())
+    if not m or not m.group(2) or int(m.group(2)) != int(port):
+        return False
+    name = m.group(1).lower()
+    names = set(LOCAL_HOSTS)
+    if bind_host and bind_host not in ("0.0.0.0", "::", ""):
+        names.add(f"[{bind_host}]" if ":" in bind_host else bind_host.lower())
+    return name in names
 
 
 def route(method: str, pattern: str):
@@ -157,6 +176,34 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
                 raise ProjectError("The studio pipeline is not running.")
             return studio
 
+        def _from_the_app(self, what: str = "connect your AI") -> dict:
+            """For routes that start a program (task 06b), or that change which program the studio runs
+            (PATCH /api/settings: claude_cli_path, codex_cli_path, comfy_url, the ComfyUI folders):
+            accept them only from the studio's own page, so another website open in the browser can't
+            trigger them. A JSON POST only (a form or an
+            image from another site can't send one without the browser asking first, and the studio
+            never says yes to that), to this studio's own address (Host), from its own page (Origin and,
+            when the browser sends it, Sec-Fetch-Site). Returns the JSON body."""
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                raise Forbidden("This needs a JSON request from the studio's own page.")
+            host = self.headers.get("Host") or ""
+            bind, port = self.server.server_address[:2]
+            if not allowed_host(host, str(bind), port):
+                raise Forbidden(f"Open the studio at http://localhost:{port} on this Mac to {what}.")
+            if (self.headers.get("Origin") or "") != f"http://{host}":
+                raise Forbidden("Refused: this request didn't come from the studio's own page.")
+            site = self.headers.get("Sec-Fetch-Site")
+            if site is not None and site != "same-origin":
+                raise Forbidden("Refused: this request didn't come from the studio's own page.")
+            return self._json_body()
+
+        def _program(self) -> str:
+            name = self._from_the_app().get("program")
+            if name not in ("claude", "chatgpt"):
+                raise ConnectError("program must be claude or chatgpt.")
+            return name
+
         # -- dispatch --------------------------------------------------------
         def _dispatch(self, method: str):
             self._json_cache = None   # one handler may serve several requests on a kept-alive connection
@@ -175,7 +222,9 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
                         return getattr(self, name)(*match.groups())
                     except NotFound:   # a missing project, shot, candidate or reference
                         return self._error(404, "Not found.")
-                    except (ReferenceError, ProjectError, SettingsError) as e:
+                    except Forbidden as e:
+                        return self._error(403, str(e))
+                    except (ReferenceError, ProjectError, SettingsError, ConnectError) as e:
                         return self._error(400, str(e))
                     except DirectorError as e:
                         return self._error(502, str(e))
@@ -279,6 +328,27 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
             # (cli_director) and a check that is running never holds this up.
             self._json(200, self._need_studio().health(refresh=self._query().get("refresh") in ("1", "true")))
 
+        # -- studio: connect your AI (task 06b) -----------------------------------------
+        @route("GET", r"/api/ai")
+        def ai_status(self):
+            s = self._need_studio()
+            self._json(200, s.signins.status(s.settings.all(), refresh=self._query().get("refresh") in ("1", "true")))
+
+        @route("POST", r"/api/ai/sign-in")
+        def ai_sign_in(self):
+            s = self._need_studio()
+            self._json(202, s.signins.start(self._program()))
+
+        @route("POST", r"/api/ai/sign-in/cancel")
+        def ai_sign_in_cancel(self):
+            s = self._need_studio()
+            self._json(200, s.signins.cancel(self._program()))
+
+        @route("POST", r"/api/ai/terminal")
+        def ai_terminal(self):
+            s = self._need_studio()
+            self._json(200, s.signins.open_terminal(self._program()))
+
         @route("GET", r"/api/settings")
         def get_settings(self):
             self._json(200, self._need_studio().settings.public())
@@ -286,7 +356,9 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         @route("PATCH", r"/api/settings")
         def patch_settings(self):
             s = self._need_studio()
-            out = s.settings.update(self._json_body())
+            # Settings name programs and folders the studio runs (the CLI paths, ComfyUI's address and
+            # folders): changed only from the studio's own page, with the same checks as signing in.
+            out = s.settings.update(self._from_the_app("change its settings"))
             s._installed_cache = (0.0, None)
             self._json(200, out)
 

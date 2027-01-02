@@ -7,6 +7,11 @@ arguments, environment, working folder (and what was in it) and stdin.
 
 scenario.json: {"mode": ..., "answer": {...}, "auth": {...}, "api_key_source": "none", "ok_calls": 0,
                 "auth_delay": seconds ``auth status`` takes}
+``claude auth login`` (task 06b) follows "login": {"mode": "ok" | "ok_stay" | "fail" | "hang", "delay": s,
+"plan": "pro"}: "ok" signs in after ``delay`` seconds (it writes the new "auth" into scenario.json) and
+ends; "ok_stay" signs in but keeps running (waiting for Enter, as an interactive sign-in can); "fail"
+ends with an error; "hang" never finishes. It prints a sign-in link with a secret-looking state (the
+studio must never show or keep it) and writes its process id to ``login.pid``.
 modes: ok | not_signed_in | plan_limit | offline | sleep | bad_answer | no_structured | too_old |
        api_key | is_error_connection | busy | ok_then_limit (the first ``ok_calls`` calls are ok)
 """
@@ -55,12 +60,42 @@ def arg(name: str):
     return a[a.index(name) + 1] if name in a else None
 
 
+def sign_in(sc: dict, args: list) -> int:
+    (HERE / "login.pid").write_text(str(os.getpid()))
+    log({"argv": args, "env": dict(os.environ), "cwd": os.getcwd(), "cwd_listing": os.listdir(os.getcwd()),
+         "stdin_tty": sys.stdin.isatty(), "pid": os.getpid()})
+    login = sc.get("login") or {}
+    mode = login.get("mode", "ok")
+    print("Opening browser to sign in…")
+    print("If the browser didn't open, visit: https://claude.ai/oauth/authorize?code=true&client_id=x&"
+          "state=SECRET-STATE-abc123&code_challenge=SECRET-CHALLENGE", flush=True)
+    if mode == "fail":
+        sys.stderr.write("OAuth error: something went wrong signing in\n")
+        return 1
+    if mode == "hang":
+        while True:
+            time.sleep(1)
+    time.sleep(login.get("delay", 0.3))
+    fresh = scenario()
+    fresh["auth"] = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": login.get("plan", "pro"),
+                     "email": "person@example.com", "orgName": "Secret Org"}
+    tmp = HERE / "scenario.json.tmp"
+    tmp.write_text(json.dumps(fresh))
+    tmp.replace(HERE / "scenario.json")
+    print("Login successful.", flush=True)
+    if mode == "ok_stay":
+        sys.stdin.read()          # waits for Enter (the studio never sends anything)
+    return 0
+
+
 def main() -> int:
     sc = scenario()
     args = sys.argv[1:]
     if args == ["--version"]:
         print("2.1.300 (Claude Code)")
         return 0
+    if args[:2] == ["auth", "login"]:
+        return sign_in(sc, args)
     if args[:2] == ["auth", "status"]:
         log({"argv": args, "env": dict(os.environ), "cwd": os.getcwd()})
         time.sleep(sc.get("auth_delay", 0))       # a slow or hung CLI
