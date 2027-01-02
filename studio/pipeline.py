@@ -22,6 +22,7 @@ from pathlib import Path
 
 from . import local_comfy, media, workflows
 from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
+from . import cli_director
 from .director import (DIRECTOR_MAX_TOKENS, FIXED_EFFORT, BudgetError, DirectorError, OfflineDirector, call_cost, estimate_tokens,
                        fill_look, make_director, model_price, needs_look, normalise_prompts)
 from .models import ModelRegistry
@@ -88,6 +89,7 @@ class Studio(BuildMixin):
         self.projects = ProjectStore(data_dir)
         self._backend_override = backend
         self._director_override = director
+        self._director_live: dict[str, dict] = {}     # pid -> the director call running now (to stop it)
         self._queue: list[tuple[str, str]] = []      # (project_id, candidate_id)
         self._cancel: set[str] = set()
         self._running: tuple[str, str] | None = None
@@ -127,15 +129,29 @@ class Studio(BuildMixin):
     def director(self):
         d = self._director_override if self._director_override is not None else make_director(self.settings.all())
         # Paid calls are checked against the monthly budget before they are sent, and counted after.
+        # Calls on the Claude plan (the Claude CLI) are never held against the budget.
         if hasattr(d, "budget"):
-            d.budget = self.settings
+            d.budget = None if getattr(d, "plan_based", False) else self.settings
             d.stats = self.settings.director_stat
         return d
 
     def stop(self):
+        """Stop the studio: the GPU worker, and any director call still running (its CLI process)."""
         self._stop = True
         with self._qcond:
             self._qcond.notify_all()
+        for live in list(self._director_live.values()):
+            live["event"].set()
+        cli_director.stop_all()
+
+    def stop_director(self, pid: str, test=None) -> bool:
+        """Stop the project's running director call (its CLI process) when ``test(call)`` says so.
+        ``call``: {"action", "pending_id", "build_id", ...}. Returns True when one was stopped."""
+        live = self._director_live.get(pid)
+        if live and (test is None or test(live)):
+            live["event"].set()
+            return True
+        return False
 
     def _recover(self):
         """After a restart, put interrupted work back in the queue."""
@@ -162,14 +178,43 @@ class Studio(BuildMixin):
                 if changed:
                     self.projects._save(p)
 
-    def health(self) -> dict:
-        h = {"comfyui": self.backend.health(), "ffmpeg": bool(media.which("ffmpeg")),
-             "sips": bool(media.which("sips")), "mock_mode": bool(self.settings.get("mock_mode"))}
+    def cli_status(self, refresh: bool = False) -> dict:
+        """Is the Claude CLI installed and signed in with a Claude plan? Cached (see cli_director):
+        checking uses none of the plan, and page loads don't start a process every time."""
+        return cli_director.cli_status(self.settings.get("claude_cli_path") or "", refresh=refresh)
+
+    def director_status(self, refresh: bool = False) -> dict:
+        """Which director is in use and whether it can work, for /api/health and the start-up line."""
+        provider = self.settings.get("director_provider", "auto")
+        cli = None
+        if self._director_override is None and (provider in ("auto", "claude_cli") or refresh):
+            cli = self.cli_status(refresh)
         try:
             d = self.director()
-            h["director"] = {**d.info(), "ok": True}
+            out = {**d.info(), "ok": True, "setting": provider}
         except DirectorError as e:
-            h["director"] = {"provider": "claude", "ok": False, "error": str(e)}
+            out = {"provider": provider, "ok": False, "error": str(e), "setting": provider}
+        if cli is not None:
+            out["claude_cli"] = cli
+            if out.get("provider") == "claude_cli" and not cli["ready"]:
+                out.update(ok=False, error=cli["message"])
+        name = out.get("provider")
+        if name == "claude_cli":
+            out["summary"] = (f"Claude CLI on your Claude plan ({out.get('model')}, effort {out.get('effort')}): "
+                              + ("ready" if out["ok"] else "not ready. " + (cli or {}).get("message", out.get("error", ""))))
+        elif name == "claude":
+            out["summary"] = f"Claude API with your API key ({out.get('model')}), billed per use"
+        elif name == "offline":
+            out["summary"] = "the free offline templates" + (
+                f" (the Claude CLI isn't ready: {cli['message']})" if cli and not cli["ready"] and provider == "auto" else "")
+        else:
+            out["summary"] = str(name)
+        return out
+
+    def health(self, refresh: bool = False) -> dict:
+        h = {"comfyui": self.backend.health(), "ffmpeg": bool(media.which("ffmpeg")),
+             "sips": bool(media.which("sips")), "mock_mode": bool(self.settings.get("mock_mode"))}
+        h["director"] = self.director_status(refresh)
         return h
 
     # -- models --------------------------------------------------------------
@@ -484,9 +529,13 @@ class Studio(BuildMixin):
         if u.get("cost_usd") is not None:  # an unpriced fallback counts the amount held for it
             du["cost_usd"] = round(du["cost_usd"] + u["cost_usd"], 5)
         du["calls"] += 1
+        if u.get("plan"):
+            # On the Claude plan (the Claude CLI): counted as calls and tokens, never as spend.
+            du["plan_calls"] = du.get("plan_calls", 0) + 1
+            self.settings.record_plan_call(u)
         # The month's spend (Settings) is counted by the director itself (budget.settle); a director
         # without the budget hook (tests, other providers) is counted here.
-        if getattr(director, "budget", None) is None:
+        elif getattr(director, "budget", None) is None:
             self.settings.add_usage(u.get("cost_usd") or 0.0)
         director.last_usage = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
 
@@ -508,10 +557,16 @@ class Studio(BuildMixin):
             if pending_id:
                 p["pending"] = [x for x in p.get("pending", []) if x.get("id") != pending_id]
 
+        stop = threading.Event()
+
         def run():
             director = None
             try:
                 director = self.director()
+                if hasattr(director, "cancel_event"):
+                    director.cancel_event = stop          # a CLI director stops its process when this is set
+                self._director_live[pid] = {"event": stop, "action": action, "pending_id": pending_id,
+                                            **(error_extra or {})}
                 snapshot = self.projects.get(pid)
                 result = work(director, snapshot)
 
@@ -527,14 +582,27 @@ class Studio(BuildMixin):
                 if not isinstance(e, (DirectorError, ProjectError, ComfyError)):
                     traceback.print_exc()
 
+                reason = getattr(e, "reason", None)
+                if reason == "cancelled" and self._stop:
+                    return   # the app is closing: the call stays waiting and runs again after a restart
+
                 def fail(p):
                     p["busy"] = None
                     if director is not None:
                         self._record_usage(p, director)
                     drop_pending(p)
+                    if reason == "cancelled":
+                        # Stopped on purpose (the work was cancelled): not a failure to show or record.
+                        self.projects.log(p, f"Stopped the director ({action}): the work was cancelled.")
+                        return
+                    # Shown in the error notice. A failed call is never redone with the templates.
                     p["last_error"] = {"action": action, "message": str(e), "at": now(), **(error_extra or {})}
-                    if isinstance(e, BudgetError):
-                        p["last_error"]["reason"] = "budget"  # stopped before sending: nothing was charged
+                    if reason:
+                        # budget: stopped before sending, nothing was charged; plan_limit, not_signed_in,
+                        # not_installed, offline, timeout, bad_answer...: from the Claude CLI director.
+                        p["last_error"]["reason"] = reason
+                    if getattr(e, "resets_at", None):
+                        p["last_error"]["resets_at"] = e.resets_at
                     if on_error:
                         on_error(p, str(e))
                     self.projects.log(p, f"Director error ({action}): {e}")
@@ -547,6 +615,8 @@ class Studio(BuildMixin):
             try:
                 run()
             finally:
+                if (self._director_live.get(pid) or {}).get("event") is stop:
+                    self._director_live.pop(pid, None)
                 self._advance(pid)  # the director is free again: start the next waiting item
         threading.Thread(target=run_then_advance, daemon=True, name=f"director-{action}").start()
 
@@ -1305,11 +1375,15 @@ class Studio(BuildMixin):
         """Stop the example clips: drop clip work still waiting for the director, cancel queued and
         running clips, and drop clips that a director call already under way would add. Finished
         clips are kept."""
+        dropped: set = set()
+
         def fn(p):
             s = self._hero(p)
             vids = {v["id"] for v in s["videos"]}
-            p["pending"] = [x for x in p.get("pending", [])
-                            if not (x.get("t") == "clips" or (x.get("t") == "changes" and x.get("candidate_id") in vids))]
+            keep = [x for x in p.get("pending", [])
+                    if not (x.get("t") == "clips" or (x.get("t") == "changes" and x.get("candidate_id") in vids))]
+            dropped.update(x["id"] for x in p.get("pending", []) if x not in keep)
+            p["pending"] = keep
             for r in p.get("clip_rounds", []):
                 if r.get("status") == "active":
                     r["status"] = "cancelled"
@@ -1319,10 +1393,14 @@ class Studio(BuildMixin):
                     self._cancel_candidate(p, v)
             self.projects.log(p, "Cancelled the example clips still on their way.")
         self.projects.mutate(pid, fn)
+        # A director call writing a clip's prompt right now is stopped too (it saves plan usage).
+        self.stop_director(pid, lambda live: live.get("pending_id") in dropped)
         return self.projects.get(pid)
 
     def _advance(self, pid: str) -> None:
         """Start the next director item waiting in ``p["pending"]`` if the director is free."""
+        if self._stop:
+            return    # closing: nothing new starts (waiting items run after a restart)
         while True:
             with self.projects.lock:
                 try:
@@ -1823,10 +1901,13 @@ class Studio(BuildMixin):
             d = self.director()
         except DirectorError:
             d = OfflineDirector()
-        paid = not isinstance(d, OfflineDirector) and getattr(d, "name", "") != "offline"
+        claude = not isinstance(d, OfflineDirector) and getattr(d, "name", "") != "offline"
+        # On the Claude plan (the Claude CLI): calls and tokens, no money, and the budget doesn't apply.
+        plan = claude and bool(getattr(d, "plan_based", False))
+        paid = claude and not plan
         model = getattr(d, "model", None) or self.settings.get("director_model")
         effort = getattr(d, "effort", None) or self.settings.get("director_effort") or "high"
-        auto_review = bool(self.settings.get("auto_review")) and paid
+        auto_review = bool(self.settings.get("auto_review")) and claude
         # Only the reference pictures that are really sent (as _reference_images picks them).
         refs = list(self._sendable_references(self._references(p["brief"])))[:6]
         concept = self._concept(p) if p.get("concept_id") else None
@@ -1903,7 +1984,7 @@ class Studio(BuildMixin):
         max_gap = 0.0   # the most the last call can cost above its typical cost
         for (action, images), count in merged.items():
             eff = FIXED_EFFORT.get(action, effort)
-            measured = self.settings.director_stat(model, action, eff) if paid else None
+            measured = self.settings.director_stat(model, action, eff) if claude else None
             inp, out, basis = estimate_tokens(action, eff, images, measured=measured)
             one = (call_cost(model, inp, out) if paid else 0.0)
             cost = None if one is None else round(one * count, 4)
@@ -1923,7 +2004,16 @@ class Studio(BuildMixin):
         # may be the last, so take the one whose most is furthest above its typical cost.
         worst_case = round(total_cost + max_gap, 4) if priced and paid else (0.0 if not paid else None)
         budget = self.settings.budget_state(extra_usd=worst_case or 0.0)
-        if not paid:
+        n_calls = sum(x["count"] for x in lines)
+        if plan:
+            for x in lines:
+                x["cost_usd"] = None
+            budget["fits"] = True
+            budget["applies"] = False
+            message = (f"{n_calls} Claude call{'s' if n_calls != 1 else ''} through the Claude CLI on your Claude plan "
+                       f"(about {total_in + total_out:,} tokens). They use your plan's usage limits, not money, so "
+                       f"the monthly budget doesn't apply." if n_calls else "No Claude calls are needed for this.")
+        elif not paid:
             message = "The offline director is free: this costs nothing."
         elif not priced:
             message = (f"The studio doesn't know what {model} costs, so it can't estimate this"
@@ -1939,10 +2029,11 @@ class Studio(BuildMixin):
             message = f"About ${total:.2f} for the director" + (
                 f"; ${budget['remaining_usd']:.2f} of your ${budget['monthly_budget_usd']:.2f} monthly budget is left."
                 if budget["limited"] else " (no monthly budget set).")
-        return {"step": step, "provider": "claude" if paid else "offline", "model": model if paid else None,
-                "effort": effort if paid else None, "priced": priced, "auto_review": auto_review,
+        return {"step": step, "provider": getattr(d, "name", "claude") if claude else "offline",
+                "model": model if claude else None, "plan": plan,
+                "effort": effort if claude else None, "priced": priced, "auto_review": auto_review,
                 "plan_look": plan_needed and step in ("images", "video"),
-                "calls": lines, "total_calls": sum(x["count"] for x in lines),
+                "calls": lines, "total_calls": n_calls,
                 "input_tokens": total_in, "output_tokens": total_out, "cost_usd": total if paid else 0.0,
                 "max_call_cost_usd": round(max_call, 4) if priced else None,
                 "worst_case_usd": worst_case,

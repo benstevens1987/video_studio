@@ -25,8 +25,9 @@ Shot states: waiting -> image_prompts -> image -> clip_prompts -> clip -> done, 
 ``failed_step`` and ``error``). A failed shot doesn't stop the others; ``retry_build_shot`` tries
 that one again and ``redo_build_shot`` makes any one shot again without touching the rest.
 
-Build statuses: running | paused (by you, by the monthly director limit, or because the theme is no
-longer approved) | joining (the MP4 is being made) | done | needs_retry (some shots failed) | failed
+Build statuses: running | paused (by you, by the monthly director limit, by the Claude plan's usage
+limit or another Claude CLI problem such as being signed out, or because the theme is no longer
+approved) | joining (the MP4 is being made) | done | needs_retry (some shots failed) | failed
 (the join failed) | cancelled.
 """
 from __future__ import annotations
@@ -39,6 +40,8 @@ BUILD_OPEN = ("running", "paused", "joining")        # a build that is still on 
 IN_PROGRESS = ("image_prompts", "image", "clip_prompts", "clip")
 DIRECTOR_CALL_SECONDS = 25      # one director call (Claude); the offline director takes about no time
 JOIN_SECONDS = 20               # ffmpeg joining the shots
+# Director failures that pause the build instead of failing the shot (the build carries on after Resume).
+PAUSE_ON = ("not_signed_in", "not_installed", "offline", "too_old")
 BASE_PICTURES = 4               # approved images the director sees when it writes a shot's prompt
 DEFAULT_DENOISE = 0.7
 
@@ -170,7 +173,8 @@ class BuildMixin:
                 raise ProjectError("Pick an uploaded music file (MP3, M4A, WAV...) for the music.")
         return rid
 
-    def _paid_director(self) -> bool:
+    def _slow_director(self) -> bool:
+        """True when director calls take real time (Claude, through the API or the CLI)."""
         try:
             d = self.director()
         except Exception:  # noqa: BLE001 - no director set up: the estimate uses the offline one
@@ -199,7 +203,7 @@ class BuildMixin:
         img_eta, img_basis = self._eta(img_m["id"])
         vid_eta, vid_basis = self._eta(vid_m["id"])
         calls = todo["images"] + todo["clips"]
-        director_s = DIRECTOR_CALL_SECONDS if self._paid_director() else 1
+        director_s = DIRECTOR_CALL_SECONDS if self._slow_director() else 1
         # Director calls overlap the GPU work, except the first one (nothing to run until it's written).
         work = todo["images"] * img_eta + todo["clips"] * vid_eta + (director_s if calls else 0) + JOIN_SECONDS
         ahead = self.queue()["total_eta_seconds"]
@@ -226,8 +230,10 @@ class BuildMixin:
             "consistency": {"method": method, "base_image_id": base_id if method == "image_to_image" else None,
                             "denoise": denoise, "approved_images_shown": min(BASE_PICTURES, len(base))},
             "music_reference_id": music,
-            "director": {"cost_usd": cost.get("cost_usd"), "message": cost.get("message"),
-                         "fits_budget": (cost.get("budget") or {}).get("fits", True)},
+            "director": {"provider": cost.get("provider"), "cost_usd": cost.get("cost_usd"),
+                         "calls": cost.get("total_calls", calls), "plan": bool(cost.get("plan")),
+                         "input_tokens": cost.get("input_tokens"), "output_tokens": cost.get("output_tokens"),
+                         "message": cost.get("message"), "fits_budget": (cost.get("budget") or {}).get("fits", True)},
             "message": (f"{todo['images']} images and {todo['clips']} clips to make for {n} shots, one job at a "
                         f"time: about {max(1, round((work + ahead) / 60))} min."),
         }
@@ -366,6 +372,8 @@ class BuildMixin:
     def cancel_build(self, pid: str) -> dict:
         """Stop the build: nothing new starts, queued and running jobs are cancelled. Finished shots
         (their images and clips) are kept; starting again makes only what is still missing."""
+        bid: list = []
+
         def fn(p):
             b = self._build(p)
             if b["status"] not in BUILD_OPEN + ("needs_retry", "failed"):
@@ -383,7 +391,11 @@ class BuildMixin:
             b.update(status="cancelled", pause_reason=None, finished_at=now(),
                      message=f"Cancelled. {made} finished shot{'s' if made != 1 else ''} kept.")
             self.projects.log(p, b["message"])
+            bid.append(b["id"])
         self.projects.mutate(pid, fn)
+        # The director call for one of its shots is stopped too (the Claude CLI process ends).
+        if bid:
+            self.stop_director(pid, lambda live: live.get("build_id") == bid[0])
         return self.projects.get(pid)
 
     # -- one shot again ----------------------------------------------------------------------------
@@ -671,7 +683,9 @@ class BuildMixin:
             b2, st2, _ = self._build_live(p2, bid, sid, want, gen)
             if st2 is None:
                 return
-            if (p2.get("last_error") or {}).get("reason") == "budget":
+            err = p2.get("last_error") or {}
+            reason = err.get("reason")
+            if reason == "budget":
                 # The monthly limit stopped the call before it was sent: pause, keep every finished shot.
                 if b2["status"] == "running":
                     self._build_pause(p2, b2, "budget",
@@ -679,6 +693,21 @@ class BuildMixin:
                                       f"wasn't asked for this shot (nothing was charged). Finished shots are kept. "
                                       f"Raise the monthly limit in Settings, or wait for next month, then press "
                                       f"Resume. ({message})")
+                return
+            if reason == "plan_limit":
+                # The Claude plan's usage limit (the Claude CLI director): pause, keep every finished shot.
+                if b2["status"] == "running":
+                    self._build_pause(p2, b2, "plan_limit",
+                                      f"Paused at shot {n} of {total}: your Claude plan's usage limit is reached, so "
+                                      f"the director couldn't write this shot. Finished shots are kept. Press Resume "
+                                      f"once the limit resets. ({message})")
+                return
+            if reason in PAUSE_ON:
+                # Not this shot's fault (signed out, not installed, no connection): every shot would fail
+                # the same way, so pause instead and let the person sort it out.
+                if b2["status"] == "running":
+                    self._build_pause(p2, b2, reason, f"Paused at shot {n} of {total}: {message} Finished shots are "
+                                                      f"kept. Press Resume when that's sorted.")
                 return
             self._build_fail(p2, st2, step, message)
 

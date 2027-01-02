@@ -1,6 +1,6 @@
 """The creative director: a frontier model that plans, writes prompts and reviews.
 
-Pixels are cheap (local ComfyUI), words are paid for (API), so the director
+Pixels are cheap (local ComfyUI), words cost plan usage or money, so the director
 is only used for small, high-leverage calls:
 
 * ``concepts``      brief (+ reference images) -> 3 creative directions with shot lists
@@ -19,9 +19,10 @@ The brief says what kind of video it is (``video_type``: advert, short film, mus
 video, explainer...). Prompts are worded for that kind; product, brand, audience and
 call to action only matter for adverts.
 
-``ClaudeDirector`` uses the Anthropic SDK (``pip install anthropic``) with
-structured JSON outputs. ``OfflineDirector`` is a free, template-based
-fallback so the studio also works with no API key.
+Three directors share the prompts and schemas (``PromptDirector``): ``ClaudeCliDirector``
+(cli_director.py) runs the installed Claude CLI on the person's own Claude plan, with no API
+key; ``ClaudeDirector`` uses the Anthropic SDK (``pip install anthropic``) with an API key, only
+when the person chooses it; ``OfflineDirector`` is the free, template-based director.
 """
 from __future__ import annotations
 
@@ -366,6 +367,7 @@ COPY_SCHEMA = _obj({"headline": STR, "tagline": STR, "cta": STR, "caption": STR,
 
 class BudgetError(DirectorError):
     """A paid call was stopped before it was sent because it would pass the monthly budget."""
+    reason = "budget"
 
 
 class BaseDirector:
@@ -392,106 +394,21 @@ class BaseDirector:
         return {"look": look, "prompts": (res or {}).get("prompts", [])}
 
 
-class ClaudeDirector(BaseDirector):
-    name = "claude"
-
-    def __init__(self, model: str = DEFAULT_MODEL, effort: str = "high", api_key: str | None = None):
-        super().__init__()
-        try:
-            import anthropic  # noqa: F401
-        except ImportError as e:
-            raise DirectorError("The 'anthropic' package is not installed (pip install anthropic).") from e
-        import anthropic
-        self._anthropic = anthropic
-        self.client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
-        self.model = model or DEFAULT_MODEL
-        self.effort = effort or "high"
-
-    def info(self) -> dict:
-        return {"provider": self.name, "model": self.model, "effort": self.effort,
-                "priced": model_price(self.model) is not None}
-
-    def estimate_call(self, action: str, content: list, effort: str | None = None,
-                      max_tokens: int = DIRECTOR_MAX_TOKENS) -> dict:
-        """Tokens and USD for this call, worked out before it is sent (cost None if unpriced).
-        ``cost_usd`` is the typical cost; ``max_cost_usd`` the most it can cost: its known input
-        plus ``max_tokens`` of output. The budget holds this; a dearer refusal fallback or a
-        longer real input than counted can still cost slightly more (see docs/API.md, "The limit")."""
-        eff = FIXED_EFFORT.get(action, effort or self.effort)
-        chars = sum(len(b.get("text", "")) for b in content if b.get("type") == "text")
-        images = sum(b.get("type") == "image" for b in content)
-        measured = self.stats(self.model, action, eff) if self.stats else None
-        inp, out, basis = estimate_tokens(action, eff, images, text_chars=chars, measured=measured)
-        return {"action": action, "input_tokens": inp, "output_tokens": out, "basis": basis,
-                "cost_usd": call_cost(self.model, inp, out),
-                "max_output_tokens": max_tokens, "max_cost_usd": call_cost(self.model, inp, max_tokens)}
+class PromptDirector(BaseDirector):
+    """The director's prompts and answer schemas, written once and shared by every director that
+    asks a model: ``ClaudeDirector`` (the Anthropic API, with a key) and ``ClaudeCliDirector``
+    (the installed Claude Code CLI, on the person's Claude plan; studio/cli_director.py). A
+    subclass only says how one call is sent: ``_call(action, content, schema, effort)`` gets the
+    content blocks (text, and images as base64 blocks) and the JSON schema of the answer, and
+    returns the answer as a dict. A ChatGPT director through the Codex CLI (task 06) would be one
+    more subclass of this class."""
+    name = "prompts"
+    # Directors that don't charge per call (a plan's usage limits instead) set this to True.
+    plan_based = False
 
     def _call(self, action: str, content: list, schema: dict, effort: str | None = None,
               max_tokens: int = DIRECTOR_MAX_TOKENS) -> dict:
-        a = self._anthropic
-        est = self.estimate_call(action, content, effort, max_tokens)
-        hold = self.budget.reserve(est["cost_usd"], self.model, action, max_usd=est["max_cost_usd"]) \
-            if self.budget else None
-        cost, usage = 0.0, None
-        try:
-            kwargs = dict(
-                model=self.model,
-                max_tokens=max_tokens,
-                betas=["server-side-fallback-2026-07-01"],
-                thinking={"type": "adaptive"},
-                system=SYSTEM,
-                messages=[{"role": "user", "content": content}],
-            )
-            # Refusal fallbacks route a declined request to another model server-side.
-            newer = {"fallbacks": "default",
-                     "output_config": {"effort": effort or self.effort,
-                                       "format": {"type": "json_schema", "schema": schema}}}
-            try:
-                try:
-                    resp = self.client.beta.messages.create(**kwargs, **newer)
-                except TypeError:
-                    # Older SDK builds don't know these parameters yet; send them as raw body fields.
-                    resp = self.client.beta.messages.create(**kwargs, extra_body=newer)
-            except a.AuthenticationError as e:
-                raise DirectorError("Anthropic API key was rejected. Check it in Settings.") from e
-            except a.RateLimitError as e:
-                raise DirectorError("The director is rate limited right now; try again in a minute.") from e
-            except a.APIStatusError as e:
-                raise DirectorError(f"Director API error ({e.status_code}): {getattr(e, 'message', e)}") from e
-            except a.APIConnectionError as e:
-                raise DirectorError("Couldn't reach the Anthropic API. Check your internet connection.") from e
-            u = resp.usage
-            plain = u.input_tokens or 0
-            cread = getattr(u, "cache_read_input_tokens", 0) or 0
-            cwrite = getattr(u, "cache_creation_input_tokens", 0) or 0
-            out = u.output_tokens or 0
-            # The model that answered: a refusal fallback may have served it.
-            served = getattr(resp, "model", None)
-            served = served if isinstance(served, str) and served else self.model
-            cost = call_cost(served, plain, out, cread, cwrite)
-            priced = cost is not None
-            if cost is None and est["max_cost_usd"] is not None:
-                # A fallback model with no known price answered: count the most the call could
-                # have cost (what the budget held) rather than nothing.
-                cost = est["max_cost_usd"]
-            usage = {"action": action, "effort": FIXED_EFFORT.get(action, effort or self.effort),
-                     "model": served, "requested_model": self.model,
-                     "input_tokens": plain + cread + cwrite, "output_tokens": out,
-                     "images": sum(b.get("type") == "image" for b in content),
-                     "cost_usd": cost, "priced": priced}
-            self.last_usage = usage
-        finally:
-            if self.budget:
-                self.budget.settle(hold, cost, usage)
-        if resp.stop_reason == "refusal":
-            raise DirectorError("The director declined this request. Try rewording the brief.")
-        if resp.stop_reason == "max_tokens":
-            raise DirectorError("The director's answer was cut off; try again.")
-        text = next((b.text for b in resp.content if b.type == "text"), "")
-        try:
-            return json.loads(text)
-        except ValueError as e:
-            raise DirectorError("The director returned an unreadable answer; try again.") from e
+        raise NotImplementedError
 
     @staticmethod
     def _images(images: list[tuple[str, bytes, str]]) -> list:
@@ -644,6 +561,107 @@ class ClaudeDirector(BaseDirector):
         return self._call("theme", content, _theme_schema([m["id"] for m in image_models],
                                                           [m["id"] for m in video_models]))
 
+
+class ClaudeDirector(PromptDirector):
+    name = "claude"
+
+    def __init__(self, model: str = DEFAULT_MODEL, effort: str = "high", api_key: str | None = None):
+        super().__init__()
+        try:
+            import anthropic  # noqa: F401
+        except ImportError as e:
+            raise DirectorError("The 'anthropic' package is not installed (pip install anthropic).") from e
+        import anthropic
+        self._anthropic = anthropic
+        self.client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+        self.model = model or DEFAULT_MODEL
+        self.effort = effort or "high"
+
+    def info(self) -> dict:
+        return {"provider": self.name, "model": self.model, "effort": self.effort,
+                "priced": model_price(self.model) is not None}
+
+    def estimate_call(self, action: str, content: list, effort: str | None = None,
+                      max_tokens: int = DIRECTOR_MAX_TOKENS) -> dict:
+        """Tokens and USD for this call, worked out before it is sent (cost None if unpriced).
+        ``cost_usd`` is the typical cost; ``max_cost_usd`` the most it can cost: its known input
+        plus ``max_tokens`` of output. The budget holds this; a dearer refusal fallback or a
+        longer real input than counted can still cost slightly more (see docs/API.md, "The limit")."""
+        eff = FIXED_EFFORT.get(action, effort or self.effort)
+        chars = sum(len(b.get("text", "")) for b in content if b.get("type") == "text")
+        images = sum(b.get("type") == "image" for b in content)
+        measured = self.stats(self.model, action, eff) if self.stats else None
+        inp, out, basis = estimate_tokens(action, eff, images, text_chars=chars, measured=measured)
+        return {"action": action, "input_tokens": inp, "output_tokens": out, "basis": basis,
+                "cost_usd": call_cost(self.model, inp, out),
+                "max_output_tokens": max_tokens, "max_cost_usd": call_cost(self.model, inp, max_tokens)}
+
+    def _call(self, action: str, content: list, schema: dict, effort: str | None = None,
+              max_tokens: int = DIRECTOR_MAX_TOKENS) -> dict:
+        a = self._anthropic
+        est = self.estimate_call(action, content, effort, max_tokens)
+        hold = self.budget.reserve(est["cost_usd"], self.model, action, max_usd=est["max_cost_usd"]) \
+            if self.budget else None
+        cost, usage = 0.0, None
+        try:
+            kwargs = dict(
+                model=self.model,
+                max_tokens=max_tokens,
+                betas=["server-side-fallback-2026-07-01"],
+                thinking={"type": "adaptive"},
+                system=SYSTEM,
+                messages=[{"role": "user", "content": content}],
+            )
+            # Refusal fallbacks route a declined request to another model server-side.
+            newer = {"fallbacks": "default",
+                     "output_config": {"effort": effort or self.effort,
+                                       "format": {"type": "json_schema", "schema": schema}}}
+            try:
+                try:
+                    resp = self.client.beta.messages.create(**kwargs, **newer)
+                except TypeError:
+                    # Older SDK builds don't know these parameters yet; send them as raw body fields.
+                    resp = self.client.beta.messages.create(**kwargs, extra_body=newer)
+            except a.AuthenticationError as e:
+                raise DirectorError("Anthropic API key was rejected. Check it in Settings.") from e
+            except a.RateLimitError as e:
+                raise DirectorError("The director is rate limited right now; try again in a minute.") from e
+            except a.APIStatusError as e:
+                raise DirectorError(f"Director API error ({e.status_code}): {getattr(e, 'message', e)}") from e
+            except a.APIConnectionError as e:
+                raise DirectorError("Couldn't reach the Anthropic API. Check your internet connection.") from e
+            u = resp.usage
+            plain = u.input_tokens or 0
+            cread = getattr(u, "cache_read_input_tokens", 0) or 0
+            cwrite = getattr(u, "cache_creation_input_tokens", 0) or 0
+            out = u.output_tokens or 0
+            # The model that answered: a refusal fallback may have served it.
+            served = getattr(resp, "model", None)
+            served = served if isinstance(served, str) and served else self.model
+            cost = call_cost(served, plain, out, cread, cwrite)
+            priced = cost is not None
+            if cost is None and est["max_cost_usd"] is not None:
+                # A fallback model with no known price answered: count the most the call could
+                # have cost (what the budget held) rather than nothing.
+                cost = est["max_cost_usd"]
+            usage = {"action": action, "effort": FIXED_EFFORT.get(action, effort or self.effort),
+                     "model": served, "requested_model": self.model,
+                     "input_tokens": plain + cread + cwrite, "output_tokens": out,
+                     "images": sum(b.get("type") == "image" for b in content),
+                     "cost_usd": cost, "priced": priced}
+            self.last_usage = usage
+        finally:
+            if self.budget:
+                self.budget.settle(hold, cost, usage)
+        if resp.stop_reason == "refusal":
+            raise DirectorError("The director declined this request. Try rewording the brief.")
+        if resp.stop_reason == "max_tokens":
+            raise DirectorError("The director's answer was cut off; try again.")
+        text = next((b.text for b in resp.content if b.type == "text"), "")
+        try:
+            return json.loads(text)
+        except ValueError as e:
+            raise DirectorError("The director returned an unreadable answer; try again.") from e
 
 # -- offline templates ------------------------------------------------------
 
@@ -887,7 +905,8 @@ class OfflineDirector(BaseDirector):
     def review(self, brief, references, concept, shot, items, kind="image"):
         return {"reviews": [{"candidate_id": i[0], "score": 0, "strengths": "", "issues": ""} for i in items],
                 "pick_id": items[0][0] if items else "",
-                "summary": "Automatic review needs the Claude director (add an Anthropic API key in Settings)."}
+                "summary": "Automatic review needs the Claude director: install Claude Code, run claude in Terminal "
+                           "and sign in with your Claude plan."}
 
     def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0):
         cam = (shot or {}).get("camera") or "slow push-in"
@@ -1023,19 +1042,26 @@ def offline_theme(director, brief, concept, hero, shots, image_models, video_mod
 
 
 def make_director(settings: dict) -> BaseDirector:
-    """Pick the director from settings; falls back to offline if Claude isn't usable."""
+    """Pick the director from settings (``director_provider``):
+
+    * ``claude_cli``: the installed Claude CLI on the person's Claude plan (no API key). If it isn't
+      installed or signed in, each call fails with a plain message; it never switches to the templates.
+    * ``claude``: the Anthropic API with the key in Settings (or ANTHROPIC_API_KEY). Only when chosen.
+    * ``offline``: the free templates.
+    * ``auto`` (the default): the Claude CLI when it is installed and signed in with a Claude plan,
+      otherwise the offline templates. Never the API key: that is used only when chosen.
+    """
+    from . import cli_director as cli      # cli_director imports this module
     provider = settings.get("director_provider", "auto")
-    if provider in ("claude", "auto"):
-        key = settings.get("anthropic_api_key") or None
-        try:
-            import os
-            if provider == "auto" and not (key or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
-                raise DirectorError("no key")
-            return ClaudeDirector(settings.get("director_model") or DEFAULT_MODEL,
-                                  settings.get("director_effort") or "high", key)
-        except DirectorError:
-            if provider == "claude":
-                raise
+    if provider == "claude":
+        return ClaudeDirector(settings.get("director_model") or DEFAULT_MODEL,
+                              settings.get("director_effort") or "high", settings.get("anthropic_api_key") or None)
+    if provider in ("claude_cli", "auto"):
+        path = settings.get("claude_cli_path") or ""
+        if provider == "claude_cli" or cli.cli_status(path)["ready"]:
+            return cli.ClaudeCliDirector(settings.get("director_cli_model") or cli.DEFAULT_CLI_MODEL,
+                                         settings.get("director_effort") or "high", path,
+                                         settings.get("director_cli_timeout_seconds") or cli.DEFAULT_TIMEOUT)
     return OfflineDirector()
 
 

@@ -48,16 +48,21 @@ endpoints and fields documented there.
 ## Information architecture
 App shell: collapsible **left sidebar** (Projects, Queue with live count badge, Models,
 Settings, theme toggle) and a **top status bar** showing: ComfyUI status (green "Connected ·
-Apple M1 Max" / amber "Demo mode" / red "ComfyUI offline"), director status ("Claude · claude-opus-5"
-or "Offline director"), queue chip ("3 jobs · ~14 min"; click opens the queue), and director spend
-this month vs `monthly_budget_usd` (`settings.director_budget`, see 3c).
+Apple M1 Max" / amber "Demo mode" / red "ComfyUI offline"), director status from `health.director`
+(`summary`, e.g. "Claude · your plan · opus", "Claude API · claude-opus-5" or "Offline director"; amber with
+`claude_cli.message` when the Claude CLI isn't ready), queue chip ("3 jobs · ~14 min"; click opens the
+queue), and, for the API director only, its spend this month vs `monthly_budget_usd`
+(`settings.director_budget`, see 3c). With the Claude CLI director show Claude calls this month instead
+(`settings.director_plan_usage.month_calls`): they use the plan's limits, not money.
 
 ### 1. First-run / setup checklist
-If `/api/health` shows ComfyUI offline or no models installed or no director key, show a friendly
+If `/api/health` shows ComfyUI offline or no models installed or no Claude director ready, show a friendly
 checklist card on the Projects page: ① Start ComfyUI (`./scripts/start.sh`), ② Download models
-(`python3 scripts/download_models.py --preset starter`, copy button), ③ Add an Anthropic API key
-(link to Settings) or carry on with the free offline director, ④ or "Try demo mode" (toggles
-`mock_mode`). Dismissible, and it returns if things break.
+(`python3 scripts/download_models.py --preset starter`, copy button), ③ Let Claude plan with your Claude
+plan: install Claude Code, open Terminal, run `claude` and sign in (copy button; no API key needed).
+`health.director.claude_cli.message` says what's missing; "Check again" → `GET /api/health?refresh=1`.
+Or carry on with the free offline director. ④ Or "Try demo mode" (toggles `mock_mode`). Dismissible, and
+it returns if things break. Never ask for or show the CLI's login: signing in happens only in Terminal.
 
 ### 2. Projects home (`#/projects`)
 Grid of project cards: thumbnail (chosen hero image or latest image, aspect-correct), name,
@@ -182,7 +187,8 @@ the design has to carry.
   (`shot_count`, `shots_to_make`, `shots_kept`), the models (`image_model.name`, `video_model.name`, from the
   approved theme: not chosen here), the time (`finishes_in_seconds`; a 30 s video is **over an hour** on the
   Mac, so say so plainly and that the page can be closed), the length it will come out at (`video_seconds`
-  vs `requested_seconds`), the director's cost (`director.message`, `director.fits_budget`) and `message`.
+  vs `requested_seconds`), the director's cost (`director.message`, `director.fits_budget`; with the Claude
+  CLI, `director.plan: true` and `director.calls` Claude calls on the plan, not money) and `message`.
   Refetch when music or the end card changes.
 - **Options before starting** (all optional): music (an uploaded audio file: MP3, M4A, WAV…; references
   now accept audio, `kind: "audio"`), the end card (default `brief.end_card`), and, behind an "advanced"
@@ -201,8 +207,11 @@ the design has to carry.
 - **Pause / Resume / Cancel**: `POST …/build/pause` (the job running now finishes; say so), `…/resume`,
   `…/cancel` (confirm; finished shots are kept, and starting again makes only what's missing).
 - **Why it paused** (`build.status: "paused"`, `build.pause_reason`): `you`; `budget` (the monthly director
-  limit: show `build.message` as is and link to Settings; Resume once the limit is raised); `theme` (the
-  theme was changed: link to the theme step; Resume after approving it again).
+  limit: show `build.message` as is and link to Settings; Resume once the limit is raised); `plan_limit` (the
+  Claude plan's usage limit: show `build.message` as is, it says when the limit resets when known; Resume
+  after that); `not_signed_in` / `not_installed` / `too_old` / `offline` (the Claude CLI: show the message,
+  which says what to do in Terminal; Resume when sorted); `theme` (the theme was changed: link to the theme
+  step; Resume after approving it again, and the build follows the new theme).
 - **A failed shot** (`state: "failed"`, `error`, `failed_step`): the other shots carry on; when they're done
   the build is `needs_retry` and `build.message` names the failed shots. Offer "Try again" on that shot
   (`can_retry` → `POST …/build/shots/<sid>/retry`).
@@ -228,7 +237,9 @@ Details in `docs/API.md` ("Look", "Director cost").
 - **Estimate before starting** (task 09): `GET /api/projects/<id>/director/estimate?step=images|clips|theme|video`
   (or `POST /api/director/estimate {step, brief}` before the video exists). Show `message`, or
   `cost_usd` as "about $0.17" with `total_calls`; `calls[]` has a `label`, `count` and `cost_usd` per
-  kind of call for a "what's included" list. `provider: "offline"` costs nothing. `priced: false` means
+  kind of call for a "what's included" list. `provider: "offline"` costs nothing. `plan: true`
+  (`provider: "claude_cli"`) means Claude calls on the person's Claude plan: show `message` ("N Claude calls
+  … use your plan's usage limits"), never dollars, and no budget warning. `priced: false` means
   the chosen model has no known price (`cost_usd: null`): say so, don't show $0. Refetch when the models,
   variations or approvals change.
 - **Monthly limit** (task 10): `GET /api/director/budget` or `settings.director_budget`: `spent_usd` of
@@ -237,7 +248,10 @@ Details in `docs/API.md` ("Look", "Director cost").
   clicks. Show the typical `cost_usd` as the estimate; each call is held at the most it can cost
   (`max_call_cost_usd`), so a step can be stopped while the typical total would still fit (`worst_case_usd` is what it needs: the typical total plus the most the last call can cost above its typical cost). The limit can be passed slightly when a dearer fallback model answers or the real input is longer than counted; say "about" rather than promising it is never passed. When a call is stopped, `last_error.reason` is `"budget"` and `last_error.message` already
   says what happened and what to do (raise the budget in Settings, use the offline director, or wait for
-  next month); offer a link to Settings instead of "Try again" until the budget is raised. Settings:
+  next month); offer a link to Settings instead of "Try again" until the budget is raised. The budget is
+  for the API director only: Claude CLI calls never count against it. Their errors (`last_error.reason`
+  `plan_limit` with `resets_at`, `not_signed_in`, `not_installed`, `offline`, `timeout`, `bad_answer`) go
+  in the same error notice with the message as is. Settings:
   `monthly_budget_usd` input (0 = no limit) and a meter; `director_model_priced: false` warns that the
   model can't be estimated or kept to a budget.
 
@@ -336,10 +350,15 @@ running the Wan 14B model.
 
 ### 7. Settings (`#/settings`)
 Sections: **ComfyUI** (URL with "Test connection" using `/api/health`, device and memory info,
-**Demo mode** toggle explaining placeholder outputs), **Director** (provider auto/Claude/offline,
-model select with `claude-opus-5` (default), `claude-opus-5-6` (newest Opus, cheaper),
-`claude-sonnet-5-6` (cheaper), `claude-haiku-5-5` (cheapest) and the others in `PRICING`, effort select, API key password field with "Saved (…abcd)" state and a Replace
-button, spend this month vs budget meter, budget input), **Generation defaults** (clip length,
+**Demo mode** toggle explaining placeholder outputs), **Director** (provider: Auto (Claude on your plan
+when signed in, else offline) / Claude on your plan (`claude_cli`) / Claude API with a key (`claude`) /
+Offline. For the Claude CLI: its status line (`health.director.claude_cli`), model select `opus`
+(default), `sonnet`, `haiku` (uses the plan's limits most slowly), `fable`, the program path
+(`claude_cli_path`, optional) and the time limit; Claude calls and tokens this month. For the API only: model
+select with `claude-opus-5` (default), `claude-opus-5-6` (newest Opus, cheaper),
+`claude-sonnet-5-6` (cheaper), `claude-haiku-5-5` (cheapest) and the others in `PRICING`, API key password
+field with "Saved (…abcd)" state and a Replace button, spend this month vs budget meter, budget input. The
+effort select is shared. An API key is never needed to use Claude), **Generation defaults** (clip length,
 variations, concepts count, auto-review toggle, free memory between stages
 toggle), **Appearance** (theme). Save each setting optimistically with a subtle "Saved" tick.
 
