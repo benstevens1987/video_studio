@@ -102,7 +102,8 @@ class ThingsMixin:
                 raise ProjectError("Wait until the idea has been read.")
             if "things" in data:
                 # Removed things are kept a while, so Undo brings one back with its pictures and approval.
-                items = T.clean_items(data["things"], t["items"] + t.get("removed", []))
+                uploads = {c["id"] for c in t.get("images", []) if c.get("source") == "upload"}
+                items = T.clean_items(data["things"], t["items"] + t.get("removed", []), uploads)
                 if not items:
                     raise ProjectError("Keep at least one thing, or carry on with one picture of the whole scene.")
                 kept = {x["id"] for x in items}
@@ -164,10 +165,14 @@ class ThingsMixin:
             return
         if rejected and thing.get("approved_id") == c["id"]:
             thing["approved_id"], thing["approved_upload"] = None, False
-            thing.pop("stale", None)
+            if thing.pop("stale", None):
+                c["stale_before_reject"] = True   # Undo gives this back too
             c["unapproved_by_reject"] = True
         elif not rejected and c.pop("unapproved_by_reject", None) and not thing.get("approved_id"):
+            stale = c.pop("stale_before_reject", None)
             self._set_thing_choice(t, thing, c)
+            if stale:
+                thing["stale"] = True   # it still may not match the words changed after it was approved
 
     def approve_thing(self, pid: str, tid: str, cid: str | None) -> dict:
         """Approve one picture per thing (replaces the earlier choice); ``cid`` None un-approves."""
@@ -200,14 +205,15 @@ class ThingsMixin:
                     f"Or carry on with one picture of the whole scene: we'll use your words alone, and the "
                     f"picture may look different.")}
 
-    def thing_plan(self, pid: str) -> dict:
+    def thing_plan(self, pid: str, models: list[str] | None = None) -> dict:
         """How many pictures "Make pictures" makes and about how long: one per quick model per thing without
-        an approved picture (or own photo)."""
+        an approved picture (or own photo). ``models``: the ones ticked in the chooser; the estimate uses the
+        same (at most two) that ``start_thing_pictures`` would pick from them."""
         p = self.projects.get(pid)
         if p is None:
             raise NotFound(pid)
         t = self._things(p)
-        models = self._thing_models(p)
+        models = self._thing_models(p, models or None)
         todo = [x for x in t["items"] if not x.get("approved_id")]
         n = len(todo) * len(models)
         secs = self.round_seconds(models, len(todo)) if models and todo else 0

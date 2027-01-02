@@ -508,7 +508,9 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
 
         @route("GET", rf"/api/projects/{ID}/things/pictures")
         def thing_plan(self, pid):
-            self._json(200, self._need_studio().thing_plan(pid))
+            q = self._query()
+            models = [m for m in q.get("models", "").split(",") if m] or None
+            self._json(200, self._need_studio().thing_plan(pid, models))
 
         @route("POST", rf"/api/projects/{ID}/things/pictures")
         def thing_pictures(self, pid):

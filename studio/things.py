@@ -69,13 +69,25 @@ _CONTAINER = re.compile(rf"\b(?:an?|the|one|his|her|their|some)?\s*((?:(?!{_STOP
                         rf"(?!{_STOP}\b)\w+)", re.I)
 _TRAIL = re.compile(rf"\s+{_STOP}$", re.I)
 # People the general word list doesn't know: "a bartender pours a pint".
+# "player", "driver" and "host" only when no machine or thing comes first: a record player, a DVD player, a
+# golf driver, a printer driver and a web host are not people.
+_NOT_PLAYER = "".join(f"(?<!{w} )" for w in ("record", "dvd", "cd", "mp3", "media", "music", "video", "vinyl",
+                                             "cassette", "tape", "blu-ray", "bluray", "minidisc", "audio", "disc", "game"))
+_NOT_DRIVER = "".join(f"(?<!{w} )" for w in ("golf", "printer", "device", "pile", "screw", "usb", "graphics", "disk"))
+_NOT_HOST = "".join(f"(?<!{w} )" for w in ("web", "server", "usb", "dns", "virtual"))
 _MORE_PEOPLE = re.compile(r"\b(bartenders?|barman|barmen|barmaid|barmaids|barkeeps?|bar staff|publican|landlord|landlady|"
-                          r"drinkers?|shopper|shoppers|driver|drivers|rider|riders|player|players|host|hostess)\b", re.I)
+                          rf"drinkers?|shopper|shoppers|{_NOT_DRIVER}drivers?|riders?|{_NOT_PLAYER}players?|"
+                          rf"{_NOT_HOST}host|hostess)\b", re.I)
 # "bar" as a place, not a chocolate bar or a bar of soap.
 _PLACE = re.compile(r"\b(?<!chocolate )(?<!candy )(?<!snack )(?<!cereal )(?<!granola )(?<!protein )(?<!energy )"
                     r"(?<!soap )(?<!gold )(?<!sweet )(?<!nut )(?<!toolbar )bar(?! of)\b|\b(pub|kitchen|street|town|city|beach|room|"
                     r"office|park|forest|shop|cafe|café|studio|garden|stadium|field|mountain|restaurant|house|home|club|"
                     r"market)\b", re.I)
+# The place an idea names ("... at the bar", "in a busy pub"): the list gets it as the place.
+_WHERE = re.compile(r"\b(?:at|in|inside|outside|on|by)\s+(?:the|a|an|his|her|their|our|my)\s+"
+                    r"((?:(?!chocolate|candy|snack|cereal|granola|protein|energy|soap|gold|sweet|nut)[a-z]+\s)?"
+                    r"(?:bar|pub|kitchen|street|town|city|beach|room|office|park|forest|shop|cafe|café|studio|garden|"
+                    r"stadium|field|mountain|restaurant|house|home|club|market))\b(?!\s+of\b)", re.I)
 _OBJECT = re.compile(r"\b(?:an?|the|one|his|her|their)\s+((?:[a-z]+\s)?(?:chocolate bar|burger|pizza|car|bike|bicycle|phone|watch|"
                      r"trainers|sneakers|shoes|handbag|bag|perfume|lipstick|laptop|headphones|guitar|camera|"
                      r"sandwich|cake|ice cream|coffee|tea|beer|wine|drink|bottle|umbrella|hat|jacket|dress))\b", re.I)
@@ -170,13 +182,20 @@ def offline_plan(brief: dict) -> dict:
     setting = _clean(b.get("setting"), 160)
     if setting and len(items) >= 2:
         add(setting[:1].upper() + setting[1:], setting, "Where it happens; keeps the place the same.", "place")
+    where = _WHERE.search(desc)
+    if where and not setting and len(items) >= 2:   # the idea names the place: "... at the bar"
+        spot = _clean(where.group(1)).lower()
+        add("The " + spot, f"the {spot}, empty, as it looks in the video", "Where it happens; keeps the place the same.",
+            "place")
     if len(items) < 2:
         # One thing (a red fox exploring a snowy town): no list and no scene step.
         only = items[0] if items else _item(_clean(b.get("description"), 60) or "The scene", desc, "", "object")
         return {"things": [only], "single": True, "scene": desc or only["description"]}
     names = " and ".join(x["name"].lower() for x in items if x["kind"] != "place")
-    place = next((x["description"] for x in items if x["kind"] == "place"), setting)
-    scene = f"{desc.rstrip('.')}" + (f", in {place}" if place and place.lower() not in desc.lower() else "")
+    spot = next((x for x in items if x["kind"] == "place"), None)
+    place = spot["description"] if spot else setting
+    named = spot and re.sub(r"^the\s+", "", spot["name"].lower()) in desc.lower()   # "... at the bar" says it already
+    scene = f"{desc.rstrip('.')}" + (f", in {place}" if place and not named and place.lower() not in desc.lower() else "")
     return {"things": items, "single": False, "scene": scene or names}
 
 
@@ -278,9 +297,10 @@ def shot_things(shot_description: str, items: list[dict]) -> list[str]:
     return hits or [t["id"] for t in items if t["kind"] != "place"]
 
 
-def clean_items(data, old: list[dict]) -> list[dict]:
+def clean_items(data, old: list[dict], uploads=()) -> list[dict]:
     """The person's edit of the list: rename, edit, remove or add. Keeps ids, pictures and approvals of
-    the things that stay."""
+    the things that stay. ``uploads``: ids of own photos, so one approved in an older project (made before
+    ``approved_upload`` was kept) is never marked stale either."""
     if not isinstance(data, list):
         raise ProjectError("things must be a list.")
     by_id = {t["id"]: t for t in old}
@@ -304,7 +324,7 @@ def clean_items(data, old: list[dict]) -> list[dict]:
             t["by"] = "person"
             # The approved picture is kept, but it may no longer match the new words (an own photo is
             # the real thing, so it stays as it is).
-            if t.get("approved_id") and not t.get("approved_upload"):
+            if t.get("approved_id") and not t.get("approved_upload") and t["approved_id"] not in set(uploads):
                 t["stale"] = True
         out.append(t)
     return out

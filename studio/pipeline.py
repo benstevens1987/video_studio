@@ -1222,8 +1222,11 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         def work(d, p):
             s = self._shot(p, sid)
             items = []
+            # Scene pictures (task 06f) are reviewed among themselves, next to the approved things: an older
+            # whole-idea picture in the same shot is not a scene and is not checked against them.
+            scenes_only = kind == "image" and any(c.get("scene") and c["status"] == "done" for c in s["images"])
             for c in s[kind + "s"]:
-                if c["status"] != "done":
+                if c["status"] != "done" or (scenes_only and not c.get("scene")):
                     continue
                 m = self.registry.get(c["model_id"]) or {"name": c["model_id"]}
                 if kind == "video":
@@ -1257,8 +1260,14 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             s[f"{kind}_review"] = {"pick_id": result.get("pick_id"), "summary": result.get("summary"), "at": now()}
             names = {x["id"]: x["name"] for x in ((p.get("things") or {}).get("items") or [])}
             for chk in (result or {}).get("thing_checks") or []:
-                _, c = find_candidate(p, chk.get("candidate_id") or "")
-                if c is None or chk.get("thing_id") not in names or "review" not in c:
+                c = next((x for x in s["images"] if x["id"] == chk.get("candidate_id")), None) if kind == "image" else None
+                tid = chk.get("thing_id")
+                # Only scene pictures are checked, only for the things they were made from, once per thing.
+                if c is None or not c.get("scene") or tid not in names or "review" not in c:
+                    continue
+                if c.get("thing_ids") and tid not in c["thing_ids"]:
+                    continue
+                if any(x["thing_id"] == tid for x in c["review"].get("things", [])):
                     continue
                 # One plain line per thing that doesn't match its approved picture.
                 c["review"].setdefault("things", []).append({

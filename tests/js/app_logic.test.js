@@ -540,3 +540,42 @@ test("scene review: one plain line per thing that doesn't match (06f)", () => {
   assert.deepEqual(lines, ["The bottle: The label is green, not cream."]);
   assert.deepEqual(L.sceneCheckLines(null), []);
 });
+
+// Review of c79d5dc (task 06f) -------------------------------------------------------------------------
+test("06f: the bottom bar never says every thing has a picture while reading or after reading failed", () => {
+  for (const status of ["planning", "unread"]) {
+    const s = L.thingsSummary({ status, items: [] });
+    assert.equal(s.make, null, status);
+    assert.doesNotMatch(s.text, /Every thing has a picture/, status);
+  }
+  assert.doesNotMatch(L.thingsSummary({ status: "pictures", items: [] }).text, /Every thing/, "an empty list isn't done");
+  assert.equal(L.thingsSummary({ status: "planned", items: [{ id: "a" }, { id: "b" }] }).make, "pictures");
+  const half = L.thingsSummary({ status: "pictures", items: [{ id: "a", approved_id: "x" }, { id: "b" }] });
+  assert.equal(half.text, "1 of 2 chosen");
+  assert.ok(!half.ready);
+  const all = L.thingsSummary({ status: "pictures", items: [{ id: "a", approved_id: "x" }, { id: "b", approved_id: "y" }] });
+  assert.equal(all.text, "Every thing has a picture.");
+  assert.ok(all.ready);
+});
+
+test("06f: the Claude API director is called Claude", () => {
+  assert.equal(L.directorLabel("claude"), "Claude");
+  assert.equal(L.directorLabel("claude_cli"), "Claude");
+  assert.equal(L.directorLabel("codex_cli"), "ChatGPT");
+  assert.equal(L.directorLabel("offline"), "The director");
+  assert.equal(L.directorLabel(undefined), "The director");
+});
+
+test("06f: Ask for a change sends the words as feedback, never a longer prompt", () => {
+  assert.deepEqual(L.changeRequestBody("  make the label green "), { feedback: "make the label green" });
+  assert.ok(!("prompt" in L.changeRequestBody("x")));
+});
+
+test("06f: the estimate is the server's count for the ticked models", () => {
+  const plan = { picture_count: 4, estimate_seconds: 300, model_ids: ["a", "b"] };
+  assert.deepEqual(L.thingEstimate(plan, 2, 3), { n: 4, seconds: 300, waiting: false, model_ids: ["a", "b"] });
+  assert.equal(L.thingEstimate(null, 2, 3).waiting, true, "no guess before the server answers");
+  assert.equal(L.thingEstimate(plan, 2, 0).n, 0, "nothing ticked");
+  assert.equal(L.thingEstimate(plan, 0, 3).n, 0, "every thing has a photo");
+  assert.equal(L.thingEstimate(plan, 2, null).n, 4, "chooser not loaded: the server's default models");
+});

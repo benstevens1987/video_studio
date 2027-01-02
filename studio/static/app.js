@@ -475,6 +475,37 @@
       const q = quality && m.quality_seconds && m.quality_seconds[quality];
       return q || m.avg_seconds || m.est_seconds || 60;
     }
+    // "Make pictures" on the things list: the count and time the server gives for the ticked models (it
+    // makes at most two per thing, quick ones first), never a guess from the chooser's own numbers.
+    // ``ticked``: how many models are ticked, or null when the chooser hasn't loaded (the server's default).
+    function thingEstimate(plan, todo, ticked) {
+      if (!todo) return { n: 0, seconds: 0, waiting: false };
+      if (ticked === 0) return { n: 0, seconds: 0, waiting: false };
+      if (!plan) return { n: 0, seconds: 0, waiting: true };
+      return { n: plan.picture_count || 0, seconds: plan.estimate_seconds || 0, waiting: false, model_ids: plan.model_ids || [] };
+    }
+    // Who reads the idea, in the words the design uses: ChatGPT for the Codex CLI, Claude for the Claude CLI
+    // and the Claude API director ("claude"), else "The director".
+    function directorLabel(provider) {
+      if (provider === "codex_cli") return "ChatGPT";
+      if (["claude_cli", "claude", "anthropic", "api"].includes(provider || "")) return "Claude";
+      return "The director";
+    }
+    // The bottom bar of page two while the list is worked on: it never says every thing has a picture
+    // while the idea is being read, after reading failed, or when there is nothing on the list.
+    function thingsSummary(t) {
+      const items = (t && t.items) || [];
+      if (!t || t.status === "planning") return { text: "Reading your idea…", note: "The list of what the video needs comes next.", make: null };
+      if (t.status === "unread") return { text: "We couldn’t read your idea yet.", note: "Try again above, or make images of the whole idea.", make: null };
+      const done = items.filter((x) => x.approved_id).length;
+      const all = items.length > 0 && done === items.length;
+      if (t.status === "planned" && !all) return { text: null, note: null, make: "pictures" };
+      return { text: all ? "Every thing has a picture." : `${done} of ${items.length} chosen`,
+        note: all ? "Next we combine them into scene pictures." : "Approve one picture for each, or upload your own.",
+        make: "scenes", ready: all };
+    }
+    // "Ask for a change" on a thing's picture: the person's words as feedback, never glued onto the prompt.
+    const changeRequestBody = (words) => ({ feedback: String(words || "").trim() });
     // "Both clips use LTX-Video 2B, the only video model installed".
     function onlyModelLine(count, name) {
       if (!name || count < 2) return "";
@@ -488,6 +519,7 @@
       errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
       notifyStep, shouldFetch, watchAfterCancel, imagesNeedingClips, bootstrapStep, runBootstrap,
       nameFrom, newProjectBody, plainError, chooserPlan, perImageText, imageOffer, strongerLine, mins, heroShot,
+      thingEstimate, directorLabel, thingsSummary, changeRequestBody,
     };
   })();
   if (typeof document === "undefined") {
@@ -588,14 +620,7 @@
   const fmtSize = (n) => n == null ? "" : n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`;
   const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
   const arCss = (ar) => (ar || "16:9").replace(":", " / ");
-  // Who reads the idea, in the words the design uses: ChatGPT when Codex is linked, Claude for Claude.
-  const directorName = () => {
-    const d = (state.health && state.health.director) || {};
-    const prov = d.provider || "";
-    if (prov === "codex_cli") return "ChatGPT";
-    if (prov === "claude_cli" || prov === "anthropic" || prov === "api") return "Claude";
-    return "The director";
-  };
+  const directorName = () => Logic.directorLabel(((state.health && state.health.director) || {}).provider);
   const ACTIVE = new Set(["queued", "running"]);
   // Server-side queue of director work (clip rounds, change requests) for a project.
   const pendingOf = (p, t) => ((p && p.pending) || []).filter((x) => x.t === t);
@@ -2014,8 +2039,9 @@
               const words = field.value.trim();
               if (!words) { field.focus(); return; }
               changeOpen.delete(c.id); changeFields.delete(c.id);
-              // A new picture with the change; the original is kept.
-              tpost(`/api/projects/${pid}/candidates/${c.id}/regenerate`, { prompt: `${c.prompt}. Change: ${words}` });
+              // A new picture with the change; the original is kept. The words go to the director as feedback
+              // (the prompt is reworked once, not grown by every request).
+              tpost(`/api/projects/${pid}/candidates/${c.id}/regenerate`, Logic.changeRequestBody(words));
             };
             field.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); send(); } };
             kids.push(h("div", { class: "ask-row" }, field, h("button", { type: "button", class: "btn btn-primary", text: "Send", onclick: send })));
@@ -2122,26 +2148,33 @@
         })));
     }
     let thingInfo = null, thingKey = null;
+    // The server's own count and time for the ticked models: it picks at most two of them, quick ones first.
     function refreshThingInfo(p) {
       const t = p.things;
       if (!t || !["planned", "pictures"].includes(t.status)) return;
-      const key = `${t.items.map((x) => x.id + (x.approved_id || "")).join(",")}|${t.status}`;
+      const models = tickedModels();
+      const key = `${t.items.map((x) => x.id + (x.approved_id || "")).join(",")}|${t.status}|${models.join(",")}`;
       if (key === thingKey) return;
       thingKey = key;
-      api("GET", `/api/projects/${pid}/things/pictures`).then((out) => { if (thingKey === key) { thingInfo = out; update(); } }).catch(() => {});
+      const q = models.length ? `?${new URLSearchParams({ models: models.join(",") })}` : "";
+      api("GET", `/api/projects/${pid}/things/pictures${q}`).then((out) => { if (thingKey === key) { thingInfo = { ...out, key }; update(); } })
+        .catch(() => { if (thingKey === key) thingKey = null; });   // asked again at the next update
     }
+    const tickedModels = () => (choices && ticked ? Logic.chooserPlan(choices, [...ticked]).model_ids : []);
     // The one "Make pictures" of the plan: the models ticked in the chooser, quick ones first.
     function thingFooter(p) {
       const t = p.things;
       const todo = t.items.filter((x) => !x.approved_id).length;
-      const cp = choices && ticked ? Logic.chooserPlan(choices, [...ticked]) : null;
-      const per = cp && cp.model_ids.length ? Math.min(2, cp.model_ids.length) : (thingInfo ? (thingInfo.model_ids || []).length : 0);
-      const n = todo * per;
-      const secs = cp && cp.image_count ? Math.round(cp.estimate_seconds / cp.image_count * n) : (thingInfo ? thingInfo.estimate_seconds : 0);
+      const models = tickedModels();
+      refreshThingInfo(p);
+      const fresh = thingInfo && thingInfo.key === thingKey ? thingInfo : null;   // the server's plan for these models
+      const f = Logic.thingEstimate(fresh, todo, choices && ticked ? models.length : null);
+      const n = f.n, secs = f.seconds;
       const combine = thingInfo && thingInfo.combine;
+      if (f.waiting) return { text: "Working out the time…", note: "Upload a photo and we’ll use it instead.", disabled: true, models, allPhotos: false };
       return { text: n ? `${plural(n, "picture")} · about ${Logic.mins(secs)} on this Mac` : todo ? "Tick at least one image model." : "Every thing has your photo.",
         note: "Upload a photo and we’ll use it instead.", disabled: (!n && todo > 0) || (combine && !combine.available) || !!p.busy,
-        models: cp ? cp.model_ids : null, allPhotos: !todo };
+        models: models.length ? models : null, allPhotos: !todo };
     }
     // The model chooser (before the first images) and the offers after a round, from the server.
     let choices = null, choicesKey = null, ticked = null, starting = false;
@@ -2347,17 +2380,19 @@
         sub.textContent = t.status === "planned" ? "Check what’s in the video before you make any pictures."
           : t.status === "pictures" ? "Approve one picture for each, or upload your own." : "";
         const combine = thingInfo && thingInfo.combine;
-        const allChosen = t.items.every((x) => x.approved_id);
-        if (t.status === "planned" && !allChosen) {
+        const sumUp = Logic.thingsSummary(t);
+        const allChosen = !!sumUp.ready;
+        if (!sumUp.make) {   // reading the idea, or reading failed: no action in the bar
+          setKids(summary, sumUp.text, h("small", { class: "eta", text: sumUp.note }));
+          thingBtn.hidden = true;
+        } else if (sumUp.make === "pictures") {
           const f = thingFooter(p);
           setKids(summary, h("span", null, icon("clock"), " ", f.text), h("small", { class: "eta", text: f.note }));
           thingBtn.replaceChildren("Make pictures", icon("arrow"));
           thingBtn.disabled = f.disabled || starting;
           thingBtn.onclick = () => { starting = true; tpost(`/api/projects/${pid}/things/pictures`, f.models ? { models: f.models } : {}).finally(() => { starting = false; update(); }); };
         } else {
-          const done = t.items.filter((x) => x.approved_id).length;
-          setKids(summary, allChosen ? "Every thing has a picture." : `${done} of ${t.items.length} chosen`,
-            h("small", { class: "eta", text: allChosen ? "Next we combine them into scene pictures." : "Approve one picture for each, or upload your own." }));
+          setKids(summary, sumUp.text, h("small", { class: "eta", text: sumUp.note }));
           thingBtn.replaceChildren("Make scenes", icon("arrow"));
           thingBtn.disabled = !allChosen || (combine && !combine.available) || !!p.busy || starting;
           thingBtn.onclick = () => { starting = true; tpost(`/api/projects/${pid}/things/scenes`).finally(() => { starting = false; update(); }); };
