@@ -343,6 +343,58 @@
       if ((p.pending || []).some((x) => x.t === "changes" && x.candidate_id === c.id && x.more_movement)) return true;
       return (p.shots || []).some((s) => (s.videos || []).some((v) => v.parent_id === c.id && v.more_movement && ACTIVE_ST.has(v.status)));
     }
+    // Minutes for plain sentences inside the step logic ("12 min", "1 h 5 min").
+    function mins(seconds) {
+      const m = Math.max(1, Math.round((seconds || 0) / 60));
+      if (m < 60) return `${m} min`;
+      const h = Math.floor(m / 60), r = m % 60;
+      return r ? `${h} h ${r} min` : `${h} h`;
+    }
+    // The note under a clip: a preview says so, then what the take does.
+    function clipNote(c) {
+      if (!c) return "";
+      const bits = [];
+      if (c.quality === "preview") bits.push("Preview (first stage only)");
+      const take = clipTakeNote(c);
+      if (take) bits.push(take);
+      return bits.join(" · ");
+    }
+    // The stronger (heavy) video model's times per quality, for the offer on the clips screen. Honest about
+    // times that haven't been measured on this Mac yet.
+    function strongerTimes(m) {
+      if (!m || !m.qualities) return "";
+      const q = m.qualities, parts = [];
+      for (const k of ["preview", "full"]) {
+        if (!q[k]) continue;
+        const range = q[k].range_seconds && !q[k].timed ? ` (${mins(q[k].range_seconds[0])} to ${mins(q[k].range_seconds[1])})` : "";
+        parts.push(`${k === "preview" ? "a preview" : "full quality"} about ${mins(q[k].eta_seconds)}${range}`);
+      }
+      const timed = ["preview", "full"].every((k) => !q[k] || q[k].timed);
+      return `Per ${m.clip_seconds || 3}-second clip: ${parts.join(", ")}.` + (timed ? " Measured on this Mac." : " Not timed on this Mac yet, so these are rough.");
+    }
+    // Whether to offer "Try the stronger model", and whether its clips are already on their way. Offered once
+    // the quick model's example clips exist (LTX-Video 2B always goes first), never started by itself.
+    function strongerOffer(p, m) {
+      const shot = firstShot(p);
+      if (!m || !shot) return null;
+      const vids = shot.videos || [];
+      const quickDone = vids.some((v) => v.model_id !== m.id && v.status === "done");
+      const mine = vids.filter((v) => v.model_id === m.id && v.status !== "cancelled" && v.status !== "failed");
+      const rounds = (p.clip_rounds || []).filter((r) => (r.model_ids || []).includes(m.id) && r.status !== "cancelled");
+      const waiting = (p.pending || []).some((x) => x.t === "clips" && rounds.some((r) => r.id === x.round_id));
+      const busy = waiting || mine.some((v) => ACTIVE_ST.has(v.status));
+      return { show: quickDone || mine.length > 0, busy, made: mine.filter((v) => v.status === "done").length };
+    }
+    // What a running job's overlay says: its stage, then the time left, or that it is taking longer than
+    // expected with the time so far (a long decode sends no progress, so the bar alone can't tell).
+    function runningText(cand, q, fallbackLeft) {
+      const stage = cand && cand.stage && !["sampling", "running"].includes(cand.stage) ? cand.stage : "";
+      const label = stage ? stage[0].toUpperCase() + stage.slice(1) : "";
+      if (q && q.over_estimate) return `${label ? label + " · " : ""}Taking longer than expected (${mins(q.elapsed_seconds)} so far)`;
+      const left = q ? q.eta_seconds : fallbackLeft;
+      const leftText = left < 45 ? "less than a minute left" : `about ${mins(left)} left`;
+      return label ? `${label} · ${leftText}` : leftText[0].toUpperCase() + leftText.slice(1);
+    }
     // "Both clips use LTX-Video 2B, the only video model installed".
     function onlyModelLine(count, name) {
       if (!name || count < 2) return "";
@@ -350,7 +402,7 @@
     }
 
     return {
-      clipTakeNote, clipMotionFlag, onlyModelLine, moreMovementPending,
+      clipTakeNote, clipMotionFlag, onlyModelLine, moreMovementPending, clipNote, strongerTimes, strongerOffer, runningText,
       clipsMadeFrom, rejectImageWarning, sourceImageToSelect, pickFailure, pickBlocked, clipToReconcile,
       needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
       errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
@@ -1496,10 +1548,12 @@
     const note = h("p", { class: "note" });
     const flag = h("p", { class: "flag", hidden: true });
     const moreBtn = h("button", { type: "button", class: "btn", hidden: true }, icon("retry"), "Try again with more movement");
+    const fullBtn = h("button", { type: "button", class: "btn", hidden: true }, icon("expand"), "Make it full quality");
     const actions = h("div", { class: "actions" });
     const askBox = h("div", { class: "ask", hidden: true });
-    const el = h("article", { class: "cand" }, mediaBox, h("div", { class: "meta" }, title, by), note, flag, actions, moreBtn, askBox);
+    const el = h("article", { class: "cand" }, mediaBox, h("div", { class: "meta" }, title, by), note, flag, actions, moreBtn, fullBtn, askBox);
     if (handlers.more) moreBtn.onclick = () => handlers.more(c);
+    if (handlers.full) fullBtn.onclick = () => handlers.full(c);
     let shownKey = null, c = null, mediaEl = null, overlay = null, playerParts = null;
 
     function setMedia(cand) {
@@ -1555,11 +1609,11 @@
       overlay.dataset.state = cand.status;
       if (cand.status === "running") {
         const pct = Math.round((cand.progress || 0) * 100);
-        const left = q ? q.eta_seconds : modelEta(cand.model_id) * (1 - (cand.progress || 0));
+        const left = modelEta(cand.model_id) * (1 - (cand.progress || 0));
         overlay.replaceChildren(h("div", { class: "pct num", text: `${pct}%` }),
           h("div", { class: "bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct), "aria-label": "Progress" },
             h("span", { style: { width: `${pct}%` } })),
-          h("div", { class: "small-t eta", text: cand.stage && cand.stage !== "sampling" && pct < 5 ? capital(cand.stage) + "…" : timeLeft(left) }));
+          h("div", { class: "small-t eta", text: Logic.runningText(cand, q, left) }));
       } else if (cand.status === "queued") {
         const starts = q ? Math.max(0, (q.finishes_in_seconds || 0) - (q.eta_seconds || 0)) : null;
         overlay.replaceChildren(icon("clock"), h("div", { class: "big", text: "Next in line" }),
@@ -1619,6 +1673,9 @@
         if (f) { setKids(flag, icon("alert"), f.text); flag.title = f.title || ""; }
         moreBtn.hidden = !(f && f.more && handlers.more && cand.status === "done");
         moreBtn.disabled = !!meta.morePending;
+        fullBtn.hidden = !(handlers.full && meta.full && cand.status === "done");
+        fullBtn.disabled = !!(meta.full && meta.full.pending);
+        if (meta.full) fullBtn.replaceChildren(icon(meta.full.pending ? "clock" : "expand"), meta.full.pending ? "Full quality on its way" : "Make it full quality");
         moreBtn.replaceChildren(icon(meta.morePending ? "clock" : "retry"), meta.morePending ? "More movement on its way" : "Try again with more movement");
         setMedia(cand);
         setOverlay(cand, q);
@@ -1983,7 +2040,76 @@
           update();
         } catch (e) { toastError(e); }
       },
+      // A preview from the stronger model: the same take (seed, prompt) with both stages. Slow, so the
+      // time is shown first.
+      full: async (c) => {
+        const m = stronger();
+        const full = m && m.qualities && m.qualities.full;
+        const time = full ? `about ${fmtDuration(full.eta_seconds)}${full.timed ? "" : " (not timed on this Mac yet)"}` : "a long time";
+        if (!window.confirm(`Make this take at full quality with ${modelName(c.model_id)}? It takes ${time} on this Mac, one job at a time.`)) return;
+        try {
+          state.project = await api("POST", `/api/projects/${pid}/candidates/${c.id}/regenerate`, { quality: "full", seed: "same" });
+          toast("Full quality is on its way. It never starts other heavy work by itself.");
+          update();
+        } catch (e) { toastError(e); }
+      },
     };
+
+    // "Try the stronger model" (a heavy model such as LTX 2.5): offered after the quick clips, with its time
+    // before it starts. The plan comes from the server (clips/plan with that model).
+    const stronger = () => state.models && state.models.install && state.models.install.stronger_video_model;
+    let strongPlan = null, strongKey = null, strongQuality = null;
+    function refreshStrongPlan(p, m) {
+      const shot = p.shots[0];
+      const approved = shot.images.filter((c) => c.favorite && c.status === "done" && shown(c)).map((c) => c.id);
+      const quality = strongQuality || m.example_quality || "preview";
+      const key = [m.id, quality, approved.join(","), shot.videos.length, (p.pending || []).length].join("|");
+      if (key === strongKey) return;
+      strongKey = key;
+      if (!approved.length) { strongPlan = null; return; }
+      api("GET", `/api/projects/${pid}/clips/plan?models=${encodeURIComponent(m.id)}&quality=${quality}&image_ids=${approved.join(",")}`)
+        .then((out) => { if (strongKey === key) { strongPlan = out; update(); } })
+        .catch(() => { if (strongKey === key) { strongPlan = null; update(); } });
+    }
+    async function startStronger(quality) {
+      const m = stronger();
+      if (!m || !strongPlan || !strongPlan.image_ids.length) return;
+      try {
+        state.project = await api("POST", `/api/projects/${pid}/clips`, { models: [m.id], quality, image_ids: strongPlan.image_ids });
+        toast(`${m.short_name || m.name} is on its way: ${plural(strongPlan.clip_count, "clip")}, about ${fmtDuration(strongPlan.finishes_in_seconds)}.`);
+        strongKey = null;
+        update();
+      } catch (e) { toastError(e); }
+    }
+    function strongerNotice(p) {
+      const m = stronger();
+      const offer = m && Logic.strongerOffer(p, m);
+      if (!offer || !offer.show) return null;
+      refreshStrongPlan(p, m);
+      const name = m.short_name || m.name;
+      const quality = strongQuality || m.example_quality || "preview";
+      const other = quality === "preview" ? "full" : "preview";
+      const lines = [h("p", { class: "muted", text: `${m.tagline || "A stronger, much slower video model"}. ${Logic.strongerTimes(m)} It never starts by itself.` })];
+      if (m.clip_seconds_note) lines.push(h("p", { class: "muted", text: m.clip_seconds_note }));
+      if (m.sound) lines.push(h("p", { class: "muted", text: m.sound }));
+      if (m.license) lines.push(h("p", { class: "muted small" }, `Licence: ${m.license}. `,
+        m.license_url ? h("a", { class: "text-link small", href: m.license_url, target: "_blank", rel: "noopener", style: { fontSize: "14px" } }, "Read the terms") : null));
+      const actions = h("div", { class: "actions" });
+      if (offer.busy) {
+        lines.push(h("p", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), `${name} clips are on their way. They take a long time; you can leave this page.`));
+      } else if (strongPlan && strongPlan.clip_count) {
+        const label = quality === "preview" ? "preview" : "full-quality";
+        lines.push(h("p", { class: "eta", text: `${plural(strongPlan.clip_count, `${label} clip`)} from ${plural(strongPlan.image_ids.length, "approved image")} · about ${fmtDuration(strongPlan.finishes_in_seconds)} on this Mac, one at a time` }));
+        actions.append(
+          h("button", { type: "button", class: "btn btn-selected", onclick: () => startStronger(quality) }, icon("arrow"), "Try the stronger model"),
+          h("button", { type: "button", class: "btn btn-quiet", onclick: () => { strongQuality = other; strongKey = null; update(); } },
+            other === "full" ? "Full quality instead" : "A preview instead"));
+      } else if (offer.made) {
+        lines.push(h("p", { class: "muted", text: `Every approved image has a ${name} clip. Approve another image to try it there.` }));
+      }
+      return h("div", { class: "notice", "data-tone": "info", style: { marginBottom: "20px" } }, icon("camera"),
+        h("div", null, h("strong", { text: `Try the stronger model: ${name}` }), ...lines, actions.childNodes.length ? actions : null));
+    }
 
     cancelBtn.onclick = async () => {
       const p = state.project;
@@ -2074,6 +2200,8 @@
         kids.push(h("div", { class: "notice", "data-tone": "info", style: { marginBottom: "20px" } }, icon("camera"),
           h("div", null, h("strong", { text: onlyLine }), h("p", { class: "muted", text: only.add_hint }))));
       }
+      const strong = strongerNotice(p);
+      if (strong) kids.push(strong);
       status.replaceChildren(...kids);
 
       // Cards grouped by the still they animate.
@@ -2132,8 +2260,10 @@
         update: (it) => {
           card.el.style.setProperty("--ar", ar);
           const c = it.c;
-          card.update(c, it.q, { title: modelName(c.model_id), note: Logic.clipTakeNote(c), flag: Logic.clipMotionFlag(c),
-            morePending: Logic.moreMovementPending(state.project, c) });
+          const p = state.project;
+          const fullPending = c.quality === "preview" && p.shots[0].videos.some((v) => v.quality_of === c.id && ACTIVE.has(v.status));
+          card.update(c, it.q, { title: modelName(c.model_id), note: Logic.clipNote(c), flag: Logic.clipMotionFlag(c),
+            morePending: Logic.moreMovementPending(p, c), full: c.quality === "preview" ? { pending: fullPending } : null });
         },
       };
     }

@@ -3,9 +3,15 @@
 Everything here is chosen to run locally on an Apple-silicon Mac (planned
 around a MacBook Pro M1 Max, 32-64 GB unified memory, PyTorch MPS backend):
 
-* No fp8 weights. MPS can't run float8, so every file is fp16/bf16 or GGUF.
+* No fp8 weights. MPS can't run float8, so every file is fp16/bf16, GGUF or
+  ComfyUI's int8-convrot. int8 is not fp8: the LTX 2.5 int8-convrot build
+  (``*-comfy-int8-convrot.safetensors``) has run on Ben's Mac, where fp8 files
+  failed, so int8-convrot files are allowed (``local_comfy.FP8_WORDS`` only
+  rules out fp8 names).
 * Big models (FLUX, Wan 14B) use GGUF quantisations via the ComfyUI-GGUF
   custom node, which keeps them inside unified memory.
+* Quick and heavy (``tiers.py``): heavy models (LTX 2.5 22B, Wan 2.1 14B) are
+  never started by themselves; the quick ones make every first round.
 * ``est_seconds`` are M1 Max timings at the default settings, used for ETAs
   in the UI until the studio has measured its own runs (``Settings.record_time``;
   measured times always win). Measured on a real run, one job at a time:
@@ -194,6 +200,81 @@ VIDEO_MODELS = [
                    "url": f"{HF}/stabilityai/stable-video-diffusion-img2vid-xt/resolve/main/svd_xt.safetensors"}],
     },
     {
+        # LTX 2.5 22B distilled, built from ComfyUI 0.42.5's template video_ltx2_5_i2v without the prompt
+        # enhancer (workflows.build_ltx25; docs/WORKFLOWS.md compares the two). Two stages: half size
+        # (512x288 for 16:9), then the x2 latent upscaler and a short second pass at 1024x576. "preview"
+        # stops after the first stage. Heavy: never started by itself (tiers.py).
+        "id": "ltx25_22b",
+        "name": "LTX 2.5 22B distilled",
+        "short_name": "LTX 2.5",
+        "family": "ltx25",
+        "tier": "heavy",
+        "tagline": "The stronger video model: richer motion and detail, but very slow on a Mac",
+        "strengths": ["natural motion", "detail", "follows long prompts"],
+        "prompt_style": "ltx25",
+        "default": False,
+        # Not timed on a Mac by the studio yet: these are honest first guesses for a 3 s clip, from runs
+        # on Ben's M1 Max (64 GB) outside the studio, where a 5 s clip at 1024x576 took 25 to 80 minutes,
+        # up to 40 of them in the decode. They scale with the clip length and are replaced by the Mac's own
+        # average after the first run (model_stats, one average per quality).
+        "est_seconds": 2400,
+        "est_range_seconds": [1200, 3600],
+        "timed": False,
+        "qualities": {
+            "full": {"label": "Full quality", "est_seconds": 2400, "est_range_seconds": [1200, 3600],
+                     "what": "Both stages: 1024x576 for 16:9"},
+            "preview": {"label": "Preview", "est_seconds": 720, "est_range_seconds": [360, 1500],
+                        "what": "First stage only: 512x288 for 16:9. Enough to judge the movement"},
+        },
+        # Example clips start with the preview: at 512x288 the movement is easy to judge, at about a third
+        # of the time. "Make it full quality" makes the same take (seed, prompt) with both stages.
+        "example_quality": "preview",
+        "default_quality": "full",
+        "memory_gb": 40,
+        # Free memory ComfyUI must report before a job starts (after the studio asks it to free memory).
+        # A first guess: the transformer alone is 21.5 GB and the Gemma text encoder 15.4 GB; change it in
+        # data/models.json ([{"id": "ltx25_22b", "min_free_gb": 28}]) once the Mac has shown what it needs.
+        "min_free_gb": 32,
+        # A job is stopped (and ComfyUI interrupted) after this long: twice the slowest known run.
+        "time_limit_seconds": 3 * 3600,
+        "free_after": True,    # ComfyUI doesn't free this model's memory well: ask it to after every job
+        "license": ("LTX-2.x Community License: free, commercial use included, for people and companies with "
+                    "under $10 million a year in revenue; above that a paid licence from Lightricks is needed"),
+        "license_url": "https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2_x",
+        "license_details": [
+            "Free to use, including for paid work, if you (with any companies you own or share ownership with) "
+            "make under $10 million a year.",
+            "Over $10 million a year, a paid licence from Lightricks is needed for anything but non-commercial "
+            "testing and research.",
+            "Passing on a fine-tuned copy of the model may need a paid licence.",
+            "The licence's list of forbidden uses applies, and any AI-made marks or metadata in the videos must "
+            "be kept. Where laws such as the EU AI Act apply, say that the video is AI-made.",
+        ],
+        "fps": 24, "frame_step": 8, "max_seconds": 5.0,
+        "audio": False,   # the model makes sound too; it is left out of the clips and the exported video for now
+        "params": {"img_compression": 35, "strength": 0.7, "strength_2": 1.0, "sampler": "euler_ancestral",
+                   "video_cfg": 1.0, "audio_cfg": 1.0, "stage2_seed": 42,
+                   "sigmas_1": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0",
+                   "sigmas_2": "0.85, 0.725, 0.4219, 0.0",
+                   "decode_tile": 192, "decode_overlap": 48},
+        "negative": "pc game, console game, video game, cartoon, childish, ugly, low quality, worst quality, "
+                    "deformed, distorted, morphing, extra limbs, flicker, text, watermark",
+        "gated": True,
+        "files": [{"folder": "diffusion_models", "name": "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+                   "size_gb": 21.5, "gated": True,
+                   "url": f"{HF}/Lightricks/LTX-2.5/resolve/main/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"},
+                  {"folder": "text_encoders", "name": "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+                   "size_gb": 15.4, "gated": True,
+                   "url": f"{HF}/Lightricks/LTX-2.5/resolve/main/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"},
+                  {"folder": "vae", "name": "ltx-2.5-video-vae-bf16.safetensors", "size_gb": 1.5, "gated": True,
+                   "url": f"{HF}/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-video-vae-bf16.safetensors"},
+                  {"folder": "vae", "name": "ltx-2.5-audio-vae-bf16.safetensors", "size_gb": 0.4, "gated": True,
+                   "url": f"{HF}/Lightricks/LTX-2.5/resolve/main/vae/ltx-2.5-audio-vae-bf16.safetensors"},
+                  {"folder": "latent_upscale_models", "name": "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+                   "size_gb": 1.0, "gated": True,
+                   "url": f"{HF}/Lightricks/LTX-2.5/resolve/main/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"}],
+    },
+    {
         "id": "wan21_i2v_14b",
         "name": "Wan 2.1 I2V 14B (Q4, heavy)",
         "family": "wan21_i2v",
@@ -201,6 +282,7 @@ VIDEO_MODELS = [
         "strengths": ["cinematic motion", "complex scenes"],
         "prompt_style": "natural",
         "default": False,
+        "tier": "heavy",
         "est_seconds": 3600,
         "memory_gb": 30,
         "license": "Apache 2.0",
@@ -273,10 +355,19 @@ ALT_NAMES = {
     "clip_vision_h.safetensors": {"match": ["clip_vision_h*.safetensors"]},
     "wan_2.1_vae.safetensors": {"match": ["wan_2.1_vae*.safetensors", "wan2.1_vae*.safetensors"]},
     "4x-UltraSharp.pth": {"match": ["4x*ultrasharp*"]},
+    # LTX 2.5: the int8-convrot (or bf16) copies, never the nvfp4 one, the dev model or the conv VAE.
+    "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors": {
+        "match": ["ltx-2.5-22b-distilled*int8*.safetensors", "ltx-2.5-22b-distilled*bf16*.safetensors"],
+        "avoid": ["nvfp4", "lora", "dev"]},
+    "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors": {
+        "match": ["gemma4-12b-with-proj-ltx-2.5*.safetensors"]},
+    "ltx-2.5-video-vae-bf16.safetensors": {"match": ["ltx-2.5-video-vae*.safetensors"], "avoid": ["conv"]},
+    "ltx-2.5-audio-vae-bf16.safetensors": {"match": ["ltx-2.5-audio-vae*.safetensors"]},
+    "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors": {"match": ["ltx-2.5-latent-spatial-upscaler-x2*.safetensors"]},
 }
 
 KINDS = {"image": IMAGE_MODELS, "video": VIDEO_MODELS, "upscale": UPSCALE_MODELS}
-FAMILIES = {"sdxl": "image", "flux": "image", "ltxv": "video", "wan22_5b": "video",
+FAMILIES = {"sdxl": "image", "flux": "image", "ltxv": "video", "ltx25": "video", "wan22_5b": "video",
             "svd": "video", "wan21_i2v": "video", "upscale": "upscale"}
 
 

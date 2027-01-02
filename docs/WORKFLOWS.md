@@ -63,6 +63,34 @@ for the full model. Not checked against an official example.
 | Steps / cfg / sampler / scheduler | 20 / 2.5 / euler / karras | the same | |
 | Augmentation | 0 | 0 | |
 
+## LTX 2.5 22B distilled (`ltx25_22b`) vs `video_ltx2_5_i2v.json` (ComfyUI 0.42.5)
+
+The template as ComfyUI 0.42.5 ships it is kept in `tests/fixtures/video_ltx2_5_i2v.json` (its subgraph's nodes,
+widget values and links). `tests/test_ltx25_06d.py` checks the studio's graph against it node by node and link by
+link, and checks every node's inputs against ComfyUI 0.42.5. The settings that differ are the ones that worked on
+the Mac.
+
+| | ComfyUI template | Studio | Why |
+|---|---|---|---|
+| Nodes | UNETLoader, CLIPLoader (Gemma 3 12B int8 + projection, type ltxv), two VAELoaders (video, audio), ResizeImageMaskNode, LTXVPreprocess, CLIPTextEncode ×2, LTXVConditioning; stage 1: EmptyLTXVLatentVideo, LTXVImgToVideoInplace, LTXVEmptyLatentAudio, LTXVConcatAVLatent, LTXVDualCFGGuider, RandomNoise, KSamplerSelect, ManualSigmas, SamplerCustomAdvanced, LTXVSeparateAVLatent; LatentUpscaleModelLoader + LTXVLatentUpsampler; stage 2 the same with its own sigmas; VAEDecodeTiled, LTXVAudioVAEDecode, CreateVideo | the same, wired the same | |
+| Prompt enhancer | TextGenerateLTX2Prompt with Gemma 4 E2B, a switch and a preview | left out | The director writes the prompt (with the LTX 2.5 guide). It would also load a second language model. |
+| Resize | ResizeImageMaskNode, longer side 1536 | ImageScale (lanczos, centre crop) to the clip's size | Exactly the latent's size, so the start frame isn't stretched. |
+| LTXVPreprocess | img_compression **18** | **35**, the same picture into both stages | Worked on the Mac; less compression gave more still clips. |
+| Size | 1280×720, stage 1 at half size | **1024×576** (16:9), stage 1 at **512×288** | Fits the M1 Max's memory; 576×1024, 768×768 and 576×704 for the other shapes. |
+| Length | 5 s × 24 fps + 1 = 121 | frames for the clip (73 for 3 s), 8n+1, **at most 121 (5 s)** | 6 s ran out of memory. |
+| Start-image strength | 0.7 then 1.0 | the same | |
+| Sampler | euler_ancestral | the same | |
+| Sigmas | 1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0 / 0.85, 0.725, 0.4219, 0.0 | the same | |
+| Guider | LTXVDualCFGGuider, video 1, audio 1 | the same | |
+| Stage 2 seed | 42, fixed | the same | |
+| Decode | VAEDecodeTiled 512 / 64 / temporal 64 / 16 | **192 / 48**, temporal size = the whole clip (one time piece), overlap 8 | Smaller tiles fit memory on the Mac; one time piece avoids a seam in the middle of the clip. |
+| Sound | decoded and muxed into the video | the audio latent is made (the model needs it) but **not decoded**; CreateVideo without audio | Left out of the exported video for now. |
+| Frame rate | 24 | 24 | |
+
+**Preview** (`quality: "preview"`) stops after stage 1 and decodes the 512×288 latent: no upscaler, no second
+stage. It is the quality the example clips use; "Make it full quality" makes the same take (same seed and
+prompt) with both stages.
+
 ## Tuning LTX-Video on the Mac
 
 `strength` and `img_compression` are in each LTX model's `params` (`studio/models.py`) and can be

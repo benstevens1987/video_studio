@@ -175,6 +175,11 @@ is never marked (`still_wanted: true`). Without ffmpeg there is no `motion_check
  "finishes_in_seconds": 420,       // estimate + queue ahead: "about 7 min on this Mac"
  "one_at_a_time": true, "slots": [{"image_id": "…", "model_id": "…", "take": 0}]}
 ```
+With a heavy model (`?models=ltx25_22b&quality=preview|full`) the plan also says `"heavy": true`, `"quality":
+"preview"` (default: the model's `example_quality`), 1 clip per image unless asked, and each model row adds
+`"tier": "heavy"`, `"quality"`, `"timed": false` (no run measured on this Mac yet), `"range_seconds": [360, 1500]`
+(only while not timed), `"license"` and `"min_free_gb"`. The UI shows this time before it starts anything heavy.
+A round that names no models never uses a heavy one (see `studio/tiers.py`).
 
 ### Concept
 ```jsonc
@@ -454,8 +459,16 @@ per 3 s clip). A 30 s video is well over an hour.
  "params_used": {"strength": 1.0, "img_compression": 0},   // what the workflow used (LTX-Video)
  "params_note": "ComfyUI has no LTXVPreprocess node, so the start image wasn't compressed.",
  "init_image_id": "… (images of the whole-video build: the approved image it was made from, image-to-image)",
- "build_id": "… (made by the whole-video build)"}
+ "build_id": "… (made by the whole-video build)",
+ "quality": "preview | full (LTX 2.5 clips)", "quality_of": "… (a full-quality clip: the preview it was made from)",
+ "sound": false,                     // the model makes sound, but it is left out of the file
+ "memory_free_gb": 41.2}             // heavy clips: the free memory ComfyUI reported before it started
 ```
+A heavy clip that can't start fails with a plain `error`, e.g. "Not enough free memory for LTX 2.5: ComfyUI
+reports 13 GB free of 64 GB, and LTX 2.5 needs about 32 GB. The studio asked ComfyUI to free its memory and
+that wasn't enough. Close apps that use a lot of memory, or quit ComfyUI and start it again yourself (the studio
+never restarts it) …" Running out of memory inside ComfyUI is said plainly too (and suggests a preview
+or a shorter clip).
 
 ### AdCopy
 For adverts: headline, tagline, call to action, caption, hashtags, voiceover. For other kinds of video
@@ -518,8 +531,22 @@ Naming a missing model explicitly still queues it; that candidate fails with a p
  // Exactly one video model installed (null otherwise, or when unknown): the clips screen says
  // "Both clips use LTX-Video 2B, the only video model installed" and shows add_hint.
  "only_video_model": {"id": "ltxv_2b", "name": "LTX-Video 2B (full)", "short_name": "LTX-Video 2B",
-                      "add_hint": "To compare another video model, add one to your ComfyUI: … --models wan22_ti2v_5b …"}}
+                      "add_hint": "To compare another video model, add one to your ComfyUI: … --models wan22_ti2v_5b …"},
+ // The installed heavy video model offered as "Try the stronger model" (null when none is installed).
+ "stronger_video_model": {"id": "ltx25_22b", "name": "LTX 2.5 22B distilled (int8)", "short_name": "LTX 2.5",
+   "tagline": "…", "example_quality": "preview", "clip_seconds": 3.0, "max_seconds": 5.0,
+   "clip_seconds_note": "LTX 2.5 makes clips of at most 5 seconds. | null",
+   "qualities": {"preview": {"label": "Preview", "what": "First stage only: 512x288 for 16:9. …",
+                             "eta_seconds": 720, "timed": false, "range_seconds": [360, 1500]},
+                 "full": {"label": "Full quality", "what": "Both stages: 1024x576 for 16:9",
+                          "eta_seconds": 2400, "timed": false, "range_seconds": [1200, 3600]}},
+   "sound": "LTX 2.5 makes sound too, but it is left out of the exported video for now.",
+   "license": "LTX-2.x Community License: free, commercial use included, under $10 million a year …",
+   "license_details": ["…"], "license_url": "https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2_x",
+   "min_free_gb": 32}}
 ```
+Every Model also has `"tier": "quick" | "heavy"` and `"timed": bool`; models with several qualities have
+`"qualities"` as above (times per quality, each measured on its own).
 Nothing is ever downloaded by the app. Show the command for one model: `python3 scripts/download_models.py --models <id>`.
 
 ### Reference (uploaded file or link)
@@ -542,7 +569,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude_cli`\|`codex_cli`\|`claude`\|`offline`; see "Choosing the director"), `director_cli_model` (the Claude CLI director's model: `opus` (default), `sonnet`, `haiku`, `fable` or a full name such as `claude-sonnet-5`), `claude_cli_path` (the `claude` program; "" = find it; must exist), `director_codex_model` (the ChatGPT director's model: "" (default) = the Codex CLI's own default, or a plain model name as `codex` lists them under `/model`), `director_codex_effort` ("" (default) = the model's default, or `minimal`\|`low`\|`medium`\|`high`\|`xhigh`), `codex_cli_path` (the `codex` program; "" = find it; must exist), `director_cli_timeout_seconds` (30–1800, default 300, both CLI directors), `director_model` (the API director's model, e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`, both Claude directors; ChatGPT has its own `director_codex_effort`), `anthropic_api_key` (used only with `director_provider: "claude"`), `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `shot_denoise` (0.3–1.0, default 0.7: how much of the approved image each shot of the whole-video build redraws; 1.0 = from the words only), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true), `model_params` (per video model: `{"ltxv_2b": {"strength": 0-1, "img_compression": 0-100}}`; LTX-Video start-image strength, default 1.0 so the clip keeps the approved picture, and LTXVPreprocess compression, default 0 = off and used only when ComfyUI has the node; other names → 400), `still_clip_below` (0–255, default 4: a clip moving less is marked "Barely moves"), `alike_clips_below` (0–255, default 4: two takes closer than this are marked as looking alike). Folders must exist (400 otherwise). |
 | GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...], director_providers: ["auto", "claude_cli", "codex_cli", "claude", "offline"], director_provider_labels: {auto: "Auto", claude_cli: "Claude (your Claude plan)", codex_cli: "ChatGPT (your ChatGPT plan)", claude: "Claude API (API key, billed per use)", offline: "Offline templates (free)"}, director_cli_models: [...], director_codex_efforts: ["", "minimal", …]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
-| GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
+| GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds, expected_seconds, elapsed_seconds, over_estimate, tier, quality}], total_eta_seconds, running}` — the first item is the one running. `stage` follows the workflow's phases for LTX 2.5 ("checking memory", "Loading the models", "Stage 1 of 2 (half size)", "Upscaling", "Stage 2 of 2 (full size)", "Decoding"). `eta_seconds` for the running job comes from the time spent as well as the bar, so it keeps counting down through a decode that sends no progress; `over_estimate: true` means it has run past its estimate (show "taking longer than expected", not 0 min). |
 | POST | `/api/queue/cancel` | `{project_id?}` cancels everything (or one project's work). |
 | GET | `/api/events` | Server-Sent Events (see top). |
 
@@ -582,7 +609,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | POST | `/api/projects/<id>/candidates/<cid>/select` | Pick this image (for its shot) or this clip. Picking a different image clears the chosen clip. |
 | POST | `/api/projects/<id>/shots/<sid>/unselect` | `{kind: "image"\|"video"}` undo a pick. |
 | POST | `/api/projects/<id>/candidates/<cid>/favorite` | `{favorite: bool}` Older form of approve: sets `approval` too, but doesn't change the picked clip. |
-| POST | `/api/projects/<id>/candidates/<cid>/regenerate` | *async*. `{}` = same prompt, new seed · `{prompt?, negative_prompt?, seed?: int\|"same", count?: 1-6, motion_intensity?}` · `{feedback: "warmer light, less clutter"}` = the director rewrites the prompt (with vision) first. New candidates have `parent_id`. |
+| POST | `/api/projects/<id>/candidates/<cid>/regenerate` | *async*. `{}` = same prompt, new seed · `{prompt?, negative_prompt?, seed?: int\|"same", count?: 1-6, motion_intensity?, quality?: "preview"\|"full"}` (`quality` with `seed: "same"` is "Make it full quality" on an LTX 2.5 preview: the new clip has `quality` and `quality_of` = the preview's id) · `{feedback: "warmer light, less clutter"}` = the director rewrites the prompt (with vision) first. New candidates have `parent_id`. |
 | POST | `/api/projects/<id>/candidates/<cid>/upscale` | *async*. 2x upscale of a finished image → new image candidate with `upscale_of`. |
 | POST | `/api/projects/<id>/candidates/<cid>/cancel` | Cancel queued/running work. |
 | DELETE | `/api/projects/<id>/candidates/<cid>` | Remove a candidate and its file. |
@@ -601,7 +628,7 @@ See "Exploration round" above for the flow. The per-shot routes keep working alo
 | POST | `/api/projects/<id>/candidates/<cid>/reject` | `{rejected?: true|false}` (default true; `false` undoes it; anything else → 400). Sets `approval: "rejected"`; the file is kept. Queued/running work is cancelled. A rejected image gets no more clips (its finished clips are kept); a rejected clip stops being the picked clip. |
 | POST | `/api/projects/<id>/candidates/<cid>/changes` | *async (queued)*. `{text: "slower, less camera shake"}` Ask for a change in words. Waits in `pending` until the director is free, then works like `regenerate` with `feedback`: a new take with `parent_id`. `{more_movement: true}` (text optional) is "Try again with more movement" on a clip: the director rewrites the motion so the main action is clearly under way from the first second (the offline director uses its next movement); the new take has `more_movement: true`. 400 on an image. Not for queued/running work, a rejected one (400: undo the rejection first) or your own photo. |
 | GET | `/api/projects/<id>/clips/plan?image_ids=a,b&models=x,y&clips_per_image=2` | Changes nothing. How many clips a round makes and how long it takes (see the `clips/plan` example above). Default images: approved, finished ones without clips (an image whose clips all failed or were cancelled counts as without). Default models: the project's `options.video_models`, else the installed default video models. |
-| POST | `/api/projects/<id>/clips` | *async (queued)*. `{image_ids?: [ids], models?: [ids], clips_per_image?: 1-4}` → 202 Project with a new `clip_rounds` entry and one `pending` item per image. Defaults as for the plan; 400 if no image needs clips. Images in `image_ids` that are already waiting for the director or have round clips queued/running are skipped (a second click, a second tab or a retry makes no duplicates); if all are skipped, 202 with the project unchanged. An image whose clips are finished may get new ones. Asking again for an image clears its old round failure. The chosen image is not needed or changed. |
+| POST | `/api/projects/<id>/clips` | *async (queued)*. `{image_ids?: [ids], models?: [ids], clips_per_image?: 1-4, quality?: "preview"\|"full"}` → 202 Project with a new `clip_rounds` entry and one `pending` item per image. Defaults as for the plan; 400 if no image needs clips. Images in `image_ids` that are already waiting for the director or have round clips queued/running are skipped (a second click, a second tab or a retry makes no duplicates); if all are skipped, 202 with the project unchanged. An image whose clips are finished may get new ones. Asking again for an image clears its old round failure. The chosen image is not needed or changed. |
 | POST | `/api/projects/<id>/theme` | *async (queued)*. Ask the director for the theme (see Theme). 400 until the hero shot has an approved image and clip. A second request while one waits adds nothing. |
 | PATCH | `/api/projects/<id>/theme` | Edit any of `visual_style`, `palette` (list or comma string), `mood`, `setting`, `idea`, `lighting`, `camera_style`, `recurring` ([{name, description}] or [names]), `image_model` / `video_model` (one of `model_choices`, else 400), `shots` ([{description, camera}] or [descriptions], 1–30). 400 before there is a theme. An approved theme that changes needs approving again. |
 | POST | `/api/projects/<id>/theme/changes` | *async (queued)*. `{text: "more fog at sea"}` The director revises the theme, keeping what the text doesn't mention and any edits sent meanwhile. Joined to a revision still waiting. |

@@ -20,8 +20,8 @@ import time
 import traceback
 from pathlib import Path
 
-from . import local_comfy, media, motion, workflows
-from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
+from . import local_comfy, media, motion, tiers, workflows
+from .comfy import DEFAULT_TIME_LIMIT, ComfyClient, ComfyError, ComfyValidationError, MockComfy, plain_duration
 from . import cli_director, codex_director
 from .director import (CLI_PROVIDERS, DIRECTOR_MAX_TOKENS, FIXED_EFFORT, BudgetError, DirectorError, OfflineDirector,
                        call_cost, estimate_tokens, fill_look, first_takes, make_director, model_price, needs_look,
@@ -50,6 +50,7 @@ MAX_CLIPS_PER_IMAGE = 4
 MAX_CHANGE_TEXT = 500
 REVIEW_CLIPS = 8      # clips one review sees (each as REVIEW_FRAMES frames); images: 12
 REVIEW_IMAGES = 12
+MEMORY_WAIT_SECONDS = 20   # after asking ComfyUI to free memory, how long to wait for it to show
 MOTION_CACHE = 200          # finished clips whose motion samples are kept in memory (the "looks alike" check)
 THEME_IMAGES = 4   # approved stills shown to the director for the theme (and as many clip frames)
 MAX_RECURRING = 12
@@ -66,6 +67,40 @@ def plan_shot_count(brief: dict, clip_seconds: float) -> int:
     if wants_end_card(brief):
         total -= END_CARD_SECONDS
     return max(1, min(MAX_SHOTS, round(total / max(0.5, float(clip_seconds or 3.0)))))
+
+
+def remaining_seconds(eta: float, progress: float | None, elapsed: float | None) -> tuple[float, bool]:
+    """``(seconds left, over the estimate)`` for a job that should take ``eta`` seconds. The progress
+    bar alone can't be trusted for long jobs: a decode that runs for 40 minutes sends no progress, so the
+    time already spent counts too. Once a job runs past its estimate, the time left is unknown: 0 and
+    ``True`` (the screens say "taking longer than expected" with the time so far)."""
+    eta = float(eta or 0)
+    frac = max(0.0, min(1.0, float(progress or 0)))
+    left = eta * (1 - frac)
+    if elapsed:
+        left = max(left, eta - float(elapsed)) if frac < 0.98 else left
+        if float(elapsed) >= eta and frac < 0.98:
+            return 0.0, True
+    return max(0.0, left), False
+
+
+def low_memory_message(model: dict, mem: dict, need: float) -> str:
+    name = model.get("short_name") or model.get("name") or model.get("id")
+    return (f"Not enough free memory for {name}: ComfyUI reports {mem['free_gb']:g} GB free of "
+            f"{mem['total_gb']:g} GB, and {name} needs about {need:g} GB. The studio asked ComfyUI to free its "
+            f"memory and that wasn't enough. Close apps that use a lot of memory, or quit ComfyUI and start it "
+            f"again yourself (the studio never restarts it), then press Try again. ComfyUI often keeps "
+            f"{name}'s memory after a clip, so a restart between clips may be needed.")
+
+
+def out_of_memory_message(model: dict, seconds: float) -> str:
+    name = model.get("short_name") or model.get("name") or model.get("id")
+    tip = " Make a preview instead, or a shorter clip." if model.get("qualities") else " Try a shorter clip."
+    return (f"The Mac ran out of memory while making this {seconds:g}-second {name} clip.{tip} Then quit ComfyUI "
+            f"and start it again yourself (the studio never restarts it) so it starts with all its memory free.")
+
+
+OOM_WORDS = ("out of memory", "mps backend out of memory", "outofmemory", "not enough memory")
 
 
 def missing_message(model: dict, missing: list[dict]) -> str:
@@ -109,6 +144,7 @@ class Studio(BuildMixin):
         # Motion samples of finished clips, so the "looks alike" check doesn't decode every other take
         # again after each clip: (project, clip) -> (file size and time, samples). Bounded (MOTION_CACHE).
         self._motion_samples: dict[tuple[str, str], tuple[tuple, list]] = {}
+        self.memory_wait_seconds = MEMORY_WAIT_SECONDS
         self._stop = False
         self._recover()
         self._worker = None
@@ -433,8 +469,8 @@ class Studio(BuildMixin):
             items = []
             for m in self.registry.list(kind):
                 st = self._model_status(m, inst)
-                stats = self.settings.model_stats.get(m["id"])
-                items.append({**m, **st, "avg_seconds": stats["avg_seconds"] if stats else m.get("est_seconds")})
+                items.append({**m, **st, "avg_seconds": self.eta_seconds(m["id"]),
+                              "timed": self._stats_for(m["id"]) is not None})
                 if st["installed"]:
                     installed_ids.append(m["id"])
                 elif st["installed"] is False:
@@ -458,8 +494,42 @@ class Studio(BuildMixin):
                       if inst is not None and not any(x["installed"] for x in out[k])],
             # Exactly one video model installed: every example clip uses it (the clips screen says so).
             "only_video_model": self._only_video_model(out["video"]) if inst is not None else None,
+            # A heavy video model that is installed (in demo mode: known): offered as "Try the stronger
+            # model", never used by itself.
+            "stronger_video_model": self.stronger_video_model(out["video"]),
         }
+        for kind in ("image", "video"):
+            for m in out[kind]:
+                m["tier"] = tiers.tier(m)
         return out
+
+    def quality_info(self, model: dict) -> dict:
+        """Per quality (LTX 2.5: full, preview): label, what it makes, the time for one clip now and whether
+        that time was measured on this Mac. Empty for models without qualities."""
+        out = {}
+        for q, info in (model.get("qualities") or {}).items():
+            eta, timed = self.eta_seconds(model["id"], q), self._stats_for(model["id"], q) is not None
+            lo, hi = self._scaled(model, info.get("est_range_seconds") or [eta, eta])
+            out[q] = {"label": info.get("label", q), "what": info.get("what", ""), "eta_seconds": round(eta),
+                      "range_seconds": None if timed else [round(lo), round(hi)], "timed": timed}
+        return out
+
+    def stronger_video_model(self, items: list[dict]) -> dict | None:
+        m = next((x for x in items if tiers.is_heavy(x) and x.get("installed") is not False), None)
+        if not m:
+            return None
+        clip = workflows.clip_seconds_for(m, self.clip_seconds())
+        return {"id": m["id"], "name": m["name"], "short_name": m.get("short_name") or m["name"],
+                "tagline": m.get("tagline"), "installed": m.get("installed"),
+                "qualities": self.quality_info(m), "example_quality": m.get("example_quality"),
+                "clip_seconds": clip, "max_seconds": m.get("max_seconds"),
+                "clip_seconds_note": (f"{m.get('short_name') or m['name']} makes clips of at most {m['max_seconds']:g} "
+                                      f"seconds on this Mac (6 seconds ran out of memory), so its clips are "
+                                      f"{clip:g} seconds." if m.get("max_seconds") and clip < self.clip_seconds() else ""),
+                "license": m.get("license"), "license_details": m.get("license_details") or [],
+                "license_url": m.get("license_url"),
+                "sound": "Its sound is left out of the clips and the exported video for now." if m.get("audio") is False else "",
+                "min_free_gb": m.get("min_free_gb")}
 
     @staticmethod
     def _only_video_model(items: list[dict]) -> dict | None:
@@ -505,8 +575,11 @@ class Studio(BuildMixin):
         return f"No {kind} model from the studio's list is installed in your ComfyUI. " + pick + tail
 
     def _default_models(self, kind: str) -> list[str]:
+        """The models a round uses when none are named: quick ones only (tiers.py). A heavy model the
+        person put in ``default_<kind>_models`` is left out too: it runs only when chosen for a round."""
         chosen = self.settings.get(f"default_{kind}_models")
         ids = list(chosen) if chosen else self.registry.defaults(kind)
+        ids = [i for i in ids if not tiers.is_heavy(self.registry.get(i))]
         if not self.settings.get("only_installed_models", True):
             return ids
         inst = self.installed()
@@ -534,12 +607,34 @@ class Studio(BuildMixin):
             raise ProjectError(f"Choose at least one {kind} model.")
         return models
 
-    def eta_seconds(self, model_id: str) -> float:
-        s = self.settings.model_stats.get(model_id)
+    @staticmethod
+    def stats_key(model: dict | None, model_id: str, quality: str | None) -> str:
+        """Where a model's measured times are kept: its id, or ``id:quality`` for a quality other than
+        its default one (LTX 2.5 preview and full are timed apart)."""
+        q = workflows.clip_quality(model or {}, quality)
+        return model_id if not q or q == (model or {}).get("default_quality") else f"{model_id}:{q}"
+
+    def _stats_for(self, model_id: str, quality: str | None = None) -> dict | None:
+        return self.settings.model_stats.get(self.stats_key(self.registry.get(model_id), model_id, quality))
+
+    def _scaled(self, model: dict, values):
+        """Starting times of a model with qualities are for a 3 s clip: scaled to the clip length it makes."""
+        if not model.get("qualities"):
+            return list(values)
+        k = workflows.clip_seconds_for(model, self.clip_seconds()) / 3.0
+        return [v * k for v in values]
+
+    def eta_seconds(self, model_id: str, quality: str | None = None) -> float:
+        s = self._stats_for(model_id, quality)
         if s:
             return s["avg_seconds"]
-        m = self.registry.get(model_id)
-        return (m or {}).get("est_seconds", 60)
+        m = self.registry.get(model_id) or {}
+        q = workflows.clip_quality(m, quality)
+        est = ((m.get("qualities") or {}).get(q) or {}).get("est_seconds") if q else None
+        return self._scaled(m, [est or m.get("est_seconds", 60)])[0]
+
+    def clip_eta(self, c: dict) -> float:
+        return self.eta_seconds(c["model_id"], c.get("quality"))
 
     # -- director helpers ----------------------------------------------------
     def _references(self, brief: dict) -> list[dict]:
@@ -1144,6 +1239,11 @@ class Studio(BuildMixin):
             raise ProjectError("That candidate can't be regenerated.")
         count = max(1, min(6, int(payload.get("count") or 1)))
         keep_seed = payload.get("seed") == "same"
+        quality = payload.get("quality")
+        if quality is not None:
+            model0 = self.registry.get(c0["model_id"]) or {}
+            if not model0.get("qualities") or quality not in model0["qualities"]:
+                raise ProjectError(f"{model0.get('name', c0['model_id'])} has no {quality} quality.")
 
         def enqueue(p, pr):
             s, c = find_candidate(p, cid)
@@ -1155,10 +1255,15 @@ class Studio(BuildMixin):
             for i in range(count):
                 seed = c["seed"] if keep_seed and i == 0 else (
                     int(payload["seed"]) if isinstance(payload.get("seed"), int) and i == 0 else None)
-                keep = ("init_reference_id", "init_image_id", "denoise", "motion_intensity", "source_image_id")
+                keep = ("init_reference_id", "init_image_id", "denoise", "motion_intensity", "source_image_id",
+                        "quality")
                 if not payload.get("feedback"):
                     keep += ("motion_summary", "take", "params")   # the same take again (e.g. after a failure)
                 extra = {k: c.get(k) for k in keep if c.get(k) is not None}
+                if quality:
+                    extra["quality"] = quality       # "Make it full quality": the same take, both stages
+                    if quality != c.get("quality"):
+                        extra["quality_of"] = c["id"]
                 n = new_candidate(c["kind"], c["model_id"], pr["prompt"], pr.get("negative_prompt", ""), seed,
                                   parent_id=c["id"], **extra)
                 if pr.get("motion_intensity"):
@@ -1383,30 +1488,63 @@ class Studio(BuildMixin):
             OfflineDirector().video_prompts(brief, refs, concept, shot, models, None, self.clip_seconds(), takes=takes)
         return normalise_video_prompts(res, models, takes, still=still_scene, fallback=spare)
 
-    def _images_needing_clips(self, p: dict) -> list[str]:
+    @staticmethod
+    def _round_models(p: dict, round_id: str | None) -> set:
+        r = next((r for r in p.get("clip_rounds", []) if r["id"] == round_id), None)
+        return set((r or {}).get("model_ids") or [])
+
+    def _images_needing_clips(self, p: dict, model_ids: set | None = None) -> list[str]:
         """Approved, finished images of the hero shot without a clip (finished or on its way) and not
-        already waiting for one. An image whose clips all failed or were cancelled gets new ones."""
+        already waiting for one. An image whose clips all failed or were cancelled gets new ones.
+        ``model_ids`` (a round of the stronger model): only clips of those models count, so an image
+        with LTX-Video 2B clips still gets its first LTX 2.5 clip."""
         s = self._hero(p)
-        waiting = {x.get("image_id") for x in p.get("pending", []) if x.get("t") == "clips"}
+        waiting = {x.get("image_id") for x in p.get("pending", []) if x.get("t") == "clips"
+                   and (model_ids is None or self._round_models(p, x.get("round_id")) & model_ids)}
         out = []
         for c in s["images"]:
             if c.get("approval") != "approved" or c["status"] != "done" or c["id"] in waiting:
                 continue
             made = [v for v in s["videos"] if v.get("source_image_id") == c["id"]
-                    and v["status"] not in ("failed", "cancelled") and not is_rejected(v)]
+                    and v["status"] not in ("failed", "cancelled") and not is_rejected(v)
+                    and (model_ids is None or v.get("model_id") in model_ids)]
             if not made:
                 out.append(c["id"])
         return out
 
-    def _images_in_progress(self, p: dict) -> set[str]:
+    def _images_in_progress(self, p: dict, model_ids: set | None = None) -> set[str]:
         """Images with clip work on its way: waiting for (or in) their director turn, or with clips
-        from a round still queued or running. Asking for clips from these again would duplicate them."""
-        busy = {x.get("image_id") for x in p.get("pending", []) if x.get("t") == "clips"}
+        from a round still queued or running. Asking for clips from these again would duplicate them.
+        ``model_ids``: only work of those models counts (the stronger model next to LTX-Video 2B)."""
+        busy = {x.get("image_id") for x in p.get("pending", []) if x.get("t") == "clips"
+                and (model_ids is None or self._round_models(p, x.get("round_id")) & model_ids)}
         for s in p.get("shots", []):
             busy |= {v.get("source_image_id") for v in s.get("videos", [])
-                     if v.get("round_id") and v["status"] in ACTIVE}
+                     if v.get("round_id") and v["status"] in ACTIVE
+                     and (model_ids is None or v.get("model_id") in model_ids)}
         busy.discard(None)
         return busy
+
+    def _round_video_models(self, p: dict, payload: dict) -> list[dict]:
+        """The video models of a clip round. Named in the request: as named, heavy ones included (the
+        person chose them, with the time shown first). Otherwise the video's own choice or the defaults,
+        quick ones only: a heavy model never makes example clips by itself (tiers.py)."""
+        if payload.get("models"):
+            return self._resolve_models("video", payload["models"])
+        own = [m for m in ((p.get("options") or {}).get("video_models") or [])
+               if not tiers.is_heavy(self.registry.get(m))]
+        return self._resolve_models("video", own or None)
+
+    def _round_quality(self, models: list[dict], payload: dict) -> str | None:
+        """The quality of a round's clips of a model with qualities (LTX 2.5): the one asked for, else its
+        example quality (the preview: enough to judge the movement, in about a third of the time)."""
+        q = payload.get("quality")
+        if q is not None and q not in workflows.QUALITIES:
+            raise ProjectError(f"quality must be one of: {', '.join(workflows.QUALITIES)}.")
+        with_q = [m for m in models if m.get("qualities")]
+        if not with_q:
+            return None
+        return workflows.clip_quality(with_q[0], q or with_q[0].get("example_quality"))
 
     def clip_plan(self, pid: str, payload: dict | None = None) -> dict:
         """How many example clips a round would make, with which models, and how long it should take
@@ -1433,22 +1571,45 @@ class Studio(BuildMixin):
             skipped = [i for i in ids if i in busy]
             ids = [i for i in ids if i not in busy]
         else:
-            ids, skipped = self._images_needing_clips(p), []
-        models = self._resolve_models("video", payload.get("models") or (p.get("options") or {}).get("video_models"))
+            ids, skipped = None, []
+        models = self._round_video_models(p, payload)
+        heavy = {m["id"] for m in models if tiers.is_heavy(m)}
+        if ids is None:
+            ids = self._images_needing_clips(p, heavy or None)
+        elif heavy:
+            # Already on their way from the stronger model; LTX-Video 2B clips of the same image don't count.
+            busy = self._images_in_progress(p, heavy)
+            skipped = [i for i in ids if i in busy]
+            ids = [i for i in ids if i not in busy]
+        quality = self._round_quality(models, payload)
         try:
-            per = int(payload.get("clips_per_image") or self.settings.get("clips_per_image", 2))
+            # The stronger model makes one clip per image unless asked for more (each takes about an hour).
+            per = int(payload.get("clips_per_image") or (1 if heavy else self.settings.get("clips_per_image", 2)))
         except (TypeError, ValueError):
             raise ProjectError("clips_per_image must be a number.")
         per = max(1, min(MAX_CLIPS_PER_IMAGE, per))
         slots = self._clip_slots(ids, models, per)
-        work = sum(self.eta_seconds(x["model_id"]) for x in slots)
+        q_of = {m["id"]: quality if m.get("qualities") else None for m in models}
+        work = sum(self.eta_seconds(x["model_id"], q_of[x["model_id"]]) for x in slots)
         ahead = self.queue()["total_eta_seconds"]
         by_model = {m["id"]: sum(x["model_id"] == m["id"] for x in slots) for m in models}
+        lines = []
+        for m in models:
+            q = q_of[m["id"]]
+            timed = self._stats_for(m["id"], q) is not None
+            row = {"id": m["id"], "name": m["name"], "clips": by_model[m["id"]], "tier": tiers.tier(m),
+                   "eta_seconds": round(self.eta_seconds(m["id"], q)), "timed": timed,
+                   "clip_seconds": workflows.clip_seconds_for(m, self.clip_seconds())}
+            if q:
+                info = self.quality_info(m)[q]
+                row.update(quality=q, quality_label=info["label"], range_seconds=info["range_seconds"])
+            if tiers.is_heavy(m):
+                row.update(license=m.get("license"), min_free_gb=m.get("min_free_gb"))
+            lines.append(row)
         return {"shot_id": s["id"], "image_ids": ids, "skipped_image_ids": skipped,
                 "clips_per_image": per, "clip_count": len(slots),
-                "clip_seconds": self.clip_seconds(),
-                "models": [{"id": m["id"], "name": m["name"], "clips": by_model[m["id"]],
-                            "eta_seconds": round(self.eta_seconds(m["id"]))} for m in models],
+                "clip_seconds": self.clip_seconds(), "quality": quality, "heavy": bool(heavy),
+                "models": lines,
                 "estimate_seconds": round(work), "queue_ahead_seconds": round(ahead),
                 "finishes_in_seconds": round(work + ahead), "one_at_a_time": True, "slots": slots}
 
@@ -1462,14 +1623,18 @@ class Studio(BuildMixin):
                 return self.projects.get(pid)  # already on their way (second click, second tab, retry)
             raise ProjectError("Approve at least one image without clips first.")
 
+        heavy = {m["id"] for m in plan["models"] if m.get("tier") == tiers.HEAVY} or None
+        q_of = {m["id"]: m.get("quality") for m in plan["models"]}
+
         def fn(p):
             # Another request may have started clips for some of these since the plan was made.
-            busy = self._images_in_progress(p)
+            busy = self._images_in_progress(p, heavy)
             if any(i in busy for i in plan["image_ids"]):
                 plan["image_ids"] = [i for i in plan["image_ids"] if i not in busy]
                 plan["slots"] = [x for x in plan["slots"] if x["image_id"] not in busy]
                 plan["clip_count"] = len(plan["slots"])
-                plan["estimate_seconds"] = round(sum(self.eta_seconds(x["model_id"]) for x in plan["slots"]))
+                plan["estimate_seconds"] = round(sum(self.eta_seconds(x["model_id"], q_of.get(x["model_id"]))
+                                                     for x in plan["slots"]))
                 plan["finishes_in_seconds"] = plan["estimate_seconds"] + plan["queue_ahead_seconds"]
             if not plan["image_ids"]:
                 return
@@ -1481,7 +1646,8 @@ class Studio(BuildMixin):
                  "image_ids": plan["image_ids"], "clips_per_image": plan["clips_per_image"],
                  "model_ids": [m["id"] for m in plan["models"]], "slots": plan["slots"],
                  "clip_count": plan["clip_count"], "estimate_seconds": plan["estimate_seconds"],
-                 "finishes_in_seconds": plan["finishes_in_seconds"], "candidate_ids": [], "failures": {}}
+                 "finishes_in_seconds": plan["finishes_in_seconds"], "candidate_ids": [], "failures": {},
+                 "quality": plan.get("quality"), "heavy": bool(heavy)}
             p.setdefault("clip_rounds", []).append(r)
             for iid in plan["image_ids"]:
                 p.setdefault("pending", []).append({"id": new_id(), "t": "clips", "image_id": iid, "round_id": r["id"],
@@ -1647,10 +1813,11 @@ class Studio(BuildMixin):
                 m = self.registry.get(slot["model_id"])
                 mine = prompts.get(m["id"]) or [{}]
                 pr = mine[min(int(slot.get("take") or 0), len(mine) - 1)]
+                extra = {"quality": workflows.clip_quality(m, rr.get("quality"))} if m.get("qualities") else {}
                 c = new_candidate("video", m["id"], pr.get("prompt", ""), pr.get("negative_prompt", ""),
                                   source_image_id=image_id, motion_intensity=pr.get("motion_intensity") or "medium",
                                   take=int(slot.get("take") or 0), motion_summary=pr.get("summary") or "",
-                                  round_id=round_id)
+                                  round_id=round_id, **extra)
                 shot["videos"].append(c)
                 new.append(c["id"])
             rr.setdefault("candidate_ids", []).extend(new)
@@ -1713,7 +1880,8 @@ class Studio(BuildMixin):
             used = [c["model_id"] for c in hero.get(key, []) if c.get("approval") == "approved" and c.get("status") == "done"]
             ids = [m["id"] for m in self.registry.list(kind) if inst is not None and self._model_status(m, inst)["installed"]] \
                 if inst is not None else list(dict.fromkeys(self.registry.defaults(kind) + [u for u in used if self.registry.get(u)]))
-            ids = sorted(ids, key=lambda i: (-used.count(i), ids.index(i)))
+            # Quick models first (tiers.py): a heavy one is the theme's model only when the person picks it.
+            ids = sorted(ids, key=lambda i: (tiers.is_heavy(self.registry.get(i)), -used.count(i), ids.index(i)))
             out[kind] = [{"id": i, "name": (self.registry.get(i) or {}).get("name", i), "approved": used.count(i)} for i in ids]
         return out
 
@@ -2331,14 +2499,18 @@ class Studio(BuildMixin):
                 s, c = find_candidate(p, cid)
                 if not c:
                     continue
-                eta = self.eta_seconds(c["model_id"])
-                remaining = eta * (1 - (c.get("progress") or 0))
+                eta = self.clip_eta(c)
+                running = c["status"] == "running" and c.get("started_ts")
+                elapsed = max(0.0, time.time() - c["started_ts"]) if running else None
+                remaining, over = remaining_seconds(eta, c.get("progress"), elapsed)
                 total += remaining
                 m = self.registry.get(c["model_id"]) or {"name": c["model_id"]}
                 out.append({"project_id": pid, "project_name": p["name"], "shot_id": s["id"], "shot_index": s["index"],
                             "candidate_id": cid, "kind": c["kind"], "model_id": c["model_id"], "model_name": m["name"],
                             "status": c["status"], "progress": c.get("progress"), "stage": c.get("stage"),
-                            "eta_seconds": round(remaining), "finishes_in_seconds": round(total)})
+                            "eta_seconds": round(remaining), "finishes_in_seconds": round(total),
+                            "expected_seconds": round(eta), "elapsed_seconds": round(elapsed) if elapsed is not None else None,
+                            "over_estimate": over, "tier": tiers.tier(m), "quality": c.get("quality")})
         return {"items": out, "total_eta_seconds": round(total), "running": bool(self._running)}
 
     def cancel_all(self, pid: str | None = None) -> dict:
@@ -2418,7 +2590,8 @@ class Studio(BuildMixin):
                 init_file = self.projects.asset_path(pid, src["file"]) if src and src.get("file") else None
         model = self.registry.get(c["model_id"])
         started = time.time()
-        self._update(pid, cid, status="running", stage="starting", started_at=now(), progress=0.0, error=None)
+        self._update(pid, cid, status="running", stage="starting", started_at=now(), started_ts=time.time(),
+                     progress=0.0, error=None)
         backend = self.backend
         try:
             if not model:
@@ -2429,9 +2602,19 @@ class Studio(BuildMixin):
             if missing:
                 raise ProjectError(missing_message(model, missing))
             kind = model["kind"]
-            if self._last_kind and self._last_kind != kind and self.settings.get("free_memory_between_stages"):
+            heavy = tiers.is_heavy(model)
+            if self._last_kind and self._last_kind != kind and self.settings.get("free_memory_between_stages") \
+                    and not heavy:   # a heavy job frees memory itself, just below
                 backend.free()
             self._last_kind = kind
+            if model.get("min_free_gb"):
+                self._update(pid, cid, persist=False, stage="checking memory")
+                mem = self.check_memory(backend, model)
+                if mem:
+                    self._update(pid, cid, persist=False, memory_free_gb=mem["free_gb"])
+            if isinstance(backend, ComfyClient):
+                # Each job's own time limit (LTX 2.5: 3 hours), counted from when ComfyUI starts it.
+                backend.timeout = float(model.get("time_limit_seconds") or DEFAULT_TIME_LIMIT)
 
             def progress(frac, stage):
                 if cid in self._cancel:
@@ -2463,7 +2646,9 @@ class Studio(BuildMixin):
                 if not source_file or not source_file.exists():
                     raise ProjectError("The chosen start image is gone.")
                 start = backend.upload_image(source_file)
-                seconds = float(self.settings.get("clip_seconds", 3.0))
+                # LTX 2.5 makes at most 5 s (6 s ran out of memory on a 64 GB Mac).
+                seconds = workflows.clip_seconds_for(model, float(self.settings.get("clip_seconds", 3.0)))
+                quality = workflows.clip_quality(model, c.get("quality"))
                 overrides = self.video_params(model, c.get("params"))
                 if model["family"] == "svd":
                     overrides["motion_bucket_id"] = MOTION_BUCKETS.get(c.get("motion_intensity") or "medium", 127)
@@ -2476,7 +2661,8 @@ class Studio(BuildMixin):
                         self._update(pid, cid, params_note="ComfyUI has no LTXVPreprocess node, so the start "
                                                            "image wasn't compressed.")
                 graph = workflows.build_video(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
-                                              brief["aspect_ratio"], start, seconds, overrides, nodes=nodes)
+                                              brief["aspect_ratio"], start, seconds, overrides, nodes=nodes,
+                                              quality=quality)
                 try:
                     outputs = backend.run(graph, progress, cancelled)
                 except ComfyValidationError as e:
@@ -2484,8 +2670,12 @@ class Studio(BuildMixin):
                         raise
                     graph = workflows.build_video(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
                                                   brief["aspect_ratio"], start, seconds, overrides, legacy_save=True,
-                                                  nodes=nodes)
+                                                  nodes=nodes, quality=quality)
                     outputs = backend.run(graph, progress, cancelled)
+                except ComfyError as e:
+                    if any(w in str(e).lower() for w in OOM_WORDS):
+                        raise ComfyError(out_of_memory_message(model, seconds)) from e
+                    raise
             data, fname = outputs[0]
             ext = Path(fname).suffix.lower() or (".png" if kind != "video" else ".mp4")
             name = f"{cid}{ext}"
@@ -2494,8 +2684,12 @@ class Studio(BuildMixin):
             size = media.image_size(data[:65536]) if mtype.startswith("image/") else None
             dims = {}
             if kind == "video":
-                vd = workflows.describe_video(model, brief["aspect_ratio"], float(self.settings.get("clip_seconds", 3.0)))
+                vd = workflows.describe_video(model, brief["aspect_ratio"], seconds, quality)
                 dims = {"width": vd["width"], "height": vd["height"], "duration": vd["duration"], "fps": vd["fps"]}
+                if quality:
+                    dims["quality"] = quality
+                if model.get("audio") is False:
+                    dims["sound"] = False     # the model makes sound, but it is left out for now
             if size:
                 dims.update(width=size[0], height=size[1])
             if kind == "video":
@@ -2520,12 +2714,19 @@ class Studio(BuildMixin):
             if alike:
                 self._mark_alike(pid, cid, alike)
             if not getattr(backend, "mock", False) and not isinstance(backend, MockComfy):
-                self.settings.record_time(model["id"], elapsed)
+                self.settings.record_time(self.stats_key(model, model["id"], c.get("quality")), elapsed)
+            if model.get("free_after"):
+                backend.free()     # ComfyUI keeps much of LTX 2.5's memory otherwise
             self._after_done(pid, cid)
         except Exception as e:  # noqa: BLE001
             was_cancelled = cid in self._cancel or str(e) == "Cancelled."
             if not isinstance(e, (ComfyError, ProjectError)):
                 traceback.print_exc()
+            if model and model.get("free_after") and model.get("kind") == "video" and not isinstance(e, ProjectError):
+                try:
+                    backend.free()   # a stopped or failed heavy job leaves its memory behind too
+                except Exception:  # noqa: BLE001
+                    pass
             self._update(pid, cid, status="cancelled" if was_cancelled else "failed",
                          stage="cancelled" if was_cancelled else "failed",
                          error=None if was_cancelled else str(e), finished_at=now(),
@@ -2533,6 +2734,30 @@ class Studio(BuildMixin):
         if c.get("build_id"):   # the whole-video build takes its next step
             self._build_tick(pid)
             self._advance(pid)
+
+    def check_memory(self, backend, model: dict) -> dict | None:
+        """Before a job of a model that needs a lot of memory (``min_free_gb``): ask ComfyUI to free its
+        memory, then read what it reports free. Too little: ``ProjectError`` with a plain message (nothing
+        is restarted: the studio never restarts ComfyUI). Returns what ComfyUI reported, or None when it
+        can't say (demo mode, an older ComfyUI), in which case the job just starts."""
+        need = float(model.get("min_free_gb") or 0)
+        read = getattr(backend, "memory", None)
+        if not need or read is None:
+            return None
+        before = read()
+        backend.free()           # always: LTX-Video 2B or an image model may still be loaded
+        if before is None:
+            return None
+        mem = read() or before
+        deadline = time.time() + self.memory_wait_seconds
+        while True:
+            mem = read() or mem
+            if mem["free_gb"] >= need or time.time() >= deadline:
+                break
+            time.sleep(min(2.0, max(0.05, self.memory_wait_seconds / 10)))
+        if mem["free_gb"] < need:
+            raise ProjectError(low_memory_message(model, mem, need))
+        return mem
 
     def video_params(self, model: dict, own: dict | None = None) -> dict:
         """The tunable values for a clip of ``model``: its own ``params`` (models.py / models.json), then

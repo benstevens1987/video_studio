@@ -153,6 +153,15 @@ Never keep waiting steps in the browser.
   A `last_error` with `action: "video_prompts"` and an `image_id` that is on any round's failures
   (shown, dismissed or on a cancelled round) or waiting for the director again belongs to that round:
   never show it a second time as the general notice (`Logic.errorOnClipRound` in `app.js`).
+- **The stronger model (task 06d).** With `install.stronger_video_model` (LTX 2.5), the clips screen shows an
+  info notice after the quick clips: what it is, the time for a preview and for full quality (with the range
+  while `timed` is false), the 5-second limit, that its sound is left out, and the licence in plain words with a
+  link. "Try the stronger model" first fetches `clips/plan?models=ltx25_22b&quality=preview` and shows that time,
+  then `POST …/clips {models: ["ltx25_22b"], quality: "preview", image_ids}`. Nothing heavy is ever started
+  without a press. A preview clip has "Make it full quality" (the time in a confirm, then
+  `POST …/regenerate {quality: "full", seed: "same"}`). While a heavy job runs, show its `stage` and, when
+  `over_estimate`, "taking longer than expected" instead of a time (`Logic.runningText`). Built from the existing
+  notice, button and clip-card styles; nothing new was designed.
 
 ### 3b2. Agree the theme (after the example clips; screens in task 09)
 When the hero shot has at least one approved image **and** one approved clip, `project.stage` is

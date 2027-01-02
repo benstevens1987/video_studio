@@ -50,6 +50,8 @@ Everything is planned around a **MacBook Pro M1 Max** (Apple silicon, Metal/MPS,
   result), prompt editing, favourites, 2× upscale, and automatic director scoring plus a pick.
 - **Video round**: 3-second image-to-video clips from LTX-Video (distilled + full),
   Wan 2.2 5B and Stable Video Diffusion (Wan 2.1 14B optional), each with its own motion prompt.
+  **LTX 2.5 (22B distilled)** is there as the stronger model for when the quick clips aren't enough: it never
+  runs by itself, only when you choose it or press "Try the stronger model", and the time is shown first.
   Motion prompts describe the idea's main action, already moving in the first second, with a camera
   move that fits; several takes from one image get clearly different movements ("Walks past the
   camera", "Turns and heads away"). After each clip the studio measures how much it moves (ffmpeg): a
@@ -118,6 +120,16 @@ Start your ComfyUI the way you usually do, then from this folder run:
 > **Status:** this has only been tested against a fake ComfyUI (see `tests/test_local_comfy.py`).
 > The first real run on the M1 Max still has to be done.
 
+**One real 3-second LTX 2.5 clip** (the heavy model; expect 20–60 min for full quality, 6–25 min with
+`--quality preview`; nothing else should be running in ComfyUI):
+
+```bash
+.venv/bin/python scripts/real_test.py --use-photo --photo "/path/to/photo.jpg" --video-model ltx25_22b --quality full
+```
+
+It checks the free memory ComfyUI reports first, asks ComfyUI to free memory, and stops with a plain message if
+there still isn't about 32 GB free. The time limit for this model is 3 hours (`--timeout` changes it).
+
 ## Using the ComfyUI you already have
 
 ```bash
@@ -165,9 +177,10 @@ options, so `start.sh` starts it straight away. Both scripts run with the bash 3
   LTX-Video 2B checkpoint saved as `ltx-video-2b-v0.9.1.safetensors`, in a subfolder), the studio matches it by
   pattern and says so ("using your … for …"). With several versions, the newest is used; an older one is still
   used if it's all you have, with a note that the studio's LTX-Video 2B workflow was made for 0.9.5 (0.9.8 for
-  the distilled one). Look-alikes with different settings are not used: LTX 2.x 22B/19B,
-  LTXV 13B, Lightning/Hyper SDXL variants, and fp8 diffusion weights (Metal can't run float8). An fp8 text encoder
-  is used only if there's no fp16 one.
+  the distilled one). Look-alikes with different settings are not used: LTX 2.x files are never taken for
+  LTX-Video 2B (LTX 2.5 has its own entry), nor LTXV 13B, Lightning/Hyper SDXL variants, or fp8 diffusion weights
+  (Metal can't run float8). The **int8-convrot** builds (ComfyUI's own int8 format) are fine: LTX 2.5's int8-convrot
+  transformer and Gemma text encoder have run on the Mac. An fp8 text encoder is used only if there's no fp16 one.
 - **Pin a file by hand** in `data/settings.json`:
   `"file_overrides": {"ltx-video-2b-v0.9.5.safetensors": "my-ltx-2b.safetensors"}`.
 - **No image model installed?** The app says so plainly ("there's no image step on this Mac yet"), names the five
@@ -201,12 +214,28 @@ claude                                      # once: sign in to Claude Code with 
 | Video | Wan 2.2 TI2V 5B | most realistic motion that fits comfortably | ~25 min |
 | Video | Stable Video Diffusion XT | subtle, faithful motion | ~8 min |
 | Video | Wan 2.1 I2V 14B Q4 (off by default) | top quality, heavy | ~1 hour |
+| Video | LTX 2.5 22B distilled int8 (heavy, only when chosen) | the strongest motion and detail; 3–5 s | preview ~12 min, full ~40 min (not yet timed: 20–60 min) |
 
 The two measured times come from a real run on an M1 Max, one job at a time; the others are scaled
 from them and still rough. As soon as a model has run on your Mac, its own average is used instead.
 
-- **No fp8 weights anywhere.** The MPS backend can't run float8, so everything is fp16 or
-  GGUF-quantised (FLUX and Wan 14B through the ComfyUI-GGUF node).
+- **No fp8 weights anywhere.** The MPS backend can't run float8, so everything is fp16/bf16,
+  GGUF-quantised (FLUX and Wan 14B through the ComfyUI-GGUF node) or ComfyUI's int8-convrot (LTX 2.5).
+- **Quick before heavy** (`studio/tiers.py`, shared by images and clips). Quick models make the example clips;
+  heavy ones (LTX 2.5, Wan 2.1 14B) are never in a round you didn't pick them for, not even from the default
+  list. LTX 2.5 first makes a **preview** (the first stage only, 512×288 for 16:9, enough to judge the movement);
+  "Make it full quality" on a preview makes the same take at 1024×576. Each quality keeps its own measured time.
+  Clips are at most 5 s (6 s ran out of memory), and its sound is left out of the exported video for now.
+- **Long jobs.** A heavy job can take over an hour. Progress follows the workflow's phases (the decode at the
+  end sends no progress, so the bar holds there and the time left comes from the time spent); the queue says
+  when a job runs past its estimate; cancel works throughout; ComfyUI not answering for up to 10 minutes is
+  waited out; each job's time limit (3 h for LTX 2.5) counts from when ComfyUI starts it. Before a heavy job
+  the studio reads ComfyUI's free memory, asks it to free memory, and stops with a plain message if there's too
+  little. It never restarts ComfyUI itself.
+- **LTX 2.5 licence** ([LTX-2.x Community License](https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2_x)):
+  free, commercial use included, for people and companies under $10 million annual revenue (counting affiliates).
+  Over that, commercial use needs a paid licence from Lightricks. The use restrictions in its Attachment A apply,
+  and AI-generated marks in the output must be kept. The Hugging Face download is gated (accept the licence first).
 - **One job at a time.** All models share unified memory, so running two at once only slows
   both down. Image models are unloaded (`/free`) before the video round starts.
 - Resolutions are chosen per model family and aspect ratio (e.g. LTX 768×448, Wan 832×480),
@@ -417,7 +446,8 @@ ComfyUI. No GPU, API key, Claude or ChatGPT sign-in is needed: the tests never r
 | `studio/cli_director.py` | The director through the Claude CLI on your Claude plan, and the process handling shared by the CLI directors: finding the program, the safe call, status, errors |
 | `studio/codex_director.py` | ChatGPT as the director through the Codex CLI on your ChatGPT plan: the call, the login check, errors |
 | `studio/comfy.py` | ComfyUI HTTP/websocket client and the demo-mode backend |
-| `studio/workflows.py` | ComfyUI graph builders per model family |
+| `studio/workflows.py` | ComfyUI graph builders per model family (LTX 2.5's two-stage graph is checked against ComfyUI's template in `tests/fixtures/`) |
+| `studio/tiers.py` | Quick and heavy models: the one place that says which run by themselves |
 | `studio/models.py` | Model registry (files, URLs, settings, timings, other names files are saved under) |
 | `studio/local_comfy.py` | Finds the ComfyUI on this Mac, its model folders (incl. `extra_model_paths.yaml`), file-name matching |
 | `scripts/real_test.py` | One image + one 3 s clip through the real pipeline, with timings and plain-words errors; `--sweep` compares LTX-Video settings (same image, seed, prompt) with the time and measured movement of each |

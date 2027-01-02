@@ -17,6 +17,9 @@ IMAGE_SIZES = {  # SDXL / FLUX native ~1 MP buckets
 }
 VIDEO_SIZES = {
     "ltxv": {"16:9": (768, 448), "9:16": (448, 768), "1:1": (576, 576), "4:5": (512, 640)},
+    # LTX 2.5: the full size after the x2 upscaler. Every side is a multiple of 64, so the first stage at
+    # half size is still on LTX's 32-pixel grid (16:9: 512x288 first, then 1024x576).
+    "ltx25": {"16:9": (1024, 576), "9:16": (576, 1024), "1:1": (768, 768), "4:5": (576, 704)},
     "wan22_5b": {"16:9": (832, 480), "9:16": (480, 832), "1:1": (640, 640), "4:5": (576, 704)},
     "wan21_i2v": {"16:9": (832, 480), "9:16": (480, 832), "1:1": (624, 624), "4:5": (544, 672)},
     "svd": {"16:9": (1024, 576), "9:16": (576, 1024), "1:1": (768, 768), "4:5": (640, 768)},
@@ -49,21 +52,42 @@ def video_size(family: str, aspect: str) -> tuple[int, int]:
     return sizes.get(aspect, sizes["16:9"])
 
 
-def frame_count(seconds: float, fps: int, step: int) -> int:
-    """Frames for ``seconds`` of video, snapped to the model's ``step*n + 1`` rule."""
+def frame_count(seconds: float, fps: int, step: int, max_seconds: float | None = None) -> int:
+    """Frames for ``seconds`` of video, snapped to the model's ``step*n + 1`` rule (LTX: 8n+1, so 3 s at
+    24 fps is 73 frames). With ``max_seconds`` (LTX 2.5: 5 s, since 6 s ran out of memory on a 64 GB Mac)
+    the count never goes over that length: it snaps down instead."""
     raw = max(1, round(seconds * fps))
     if step <= 1:
-        return raw
-    return max(step + 1, math.ceil((raw - 1) / step) * step + 1)
+        count = raw
+    else:
+        count = max(step + 1, math.ceil((raw - 1) / step) * step + 1)
+    if max_seconds:
+        count = min(count, frame_count(max_seconds, fps, step))   # 5 s at 24 fps: 121 frames (8 x 15 + 1)
+    return count
+
+
+def clip_seconds_for(model: dict, seconds: float) -> float:
+    """The clip length a model can make: ``seconds``, or its ``max_seconds`` when that is shorter."""
+    top = model.get("max_seconds")
+    return min(float(seconds), float(top)) if top else float(seconds)
+
+
+def model_frames(model: dict, seconds: float) -> int:
+    return frame_count(seconds, int(model.get("fps", 24)), int(model.get("frame_step", 1)), model.get("max_seconds"))
 
 
 class Graph:
     def __init__(self):
         self.nodes: dict[str, dict] = {}
 
-    def add(self, class_type: str, **inputs) -> str:
+    def add(self, class_type: str, _phase: tuple[str, float] | None = None, **inputs) -> str:
+        """``_phase``: (what the job is doing while this node runs, its share of the whole job). It goes in
+        the node's ``_meta`` (which ComfyUI ignores), so the progress reader can say "Decoding" and keep
+        the bar moving in step across several samplers (``comfy._WsProgress``)."""
         nid = str(len(self.nodes) + 1)
         self.nodes[nid] = {"class_type": class_type, "inputs": inputs}
+        if _phase:
+            self.nodes[nid]["_meta"] = {"title": _phase[0], "phase": _phase[0], "weight": float(_phase[1])}
         return nid
 
 
@@ -158,15 +182,18 @@ def clean_params(values: dict | None) -> dict:
 
 def build_video(model: dict, prompt: str, negative: str, seed: int, aspect: str,
                 start_image: str, seconds: float = 3.0, overrides: dict | None = None,
-                legacy_save: bool = False, nodes: set | None = None) -> dict:
+                legacy_save: bool = False, nodes: set | None = None, quality: str | None = None) -> dict:
     """``nodes``: node types the running ComfyUI has, when known. Optional nodes (LTXVPreprocess) are
-    only used when it is known to have them."""
+    only used when it is known to have them. ``quality``: "full" or "preview" for models that have
+    both (LTX 2.5); others ignore it."""
     p = {**model.get("params", {}), **(overrides or {})}
     fam = model["family"]
     fps = int(model.get("fps", 24))
-    length = frame_count(seconds, fps, int(model.get("frame_step", 1)))
+    length = model_frames(model, seconds)
     w, h = video_size(fam, aspect)
     files = {f["folder"]: f["name"] for f in model["files"]}
+    if fam == "ltx25":
+        return build_ltx25(model, prompt, negative, seed, aspect, start_image, seconds, p, quality, legacy_save)
     g = Graph()
     img = g.add("LoadImage", image=start_image)
     negative = negative or DEFAULT_VIDEO_NEGATIVE
@@ -240,8 +267,127 @@ def build_video(model: dict, prompt: str, negative: str, seed: int, aspect: str,
     return g.nodes
 
 
-def describe_video(model: dict, aspect: str, seconds: float) -> dict:
+def describe_video(model: dict, aspect: str, seconds: float, quality: str | None = None) -> dict:
     fps = int(model.get("fps", 24))
     w, h = video_size(model["family"], aspect)
-    frames = frame_count(seconds, fps, int(model.get("frame_step", 1)))
+    if model["family"] == "ltx25" and clip_quality(model, quality) == "preview":
+        w, h = w // 2, h // 2
+    frames = model_frames(model, seconds)
     return {"width": w, "height": h, "fps": fps, "frames": frames, "duration": round(frames / fps, 2)}
+
+
+# -- LTX 2.5 ----------------------------------------------------------------------------------------
+# Built from ComfyUI 0.42.5's template video_ltx2_5_i2v (its "Image to Video (LTX-2.5)" subgraph), without
+# the prompt enhancer (TextGenerateLTX2Prompt and its Gemma 4 E2B loader), with what has worked on Ben's
+# M1 Max (64 GB): half size first, the x2 latent upscaler, LTXVPreprocess 35 on the start picture in both
+# stages, the template's sigmas and sampler, LTXVDualCFGGuider at 1 and 1, and VAEDecodeTiled with 192
+# pixel tiles, an overlap of 48 and the whole clip in one time piece (smaller time pieces left visible
+# jumps). The model makes sound as well; the audio latent is kept because the model denoises video and
+# audio together, but the sound isn't decoded or saved (model "audio": False). docs/WORKFLOWS.md has the
+# node-by-node comparison; tests/fixtures/video_ltx2_5_i2v.json is the template it is tested against.
+QUALITIES = ("full", "preview")
+# Shares of the whole job per phase (for the progress bar between samplers and through the decode, which
+# sends no progress of its own). From the Mac runs: the decode took up to 40 of 25-80 minutes.
+LTX25_PHASES = {
+    "full": {"Loading the models": 0.08, "Stage 1 of 2 (half size)": 0.22, "Upscaling": 0.04,
+             "Stage 2 of 2 (full size)": 0.26, "Decoding": 0.40},
+    "preview": {"Loading the models": 0.15, "Stage 1 (half size)": 0.55, "Decoding": 0.30},
+}
+
+
+def clip_quality(model: dict, quality: str | None) -> str | None:
+    """The quality a clip of ``model`` is made at: ``quality`` when the model has it, else its default.
+    None for models without qualities."""
+    qs = model.get("qualities")
+    if not qs:
+        return None
+    if quality in qs:
+        return quality
+    return model.get("default_quality") or next(iter(qs))
+
+
+def _decode_time_piece(frames: int) -> int:
+    """VAEDecodeTiled's temporal_size that holds the whole clip in one piece: at least the clip's latent
+    frames (8 video frames each, plus the first), in video frames, on the node's step of 4."""
+    latent = (frames - 1) // 8 + 1
+    return 8 * (latent + 1)
+
+
+def build_ltx25(model: dict, prompt: str, negative: str, seed: int, aspect: str, start_image: str,
+                seconds: float, p: dict, quality: str | None = None, legacy_save: bool = False) -> dict:
+    quality = clip_quality(model, quality) or "full"
+    phases = LTX25_PHASES[quality]
+    names = list(phases)
+    ph = lambda i: (names[i], phases[names[i]])  # noqa: E731
+    fps = int(model.get("fps", 24))
+    length = model_frames(model, seconds)
+    w, h = video_size("ltx25", aspect)
+    hw, hh = w // 2, h // 2
+    files = {f["folder"]: f["name"] for f in model["files"]}
+    vaes = [f["name"] for f in model["files"] if f["folder"] == "vae"]
+    video_vae = next((n for n in vaes if "audio" not in n.lower()), vaes[0])
+    audio_vae = next((n for n in vaes if "audio" in n.lower()), vaes[-1])
+    tuned = clean_params(p)
+    g = Graph()
+    load = ph(0)
+    unet = g.add("UNETLoader", _phase=load, unet_name=files["diffusion_models"], weight_dtype="default")
+    clip = g.add("CLIPLoader", _phase=load, clip_name=files["text_encoders"], type="ltxv", device="default")
+    vae = g.add("VAELoader", _phase=load, vae_name=video_vae)
+    avae = g.add("VAELoader", _phase=load, vae_name=audio_vae)
+    img = g.add("LoadImage", _phase=load, image=start_image)
+    # The template scales the picture with ResizeImageMaskNode (longer side 1536); ImageScale to the
+    # clip's own size does the same job with a core node whose inputs never changed.
+    scaled = g.add("ImageScale", _phase=load, image=out(img), upscale_method="lanczos", width=w, height=h,
+                   crop="center")
+    pre = g.add("LTXVPreprocess", _phase=load, image=out(scaled),
+                img_compression=int(tuned.get("img_compression", 35)))
+    pos = g.add("CLIPTextEncode", _phase=load, text=prompt, clip=out(clip))
+    neg = g.add("CLIPTextEncode", _phase=load, text=negative or model.get("negative") or DEFAULT_VIDEO_NEGATIVE,
+                clip=out(clip))
+    cond = g.add("LTXVConditioning", _phase=load, positive=out(pos), negative=out(neg), frame_rate=float(fps))
+    # Stage 1: half size.
+    s1 = ph(1)
+    empty = g.add("EmptyLTXVLatentVideo", _phase=s1, width=hw, height=hh, length=length, batch_size=1)
+    i2v1 = g.add("LTXVImgToVideoInplace", _phase=s1, vae=out(vae), image=out(pre), latent=out(empty),
+                 strength=float(tuned.get("strength", 0.7)), bypass=False)
+    audio = g.add("LTXVEmptyLatentAudio", _phase=s1, frames_number=length, frame_rate=fps, batch_size=1,
+                  audio_vae=out(avae))
+    av1 = g.add("LTXVConcatAVLatent", _phase=s1, video_latent=out(i2v1), audio_latent=out(audio))
+    guide1 = g.add("LTXVDualCFGGuider", _phase=s1, model=out(unet), positive=out(cond, 0), negative=out(cond, 1),
+                   video_cfg=float(p.get("video_cfg", 1.0)), audio_cfg=float(p.get("audio_cfg", 1.0)))
+    noise1 = g.add("RandomNoise", _phase=s1, noise_seed=int(seed))
+    sampler1 = g.add("KSamplerSelect", _phase=s1, sampler_name=p.get("sampler", "euler_ancestral"))
+    sig1 = g.add("ManualSigmas", _phase=s1, sigmas=str(p["sigmas_1"]))
+    run1 = g.add("SamplerCustomAdvanced", _phase=s1, noise=out(noise1), guider=out(guide1), sampler=out(sampler1),
+                 sigmas=out(sig1), latent_image=out(av1))
+    sep1 = g.add("LTXVSeparateAVLatent", _phase=s1, av_latent=out(run1, 0))
+    video_latent = out(sep1, 0)
+    if quality == "full":
+        up = ph(2)
+        upm = g.add("LatentUpscaleModelLoader", _phase=up, model_name=files["latent_upscale_models"])
+        big = g.add("LTXVLatentUpsampler", _phase=up, samples=out(sep1, 0), upscale_model=out(upm), vae=out(vae))
+        s2 = ph(3)
+        i2v2 = g.add("LTXVImgToVideoInplace", _phase=s2, vae=out(vae), image=out(pre), latent=out(big),
+                     strength=float(p.get("strength_2", 1.0)), bypass=False)
+        av2 = g.add("LTXVConcatAVLatent", _phase=s2, video_latent=out(i2v2), audio_latent=out(sep1, 1))
+        guide2 = g.add("LTXVDualCFGGuider", _phase=s2, model=out(unet), positive=out(cond, 0),
+                       negative=out(cond, 1), video_cfg=float(p.get("video_cfg", 1.0)),
+                       audio_cfg=float(p.get("audio_cfg", 1.0)))
+        noise2 = g.add("RandomNoise", _phase=s2, noise_seed=int(p.get("stage2_seed", 42)))
+        sampler2 = g.add("KSamplerSelect", _phase=s2, sampler_name=p.get("sampler", "euler_ancestral"))
+        sig2 = g.add("ManualSigmas", _phase=s2, sigmas=str(p["sigmas_2"]))
+        run2 = g.add("SamplerCustomAdvanced", _phase=s2, noise=out(noise2), guider=out(guide2),
+                     sampler=out(sampler2), sigmas=out(sig2), latent_image=out(av2))
+        sep2 = g.add("LTXVSeparateAVLatent", _phase=s2, av_latent=out(run2, 0))
+        video_latent = out(sep2, 0)
+    dec_phase = ph(len(names) - 1)
+    dec = g.add("VAEDecodeTiled", _phase=dec_phase, samples=video_latent, vae=out(vae),
+                tile_size=int(p.get("decode_tile", 192)), overlap=int(p.get("decode_overlap", 48)),
+                temporal_size=_decode_time_piece(length), temporal_overlap=8)
+    # No audio input: the sound is left out of the clip (and so of the exported video) for now.
+    video = g.add("CreateVideo", _phase=dec_phase, images=out(dec), fps=float(fps))
+    if legacy_save:
+        g.add("SaveVideo", _phase=dec_phase, video=out(video), filename_prefix=VIDEO_PREFIX, format="mp4", codec="h264")
+    else:
+        g.add("SaveVideo", _phase=dec_phase, video=out(video), filename_prefix=VIDEO_PREFIX, format="mp4")
+    return g.nodes
