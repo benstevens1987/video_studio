@@ -560,6 +560,16 @@
         default: return { chip: "Couldn’t check", tone: "error", line: prog.message || `Couldn’t check ${prog.program}. Check again in a moment.` };
       }
     }
+    // How soon to look at the programs again (ms), or null for not until the minute's check. Quick
+    // while a sign-in runs or Terminal is being watched, also with the panel closed (so the top bar
+    // and the notices turn ready by themselves); with the panel open, also while installing or checking.
+    function aiPollDelay(data, mounted) {
+      const progs = Object.values((data && data.programs) || {});
+      const signing = progs.some((x) => x.state === "signing_in" || x.terminal_watch);
+      if (signing) return 2000;
+      if (!mounted) return null;
+      return !data || progs.some((x) => ["not_installed", "checking"].includes(x.state)) ? 2000 : 8000;
+    }
     // A finished sign-in worth a line on the card (not when it signed in: the card says Ready).
     function aiSignInResult(prog) {
       const r = prog && prog.signin;
@@ -575,7 +585,7 @@
       notifyStep, shouldFetch, watchAfterCancel, imagesNeedingClips, bootstrapStep, runBootstrap,
       nameFrom, newProjectBody, plainError, chooserPlan, perImageText, imageOffer, strongerLine, mins, heroShot,
       thingEstimate, directorLabel, thingsSummary, changeRequestBody,
-      connectNeeded, aiButton, aiNowLine, AI_CHOICE_HELP, aiCardText, aiSignInResult,
+      connectNeeded, aiButton, aiNowLine, AI_CHOICE_HELP, aiCardText, aiSignInResult, aiPollDelay,
     };
   })();
   if (typeof document === "undefined") {
@@ -1991,11 +2001,10 @@
     notify() { syncAiButton(); this.listeners.forEach((fn) => fn()); },
     // Quick checks while something may change by itself (a sign-in, an install), slow ones otherwise.
     schedule() {
-      clearTimeout(this.timer);
-      if (!this.mounted) return;
-      const progs = Object.values((this.data && this.data.programs) || {});
-      const quick = !this.data || progs.some((x) => ["signing_in", "not_installed", "checking"].includes(x.state) || x.terminal_watch);
-      this.timer = setTimeout(() => this.load().then(() => this.schedule()), quick ? 2000 : 8000);
+      clearTimeout(this.timer); this.timer = null;
+      const wait = Logic.aiPollDelay(this.data, this.mounted);
+      if (wait == null) return;
+      this.timer = setTimeout(() => this.load().then(() => this.schedule()), wait);
     },
     async act(path, program, body) {
       this.busy.add(program); this.notify();
@@ -2128,7 +2137,7 @@
       return {
         el, update,
         focus(id) { opts.focus = id; update(); const c = cardEls.get(id); if (c) c.scrollIntoView({ block: "nearest" }); },
-        destroy() { self.listeners.delete(update); self.mounted = Math.max(0, self.mounted - 1); if (!self.mounted) clearTimeout(self.timer); },
+        destroy() { self.listeners.delete(update); self.mounted = Math.max(0, self.mounted - 1); self.schedule(); },
       };
     },
     current: null,
@@ -3122,7 +3131,7 @@
       if (view && view.update) view.update();
     }).catch(() => {});
     loadModels();
-    AiPanel.load();
+    AiPanel.load().then(() => AiPanel.schedule());   // a sign-in running since before a reload: keep watching
     onRoute();
     // Resume pending steps for other projects (e.g. clips for a second image) after a reload.
     try {
@@ -3135,7 +3144,8 @@
     } catch (_) { /* storage unavailable */ }
     setInterval(() => { if (view && view.wantsList && state.projects) view.update(); }, 60000); // refresh "2m ago"
     setInterval(loadHealth, 60000);
-    setInterval(() => { if (!AiPanel.mounted) AiPanel.load(); }, 60000);   // the top bar's AI, signed in elsewhere too
+    // The top bar's AI, signed in elsewhere too (quicker while a sign-in runs: AiPanel.schedule).
+    setInterval(() => { if (!AiPanel.mounted && !AiPanel.timer) AiPanel.load().then(() => AiPanel.schedule()); }, 60000);
   }
   start();
 })();

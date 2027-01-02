@@ -624,3 +624,19 @@ test("06b: each card state has its words, and a finished sign-in shows only when
   assert.deepEqual(r, { text: "It stopped.", error: true, terminal: true });
   assert.equal(L.aiSignInResult(prog("claude", "signed_out", { signin: { status: "cancelled", message: "x" } })).error, false);
 });
+
+test("06b review: quick checks while signing in or Terminal is watched, also with the panel closed", () => {
+  const progs = (...states) => ({ programs: Object.fromEntries(states.map((s, i) => [`p${i}`, typeof s === "string" ? { state: s } : s])) });
+  // Panel closed: quick only while a sign-in runs or Terminal is watched, else the minute's check.
+  assert.equal(L.aiPollDelay(progs("signing_in", "ready"), 0), 2000);
+  assert.equal(L.aiPollDelay(progs({ state: "signed_out", terminal_watch: true }, "ready"), 0), 2000);
+  assert.equal(L.aiPollDelay(progs("signed_out", "ready"), 0), null);
+  assert.equal(L.aiPollDelay(progs("not_installed"), 0), null, "installing is watched by the open panel only");
+  assert.equal(L.aiPollDelay(null, 0), null);
+  // Panel open: as before.
+  assert.equal(L.aiPollDelay(progs("signing_in"), 1), 2000);
+  assert.equal(L.aiPollDelay(progs("not_installed", "ready"), 1), 2000);
+  assert.equal(L.aiPollDelay(progs("checking"), 1), 2000);
+  assert.equal(L.aiPollDelay(null, 1), 2000);
+  assert.equal(L.aiPollDelay(progs("ready", "signed_out"), 1), 8000);
+});

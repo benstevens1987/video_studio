@@ -451,6 +451,8 @@ built in `studio/static` as `AiPanel` (app.js) and `.ai-*` (styles.css).
     "Browser showing a code, or no page opened?" with **Open Terminal** (on a Mac; elsewhere the command to run):
     a code is pasted into Terminal, never into the studio. After Open Terminal the card says it is waiting for
     Terminal and turns ready by itself.
+    While a sign-in runs or Terminal is being watched, the page checks every 2 s even with the panel closed,
+    so the top bar and the notices turn ready by themselves too.
   - Ready: "Connected with your Pro plan." (or "with your plan").
   - A sign-in that failed or timed out says so on the card (coral) with the Terminal help; a cancelled one says
     "Sign-in cancelled. Nothing was changed."
