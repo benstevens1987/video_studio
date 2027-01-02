@@ -31,7 +31,8 @@ non-interactive mode::
   credentials (``apiKeySource``); anything but the plan login ("none") and the process is stopped
   before it asks anything. ``--bare`` is not used: bare mode ignores the subscription login.
 * The studio never reads, copies or stores the CLI's login. Signing in happens only in Anthropic's
-  own flow: the person runs ``claude`` in Terminal and signs in. ``cli_status`` asks
+  own flow: from the studio's "Connect your AI" panel (``ai_connect``: it runs the official
+  ``claude auth login --claudeai``, which opens Anthropic's sign-in page), or in Terminal. ``cli_status`` asks
   ``claude auth status`` (local, uses none of the plan) and keeps only signed in yes/no, the kind
   of login and the plan name; the answer is cached (``STATUS_TTL_*``) so page loads don't start
   a process each time. A check never holds up anything else: one check runs at a time per

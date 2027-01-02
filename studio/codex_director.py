@@ -32,8 +32,9 @@ Each call runs the installed, unmodified ``codex`` program once, in non-interact
   ``codex login status`` (local, uses none of the plan) must say "Logged in using ChatGPT"; a CLI
   signed in with an API key (or anything else) is never used, and the studio says so.
 * The studio never reads, copies or stores the CLI's login (``$CODEX_HOME/auth.json``). Signing in
-  happens only in OpenAI's own flow: the person runs ``codex login`` in Terminal and chooses
-  "Sign in with ChatGPT". ``cli_status`` keeps only signed in yes/no and the kind of login.
+  happens only in OpenAI's own flow: from the studio's "Connect your AI" panel (``ai_connect`` runs the
+  official ``codex login``), or ``codex login`` in Terminal, choosing "Sign in with ChatGPT".
+  ``cli_status`` keeps only signed in yes/no and the kind of login.
 
 Model: no model name is fixed here (an account may not have it: on a ChatGPT account some models
 fail at once with "... is not supported when using Codex with a ChatGPT account"). The CLI's own

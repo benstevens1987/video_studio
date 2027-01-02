@@ -3135,6 +3135,7 @@
     } catch (_) { /* storage unavailable */ }
     setInterval(() => { if (view && view.wantsList && state.projects) view.update(); }, 60000); // refresh "2m ago"
     setInterval(loadHealth, 60000);
+    setInterval(() => { if (!AiPanel.mounted) AiPanel.load(); }, 60000);   // the top bar's AI, signed in elsewhere too
   }
   start();
 })();
