@@ -471,6 +471,13 @@ models folder), file-name matching, installed-only rounds, and `real_test.py` en
 ComfyUI. No GPU, API key, Claude or ChatGPT sign-in is needed: the tests never run the real `claude` or
 `codex` (`tests/__init__.py` sets `VIDEO_STUDIO_CLAUDE_CLI=none` and `VIDEO_STUDIO_CODEX_CLI=none`).
 
+`python3 scripts/demo_http_check.py` starts `studio.server --mock` and takes the beer idea ("someone drinking a
+bottle of beer at the bar") to a finished MP4 (list, a picture of each thing, reject and Undo, Ask for a
+change, approve, scenes, clips, theme, build) and the red fox (one thing, no list) at the same time, over
+HTTP, while a poller asks for the queue and both plans on one kept-alive connection. It fails on any 404,
+500 or 501 answer or a traceback in the server's log. Nothing is downloaded and ComfyUI isn't used. If
+your ffmpeg has no `drawtext` filter (some Linux builds), the beer build runs without its end card.
+
 ## Code map
 
 | Path | What |
@@ -503,3 +510,27 @@ exports), `settings.json` (incl. `comfy_dir`, `models_dir`, `file_overrides`; `C
 (the model-folder options your ComfyUI was last seen running with), `model_stats.json`
 (learnt timings), `jobs.json` (the legacy simple request queue) and `real_test/` (the test run's own
 project and `last_report.json`).
+
+## Every picture an idea needs (task 06f)
+
+"An advert showing someone drinking a bottle of beer" needs two pictures: the drinker and the bottle. The
+first page only asks about the video (just the idea is required). The images page then lists what the
+video needs (one director call, or simple word rules offline), lets you rename, edit, remove or add a
+thing, or upload your own photo of it, makes a picture of each thing alone on a plain background with
+the quick image models, one approved per thing, and then combines them into scene pictures with a
+combining model. The approved pictures stay with the theme and go to every later shot of the whole-video
+build that shows that thing. A one-subject idea ("a red fox exploring a snowy town") skips all this.
+
+Combining models: FLUX.2 klein 4B (Apache 2.0, commercial and UK use allowed; bf16, about 16 GB with its
+text encoder and VAE; runs on PyTorch MPS; its edit template takes 2 pictures) is used when installed.
+Qwen-Image-Edit-2511 has been taken out of the list: its files were checked at the source (docs.comfy.org
+and the Hugging Face file lists, 2 January 2027; Apache 2.0), but ComfyUI's template uses fp8 files
+(qwen_image_edit_2511_fp8mixed, 20.53 GB, and the qwen_2.5_vl_7b_fp8_scaled text encoder, 9.38 GB), fp8
+doesn't run on this Mac, and its workflow isn't built in the app yet. With more things
+than a model takes, the place is left to the words first. No combining model installed: the app says so
+before any picture is made and offers to carry on with one whole-scene prompt. Nothing downloads by itself.
+
+Combining has not been tried for real. To try it with two pictures on the Mac, with FLUX.2 klein 4B
+installed and ComfyUI running:
+
+    python3 -m studio.server --port 8765 &  sleep 3; P=$(curl -s -XPOST localhost:8765/api/projects -H 'Content-Type: application/json' -d '{"brief":{"description":"An advert showing someone drinking a bottle of beer","video_type":"advert"}}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])'); curl -s -XPOST localhost:8765/api/projects/$P/things/plan >/dev/null; sleep 5; curl -s -XPOST localhost:8765/api/projects/$P/things/pictures -d '{"models":["flux2_klein_4b"]}' >/dev/null; echo "Approve one picture per thing at http://localhost:8765/v/$P/images, then press Make scenes."

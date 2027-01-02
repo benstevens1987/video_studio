@@ -13,6 +13,8 @@ Director calls run in their own threads and mark the project ``busy``.
 """
 from __future__ import annotations
 
+from .errors import NotFound
+
 import copy
 import os
 import threading
@@ -32,6 +34,8 @@ from .projects import (ACTIVE, END_CARD_SECONDS, LOOK_FIELDS, end_card_choice, T
                        now, theme_approved, theme_status, wants_end_card)
 from .build import BuildMixin
 from .image_rounds import ImageRoundsMixin
+from .thing_rounds import ThingsMixin
+from .things import shot_things
 from .references import ReferenceStore
 from .settings import Settings
 
@@ -122,7 +126,7 @@ def missing_message(model: dict, missing: list[dict]) -> str:
             + " (or map a file you already have with the file_overrides setting).")
 
 
-class Studio(BuildMixin, ImageRoundsMixin):
+class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
     def __init__(self, data_dir, refs: ReferenceStore | None = None, backend=None, director=None,
                  start_worker: bool = True):
         self.data_dir = Path(data_dir)
@@ -239,14 +243,17 @@ class Studio(BuildMixin, ImageRoundsMixin):
                 changed = False
                 if p.get("busy"):
                     p["busy"], changed = None, True
+                if ThingsMixin.reset_planning(p):   # the plan call was cut off (task 06f)
+                    changed = True
                 for item in p.get("pending", []):
                     if item.get("running"):  # its director call was cut off: run it again
                         item["running"], changed = False, True
                 b = p.get("build") or {}
                 if b.get("status") == "joining":   # the join was cut off: join again
                     b["status"], changed = "running", True
-                for s in p["shots"]:
-                    for c in s["images"] + s["videos"]:
+                groups = list(p["shots"]) + ([p["things"]] if isinstance(p.get("things"), dict) else [])
+                for s in groups:
+                    for c in s.get("images", []) + s.get("videos", []):
                         if c["status"] in ACTIVE:
                             c.update(status="queued", progress=0.0, stage="queued")
                             # Work of a paused whole-video build waits for Resume (see build.py).
@@ -794,12 +801,14 @@ class Studio(BuildMixin, ImageRoundsMixin):
         director.last_usage = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
 
     def _run_director(self, pid: str, action: str, message: str, work, done, pending_id: str | None = None,
-                      error_extra: dict | None = None, on_error=None) -> None:
+                      error_extra: dict | None = None, on_error=None, always=None) -> None:
         """Run ``work(director, project_snapshot)`` in a thread, then ``done(project, result)`` under lock.
 
         ``pending_id``: the ``p["pending"]`` item this call runs; it is removed when the call ends,
         and the next waiting item starts (see ``_advance``). ``on_error(project, message)`` runs under
-        lock when the call fails, to record the failure somewhere that outlives ``last_error``."""
+        lock when the call fails, to record the failure somewhere that outlives ``last_error``.
+        ``always(project)`` runs under lock however the call ended (done, failed, cancelled); it is not
+        run when the director was busy and the call never started (that raises ProjectError)."""
         def start(p):
             if p.get("busy"):
                 raise ProjectError(f"The director is busy ({p['busy']['message']}). Try again in a moment.")
@@ -878,6 +887,11 @@ class Studio(BuildMixin, ImageRoundsMixin):
             try:
                 run()
             finally:
+                if always is not None and not (self._stop and stop.is_set()):
+                    try:
+                        self.projects.mutate(pid, always, persist=False)
+                    except Exception:  # noqa: BLE001 - the project may be gone
+                        pass
                 if (self._director_live.get(pid) or {}).get("event") is stop:
                     self._director_live.pop(pid, None)
                 self._advance(pid)  # the director is free again: start the next waiting item
@@ -1021,6 +1035,14 @@ class Studio(BuildMixin, ImageRoundsMixin):
                     s[k] = str(data[k] or "")
             if "description" in data:
                 s["description_by"] = "person"     # the person's own words from now on
+            if "things" in data:   # which of the video's things this shot shows (task 06f); None = from its words
+                if data["things"] is None:
+                    s.pop("things", None)
+                else:
+                    known = {x["id"] for x in ((p.get("things") or {}).get("items") or [])}
+                    if not isinstance(data["things"], list) or any(i not in known for i in data["things"]):
+                        raise ProjectError("things must be a list of the video's thing ids.")
+                    s["things"] = list(dict.fromkeys(data["things"]))
             if "index" in data:  # reorder
                 p["shots"].remove(s)
                 p["shots"].insert(to, s)
@@ -1093,7 +1115,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
             raise ProjectError("Unknown reference for the starting image.")
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         shot0 = self._shot(p0, sid)
         self._check_theme(p0, sid)
         reuse = bool(payload.get("reuse_prompts")) and not notes
@@ -1200,8 +1222,11 @@ class Studio(BuildMixin, ImageRoundsMixin):
         def work(d, p):
             s = self._shot(p, sid)
             items = []
+            # Scene pictures (task 06f) are reviewed among themselves, next to the approved things: an older
+            # whole-idea picture in the same shot is not a scene and is not checked against them.
+            scenes_only = kind == "image" and any(c.get("scene") and c["status"] == "done" for c in s["images"])
             for c in s[kind + "s"]:
-                if c["status"] != "done":
+                if c["status"] != "done" or (scenes_only and not c.get("scene")):
                     continue
                 m = self.registry.get(c["model_id"]) or {"name": c["model_id"]}
                 if kind == "video":
@@ -1219,8 +1244,10 @@ class Studio(BuildMixin, ImageRoundsMixin):
                     items.append((c["id"], v[0], v[1], m["name"]))
             if len(items) < 2:
                 raise ProjectError(f"Need at least two finished {kind}s to compare.")
-            return d.review(p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s,
-                            items[:REVIEW_IMAGES if kind == "image" else REVIEW_CLIPS], kind)
+            args = (p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s,
+                    items[:REVIEW_IMAGES if kind == "image" else REVIEW_CLIPS], kind)
+            things = self._scene_things_for_vision(pid, p, s) if kind == "image" else []
+            return d.review(*args, things=things) if things else d.review(*args)
 
         def done(p, result):
             s = self._shot(p, sid)
@@ -1231,11 +1258,39 @@ class Studio(BuildMixin, ImageRoundsMixin):
                     c["review"] = {"score": r.get("score"), "strengths": r.get("strengths"), "issues": r.get("issues"),
                                    "pick": c["id"] == result.get("pick_id")}
             s[f"{kind}_review"] = {"pick_id": result.get("pick_id"), "summary": result.get("summary"), "at": now()}
+            names = {x["id"]: x["name"] for x in ((p.get("things") or {}).get("items") or [])}
+            for chk in (result or {}).get("thing_checks") or []:
+                c = next((x for x in s["images"] if x["id"] == chk.get("candidate_id")), None) if kind == "image" else None
+                tid = chk.get("thing_id")
+                # Only scene pictures are checked, only for the things they were made from, once per thing.
+                if c is None or not c.get("scene") or tid not in names or "review" not in c:
+                    continue
+                if c.get("thing_ids") and tid not in c["thing_ids"]:
+                    continue
+                if any(x["thing_id"] == tid for x in c["review"].get("things", [])):
+                    continue
+                # One plain line per thing that doesn't match its approved picture.
+                c["review"].setdefault("things", []).append({
+                    "thing_id": chk["thing_id"], "name": names[chk["thing_id"]], "matches": bool(chk.get("matches")),
+                    "problem": None if chk.get("matches") else (" ".join(str(chk.get("problem") or "").split())[:200]
+                                                                 or "It doesn't match the approved picture.")})
             if kind == "image" and result.get("main_flaw"):
                 s["image_review"]["main_flaw"] = str(result["main_flaw"])[:300]
             self.projects.log(p, f"Director reviewed the {kind}s.")
         self._run_director(pid, f"review_{kind}s", f"Reviewing the {kind}s", work, done)
         return self.projects.get(pid)
+
+    def _scene_things_for_vision(self, pid: str, p: dict, s: dict) -> list:
+        """The approved picture of each thing in the shot's scene pictures (task 06f), for the review."""
+        if not any(c.get("scene") for c in s["images"]):
+            return []
+        out = []
+        for x in ThingsMixin.approved_things(p):
+            _, c = find_candidate(p, x["approved_id"])
+            v = self._asset_for_vision(pid, c) if c else None
+            if v:
+                out.append((x["id"], x["name"], x["description"], v[0], v[1]))
+        return out
 
     # -- candidate actions -------------------------------------------------------
     def select(self, pid: str, cid: str) -> dict:
@@ -1245,6 +1300,8 @@ class Studio(BuildMixin, ImageRoundsMixin):
                 raise ProjectError("Unknown candidate.")
             if c["status"] != "done":
                 raise ProjectError("That one hasn't finished yet.")
+            if s is p.get("things"):
+                raise ProjectError("A thing's picture is approved, not picked: press Choose one.")
             if c["kind"] == "image":
                 if s["chosen_image_id"] != cid:
                     s["chosen_image_id"] = cid
@@ -1330,12 +1387,16 @@ class Studio(BuildMixin, ImageRoundsMixin):
             if not rejected:
                 if c.get("approval") == "rejected":
                     c["approval"] = None
+                    if c.get("thing_id"):
+                        self._thing_rejected(p, c, False)   # Undo gives the approval back
                 return
             if c["status"] in ACTIVE:
                 self._cancel_candidate(p, c)
             c["approval"], c["favorite"] = "rejected", False
             if reason:
                 c["reject_reason"] = reason
+            if c.get("thing_id"):
+                self._thing_rejected(p, c, True)
             if c["kind"] == "image":
                 if s.get("chosen_image_id") == cid:
                     s["chosen_image_id"] = None
@@ -1361,7 +1422,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         asked_at = time.time()
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         s0, c0 = find_candidate(p0, cid)
         if not c0 or c0.get("source") == "upload":
             raise ProjectError("That candidate can't be regenerated.")
@@ -1388,7 +1449,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
                 seed = c["seed"] if keep_seed and i == 0 else (
                     int(payload["seed"]) if isinstance(payload.get("seed"), int) and i == 0 else None)
                 keep = ("init_reference_id", "init_image_id", "denoise", "motion_intensity", "source_image_id",
-                        "quality")
+                        "quality", "thing_id", "thing_ids", "reference_image_ids", "scene")
                 if not payload.get("feedback"):
                     keep += ("motion_summary", "take", "params")   # the same take again (e.g. after a failure)
                 extra = {k: c.get(k) for k in keep if c.get(k) is not None}
@@ -1499,10 +1560,12 @@ class Studio(BuildMixin, ImageRoundsMixin):
             s[c["kind"] + "s"].remove(c)
             p["pending"] = [x for x in p.get("pending", []) if x.get("running")
                             or (x.get("candidate_id") != cid and x.get("image_id") != cid)]
-            if s["chosen_image_id"] == cid:
+            if s.get("chosen_image_id") == cid:   # the things group has no picked image (task 06f)
                 s["chosen_image_id"] = s["chosen_video_id"] = None
-            if s["chosen_video_id"] == cid:
+            if s.get("chosen_video_id") == cid:
                 s["chosen_video_id"] = None
+            if c.get("thing_id"):
+                self._thing_rejected(p, c, True)   # its approval goes with it
             if c.get("file"):
                 path = self.projects.asset_path(pid, c["file"])
                 if path and path.exists():
@@ -1517,7 +1580,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         given = payload.get("prompts") or {}
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         s0 = self._shot(p0, sid)
         self._check_theme(p0, sid)
         image_id = s0.get("chosen_image_id")
@@ -1569,7 +1632,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         payload = payload or {}
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         if not p.get("concept_id"):
             if len(p["concepts"]) > 1:
                 raise ProjectError("This video has more than one concept. Choose the one to explore first.")
@@ -1689,7 +1752,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         payload = payload or {}
         p = self.projects.get(pid)
         if p is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         s = self._hero(p)
         ids = payload.get("image_ids")
         if isinstance(ids, str):
@@ -2233,7 +2296,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
             raise ProjectError("Send the theme fields to change.")
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         choices = self.theme_models(p0)
 
         def fn(p):
@@ -2269,7 +2332,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         its shot list the video's shots (shots with work are kept) and its models the project's models."""
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         choices = self.theme_models(p0)
 
         def fn(p):
@@ -2344,12 +2407,16 @@ class Studio(BuildMixin, ImageRoundsMixin):
             else:
                 added.append(new_shot(0, x["description"], x["camera"]))
         p["shots"] = [s for s in shots if id(s) in keep or s["images"] or s["videos"]] + added
+        items = ThingsMixin.approved_things(p)
         for i, s in enumerate(p["shots"]):
             s["index"] = i
+            if items and "things" not in s:   # which things each shot shows (the person can change it)
+                s["things"] = shot_things(s.get("description") or "", items)
 
     # -- director cost estimate ----------------------------------------------------------------
-    ESTIMATE_STEPS = ("concepts", "images", "clips", "theme", "video", "rest")
-    ESTIMATE_LABELS = {"concepts": "Creative concepts", "plan_image_prompts": "Plan the look + image prompts",
+    ESTIMATE_STEPS = ("concepts", "things", "images", "clips", "theme", "video", "rest")
+    ESTIMATE_LABELS = {"concepts": "Creative concepts", "things_plan": "What the video needs a picture of",
+                       "plan_image_prompts": "Plan the look + image prompts",
                        "image_prompts": "Image prompts", "review": "Review the candidates (vision)",
                        "video_prompts": "Motion prompts per image (vision)", "refine": "Rework a prompt",
                        "ad_copy": "Titles, caption and narration",
@@ -2372,7 +2439,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         else:
             p = self.projects.get(pid)
             if p is None:
-                raise KeyError(pid)
+                raise NotFound(pid)
         try:
             d = self.director(pid)
         except DirectorError:
@@ -2412,6 +2479,8 @@ class Studio(BuildMixin, ImageRoundsMixin):
             raise ProjectError("variations must be a number.")
         if step == "concepts":
             calls.append(("concepts", 1, len(refs)))
+        elif step == "things":   # reading the idea into the things it needs (task 06f): one call
+            calls.append(("things_plan", 1, len(refs)))
         elif step == "images":
             image_round(len(img_models) * variations, plan_needed)
         elif step == "clips":
@@ -2554,7 +2623,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         end_card_choice(payload)
         p0 = self.projects.get(pid)
         if p0 is None:
-            raise KeyError(pid)
+            raise NotFound(pid)
         shot_ids = payload.get("shot_ids") or [s["id"] for s in p0["shots"] if s.get("chosen_video_id")]
         clips = []
         for sid in shot_ids:
@@ -2648,7 +2717,13 @@ class Studio(BuildMixin, ImageRoundsMixin):
                 total += remaining if not over else max(eta * (1 - min(1.0, float(c.get("progress") or 0))),
                                                         eta * OVER_ESTIMATE_SHARE)
                 m = self.registry.get(c["model_id"]) or {"name": c["model_id"]}
-                out.append({"project_id": pid, "project_name": p["name"], "shot_id": s["id"], "shot_index": s["index"],
+                if s is p.get("things"):   # a picture of one thing the video needs (task 06f): no shot number
+                    thing = next((x for x in s.get("items") or [] if x["id"] == c.get("thing_id")), None)
+                    where = {"shot_id": None, "shot_index": None, "thing_id": c.get("thing_id"),
+                             "thing_name": (thing or {}).get("name") or "a thing"}
+                else:
+                    where = {"shot_id": s["id"], "shot_index": s["index"]}
+                out.append({"project_id": pid, "project_name": p["name"], **where,
                             "candidate_id": cid, "kind": c["kind"], "model_id": c["model_id"], "model_name": m["name"],
                             "status": c["status"], "progress": c.get("progress"), "stage": c.get("stage"),
                             "eta_seconds": round(remaining), "finishes_in_seconds": round(total),
@@ -2731,6 +2806,13 @@ class Studio(BuildMixin, ImageRoundsMixin):
             if c.get("init_image_id"):
                 _, src = find_candidate(p, c["init_image_id"])
                 init_file = self.projects.asset_path(pid, src["file"]) if src and src.get("file") else None
+            # Pictures to combine (a scene of the approved things, or a later shot that shows them: task 06f).
+            ref_files = []
+            for rid in c.get("reference_image_ids") or []:
+                _, src = find_candidate(p, rid)
+                path = self.projects.asset_path(pid, src["file"]) if src and src.get("file") else None
+                if path and path.exists():
+                    ref_files.append(path)
         model = self.registry.get(c["model_id"])
         started = time.time()
         self._update(pid, cid, status="running", stage="starting", started_at=now(), started_ts=time.time(),
@@ -2782,14 +2864,18 @@ class Studio(BuildMixin, ImageRoundsMixin):
                     if not init_file or not init_file.exists():
                         raise ProjectError("The approved image this shot starts from is gone.")
                     init = backend.upload_image(init_file)
-                need = workflows.image_nodes(model, references=bool(init) and model["family"] == "flux2")
+                refs_up = [backend.upload_image(f) for f in ref_files] if model.get("references") else []
+                if c.get("reference_image_ids") and model.get("references") and not refs_up and not init:
+                    raise ProjectError("The approved pictures this scene is made from are gone.")
+                need = workflows.image_nodes(model, references=bool(init or refs_up) and model["family"] == "flux2")
                 lacking = backend.nodes_missing(need) if need and hasattr(backend, "nodes_missing") else None
                 if lacking:
                     raise ProjectError(f"Your ComfyUI doesn't have the nodes {model['name']} needs "
                                        f"({', '.join(lacking)}). Update ComfyUI (the studio's workflows are "
                                        f"made for ComfyUI 0.42.5), restart it, then press Try again.")
                 graph = workflows.build_image(model, c["prompt"], c.get("negative_prompt", ""), c["seed"],
-                                              brief["aspect_ratio"], init_image=init, denoise=c.get("denoise") or 0.65)
+                                              brief["aspect_ratio"], init_image=init, denoise=c.get("denoise") or 0.65,
+                                              reference_images=refs_up or None)
                 outputs = backend.run(graph, progress, cancelled)
             elif kind == "upscale":
                 if not source_file or not source_file.exists():
@@ -3001,7 +3087,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         if not p:
             return
         s, c = find_candidate(p, cid)
-        if not c or c["kind"] not in ("image", "video") or c.get("build_id"):
+        if not c or c["kind"] not in ("image", "video") or c.get("build_id") or c.get("thing_id"):
             return   # a whole-video build makes one take per shot: nothing to compare
         items = s[c["kind"] + "s"]
         if any(x["status"] in ACTIVE for x in items) or sum(x["status"] == "done" for x in items) < 2:

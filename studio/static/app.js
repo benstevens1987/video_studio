@@ -83,6 +83,11 @@
     //   none    it already has one          choose  several concepts, none chosen: ask, never guess
     //   wait    the director is busy        blocked a start failed: show it, retry only when asked
     //   start   start the image round now (a single concept is picked by itself)
+    // The scene review (task 06f): one plain line per thing that doesn't match its approved picture.
+    function sceneCheckLines(review) {
+      return ((review && review.things) || []).filter((x) => !x.matches)
+        .map((x) => `${x.name}: ${x.problem || "doesn’t match the approved picture."}`);
+    }
     function setupAction(p, { failure = null, force = false } = {}) {
       if (!p || !needsSetup(p)) return "none";
       if (!p.concept_id && (p.concepts || []).length > 1) return "choose";
@@ -470,6 +475,37 @@
       const q = quality && m.quality_seconds && m.quality_seconds[quality];
       return q || m.avg_seconds || m.est_seconds || 60;
     }
+    // "Make pictures" on the things list: the count and time the server gives for the ticked models (it
+    // makes at most two per thing, quick ones first), never a guess from the chooser's own numbers.
+    // ``ticked``: how many models are ticked, or null when the chooser hasn't loaded (the server's default).
+    function thingEstimate(plan, todo, ticked) {
+      if (!todo) return { n: 0, seconds: 0, waiting: false };
+      if (ticked === 0) return { n: 0, seconds: 0, waiting: false };
+      if (!plan) return { n: 0, seconds: 0, waiting: true };
+      return { n: plan.picture_count || 0, seconds: plan.estimate_seconds || 0, waiting: false, model_ids: plan.model_ids || [] };
+    }
+    // Who reads the idea, in the words the design uses: ChatGPT for the Codex CLI, Claude for the Claude CLI
+    // and the Claude API director ("claude"), else "The director".
+    function directorLabel(provider) {
+      if (provider === "codex_cli") return "ChatGPT";
+      if (["claude_cli", "claude", "anthropic", "api"].includes(provider || "")) return "Claude";
+      return "The director";
+    }
+    // The bottom bar of page two while the list is worked on: it never says every thing has a picture
+    // while the idea is being read, after reading failed, or when there is nothing on the list.
+    function thingsSummary(t) {
+      const items = (t && t.items) || [];
+      if (!t || t.status === "planning") return { text: "Reading your idea…", note: "The list of what the video needs comes next.", make: null };
+      if (t.status === "unread") return { text: "We couldn’t read your idea yet.", note: "Try again above, or make images of the whole idea.", make: null };
+      const done = items.filter((x) => x.approved_id).length;
+      const all = items.length > 0 && done === items.length;
+      if (t.status === "planned" && !all) return { text: null, note: null, make: "pictures" };
+      return { text: all ? "Every thing has a picture." : `${done} of ${items.length} chosen`,
+        note: all ? "Next we combine them into scene pictures." : "Approve one picture for each, or upload your own.",
+        make: "scenes", ready: all };
+    }
+    // "Ask for a change" on a thing's picture: the person's words as feedback, never glued onto the prompt.
+    const changeRequestBody = (words) => ({ feedback: String(words || "").trim() });
     // "Both clips use LTX-Video 2B, the only video model installed".
     function onlyModelLine(count, name) {
       if (!name || count < 2) return "";
@@ -479,10 +515,11 @@
     return {
       clipTakeNote, clipMotionFlag, onlyModelLine, moreMovementPending, fullQualityOffer, clipEta, clipNote, strongerTimes, strongerOffer, runningText,
       clipsMadeFrom, rejectImageWarning, sourceImageToSelect, pickFailure, pickBlocked, clipToReconcile,
-      needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
+      needsSetup, setupError, setupAction, sceneCheckLines, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
       errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
       notifyStep, shouldFetch, watchAfterCancel, imagesNeedingClips, bootstrapStep, runBootstrap,
       nameFrom, newProjectBody, plainError, chooserPlan, perImageText, imageOffer, strongerLine, mins, heroShot,
+      thingEstimate, directorLabel, thingsSummary, changeRequestBody,
     };
   })();
   if (typeof document === "undefined") {
@@ -583,6 +620,7 @@
   const fmtSize = (n) => n == null ? "" : n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`;
   const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
   const arCss = (ar) => (ar || "16:9").replace(":", " / ");
+  const directorName = () => Logic.directorLabel(((state.health && state.health.director) || {}).provider);
   const ACTIVE = new Set(["queued", "running"]);
   // Server-side queue of director work (clip rounds, change requests) for a project.
   const pendingOf = (p, t) => ((p && p.pending) || []).filter((x) => x.t === t);
@@ -1159,11 +1197,38 @@
     const refError = h("p", { class: "error-text", role: "alert" });
     const refList = h("ul", { class: "refs", "aria-label": "References" });
     const formError = h("p", { class: "error-text", role: "alert" });
-    const submit = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Make images", icon("arrow"));
+    const submit = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Continue to images", icon("arrow"));
+
+    // Page one (task 06f): only the idea is required; the director works out what is left empty.
+    const opt = (id, label, ph) => {
+      const inp = h("input", { class: "input", type: "text", id, maxlength: 300, placeholder: ph });
+      return { inp, el: h("div", { class: "field" }, h("label", { class: "label", for: id }, label, h("span", { class: "muted", text: "Optional" })), inp) };
+    };
+    const mustShow = opt("must-show", "Who or what must be shown?", "e.g. a woman in her thirties, a bottle of beer (comma between each)");
+    const setting = opt("setting", "Setting", "e.g. a busy pub at night");
+    const happens = opt("what-happens", "What happens?", "e.g. she takes the first sip and smiles");
+    const mood = opt("mood", "Mood or style", "e.g. warm, golden-hour, relaxed");
+    const avoid = opt("avoid", "Anything to avoid?", "e.g. no crowds");
+    const product = opt("product", "Product", "Advert only");
+    const brandName = opt("brand-name", "Brand", "Advert only. Left empty: an invented, plain label");
+    const closing = opt("closing", "Closing message", "Advert only");
+    const moreDetails = h("details", { class: "more-details" }, h("summary", { text: "More details" }),
+      happens.el, mood.el, avoid.el, product.el, brandName.el, closing.el);
+    const briefExtras = () => {
+      const v = (o) => o.inp.value.trim();
+      const out = { must_show: v(mustShow).split(",").map((x) => x.trim()).filter(Boolean), setting: v(setting),
+        what_happens: v(happens), tone: v(mood), avoid: v(avoid) };
+      if (v(product)) out.product = v(product);
+      if (v(closing)) out.closing_message = v(closing);
+      if (v(brandName)) out.brand = { name: v(brandName) };
+      return out;
+    };
 
     const form = h("form", { class: "composer", novalidate: true },
-      h("h1", { text: "New video" }),
-      h("div", { class: "field" }, h("label", { class: "label", for: "desc", text: "Description" }), desc),
+      h("h1", { text: "What’s the video?" }),
+      h("div", { class: "field" }, h("label", { class: "label", for: "desc", text: "Your idea" }), desc,
+        h("p", { class: "muted small idea-hint", text: "Just the idea is enough. The director will fill in the gaps." })),
+      mustShow.el, setting.el, moreDetails,
       h("div", { class: "field" },
         h("label", { class: "label", for: "kind" }, "Kind of video", h("span", { class: "muted", text: "Optional" })),
         h("div", { class: "select-wrap plain" }, kind, icon("down", "i chev"))),
@@ -1310,7 +1375,7 @@
       e.preventDefault();
       showErr(formError, "");
       const text = desc.value.trim();
-      if (!text) { showErr(formError, "Describe the video first: the subject, the setting and how it moves."); desc.focus(); return; }
+      if (!text) { showErr(formError, "Tell us what the video is about."); desc.focus(); return; }
       if (pending > 0) return showErr(formError, "Please wait for the uploads to finish.");
       submit.disabled = true;
       submit.replaceChildren(h("span", { class: "spinner", "aria-hidden": "true" }), "Starting…");
@@ -1318,8 +1383,11 @@
         // Never a product from the description: it would turn any short idea into an advert.
         const body = Logic.newProjectBody(text, { aspect_ratio: aspect.value, duration_seconds: duration,
           reference_ids: [...refs.keys()], video_type: wantedKind });
+        Object.assign(body.brief || body, briefExtras());
         let p = await api("POST", "/api/projects", body);
         if (!wantedKind) store.set(`vs.typeguess.${p.id}`, true); // the kind shown is the app's guess
+        // Read the idea into the things it needs, once, here (the images page never asks by itself).
+        try { p = await api("POST", `/api/projects/${p.id}/things/plan`); } catch (_) { /* the images page offers Try again */ }
         state.project = p;
         go(`/v/${p.id}/images`);
         Runner.bootstrap(p);
@@ -1330,7 +1398,7 @@
         showErr(formError, err.message);
       } finally {
         submit.disabled = false;
-        submit.replaceChildren("Make images", icon("arrow"));
+        submit.replaceChildren("Continue to images", icon("arrow"));
       }
     });
 
@@ -1849,12 +1917,265 @@
     const bar = h("div", { class: "action-bar" }, summary, next);
     const kindPick = typePicker(pid, "images");
     const offerBox = h("div");
+    const thingsBox = h("div");
     const make = h("button", { type: "button", class: "btn btn-primary", text: "Make images", hidden: true });
     bar.appendChild(make);
+    const thingBtn = h("button", { type: "button", class: "btn btn-primary", hidden: true });
+    bar.appendChild(thingBtn);
     const el = h("div", null, head.el,
       h("div", { class: "screen-head" }, h("div", null, h("h1", { text: "Choose your images" }), sub), kindPick.el),
-      status, offerBox, emptyBox, grid, ask, bar);
+      status, thingsBox, offerBox, emptyBox, grid, ask, bar);
 
+    // Page two (task 06f): what the video needs, a picture of each thing, then scenes. The idea is read once,
+    // straight after "Continue to images" (the idea page asks); this page never calls the director by itself.
+    const THING_ICON = { person: "person", object: "bottle", place: "pin" };
+    const PHOTO_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp", "image/heic", "image/heif", "image/avif"];
+    const thingRows = new Map();       // thing id -> {el, name, descr, update}: kept, so typing and focus survive updates
+    const groupErr = new Map();        // thing id -> a photo error shown in its group
+    const changeOpen = new Set();      // picture ids whose "Ask for a change" field is open
+    const changeFields = new Map();    // picture id -> its field, kept so typing survives updates
+    const modelsBox = h("details", { class: "thing-models" });
+    let saveChain = Promise.resolve();
+    let planWanted = false;
+    const thingsActive = (p) => !!(p && p.things && ["planning", "unread", "planned", "pictures"].includes(p.things.status));
+    const tpost = (path, body) => api("POST", path, body || {}).then((out) => { state.project = out; update(); return out; }).catch(toastError);
+    // The list as the rows show it now (typed text included), so a second edit never undoes the first.
+    const rowItems = (t) => t.items.map((y) => {
+      const r = thingRows.get(y.id);
+      return { id: y.id, name: r ? r.name.value : y.name, description: r ? r.descr.value : y.description };
+    });
+    const saveList = (items) => {
+      saveChain = saveChain.then(() => api("PATCH", `/api/projects/${pid}/things`, { things: items }))
+        .then((out) => { state.project = out; update(); }).catch(toastError);
+      return saveChain;
+    };
+    function readIdea() {
+      planWanted = true;
+      tpost(`/api/projects/${pid}/things/plan`).finally(() => { planWanted = false; });
+    }
+    function uploadThingPhoto(x, f) {
+      groupErr.delete(x.id);
+      if (!PHOTO_TYPES.includes((f.type || "").toLowerCase()) && !/\.(jpe?g|png|gif|webp|heic|heif|avif)$/i.test(f.name)) {
+        groupErr.set(x.id, "That file type can’t be used. Choose a JPG, PNG, GIF, WebP, HEIC or AVIF photo."); update(); return;
+      }
+      if (f.size > 25 * 1024 * 1024) { groupErr.set(x.id, "Choose a photo up to 25 MB."); update(); return; }
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/references/upload?${new URLSearchParams({ filename: f.name })}`);
+      xhr.setRequestHeader("Content-Type", f.type || "application/octet-stream");
+      xhr.onload = () => {
+        const body = safeJson(xhr.responseText) || {};
+        if (xhr.status === 201) tpost(`/api/projects/${pid}/things/${x.id}/photo`, { reference_id: body.id });
+        else { groupErr.set(x.id, body.error || "Choose a JPG, PNG, GIF, WebP, HEIC or AVIF photo."); update(); }
+      };
+      xhr.onerror = () => { groupErr.set(x.id, "The upload didn’t reach the studio. Try again."); update(); };
+      xhr.send(f);
+    }
+    function uploadButton(x, cls, label) {
+      const file = h("input", { type: "file", accept: "image/jpeg,image/png,image/gif,image/webp,image/heic,image/avif", hidden: true,
+        "aria-label": `Upload your own photo of ${x.name}` });
+      file.onchange = () => { if (file.files[0]) uploadThingPhoto(x, file.files[0]); file.value = ""; };
+      return h("span", { class: "thing-upload" }, h("button", { type: "button", class: cls, onclick: () => file.click() }, icon("upload"), label), file);
+    }
+    function planRow(t, x) {
+      let r = thingRows.get(x.id);
+      if (!r) {
+        const name = h("input", { class: "input thing-name", type: "text", maxlength: 80, "aria-label": "Name" });
+        const descr = h("input", { class: "input", type: "text", maxlength: 300, "aria-label": "Description" });
+        const ic = h("span", { class: "thing-icon" });
+        const tail = h("div", { class: "thing-photo" });
+        const note = h("p", { class: "muted small thing-note" });
+        const remove = h("button", { type: "button", class: "btn btn-quiet btn-icon" }, icon("trash"));
+        const el = h("div", { class: "thing-row", "data-thing": x.id }, ic, name, descr, tail, remove, note);
+        name.value = x.name; descr.value = x.description;
+        r = { el, name, descr, ic, tail, note, remove, shown: { name: x.name, description: x.description } };
+        const save = () => { const cur = state.project && state.project.things; if (cur) saveList(rowItems(cur)); };
+        name.onchange = save; descr.onchange = save;
+        thingRows.set(x.id, r);
+      }
+      // Live updates change a field only when nobody is typing in it and it still shows what it showed.
+      for (const [inp, key] of [[r.name, "name"], [r.descr, "description"]]) {
+        if (document.activeElement !== inp && inp.value === r.shown[key]) inp.value = x[key];
+        r.shown[key] = x[key];
+      }
+      r.ic.replaceChildren(icon(THING_ICON[x.kind] || "image"));
+      r.remove.setAttribute("aria-label", `Remove ${x.name}`);
+      r.remove.onclick = () => {
+        const cur = state.project.things, before = rowItems(cur);
+        if (cur.items.length <= 1) { toast("Keep at least one thing."); return; }
+        saveList(before.filter((y) => y.id !== x.id)).then(() =>
+          toast(`Removed ${x.name}.`, { action: "Undo", timeout: 8000, onAction: () => saveList(before) }));
+      };
+      const own = x.approved_id && (t.images || []).some((c) => c.id === x.approved_id && c.source === "upload");
+      r.tail.replaceChildren(own ? h("span", { class: "chip", "data-tone": "ok" }, icon("check"), "Your photo") : uploadButton(x, "btn", "Upload your own"));
+      r.note.textContent = groupErr.get(x.id) || (x.kind === "person" ? "Only use a photo of someone who has agreed to it." : "");
+      r.note.className = groupErr.get(x.id) ? "error-text small thing-note" : "muted small thing-note";
+      return r.el;
+    }
+    function thingCard(p, t, x, c) {
+      const chosen = x.approved_id === c.id;
+      const ar = arCss(p.brief.aspect_ratio);
+      let media;
+      if (c.status === "done" && c.file_url) media = h("img", { src: c.file_url, alt: `${x.name}, ${modelName(c.model_id)}`, loading: "lazy" });
+      else if (c.status === "failed") media = h("div", { class: "thing-failed", role: "alert" }, icon("alert"), h("strong", { text: "Picture failed" }),
+        h("span", { class: "muted small", text: Logic.plainError(c.error, "Something went wrong making this picture.") }));
+      else media = h("div", { class: "thing-making" }, h("span", { class: "spinner", "aria-hidden": "true" }),
+        h("span", { class: "muted small", text: c.status === "running" ? `Making… ${Math.round((c.progress || 0) * 100)}%` : "Waiting its turn" }));
+      const kids = [h("div", { class: "thing-media", style: `aspect-ratio:${ar}` }, media),
+        h("strong", { class: "thing-model", text: c.source === "upload" ? "Your photo" : modelName(c.model_id) })];
+      if (c.status === "failed") {
+        kids.push(h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-selected", onclick: () => retryCandidate(p, c) }, icon("retry"), "Try again")));
+      } else if (c.status === "done") {
+        kids.push(h("div", { class: "thing-buttons" },
+          c.source === "upload" ? uploadButton(x, "btn", "Replace")
+            : h("button", { type: "button", class: "btn", onclick: () => rejectCandidate(p, c, `The ${x.name} picture`) }, icon("x"), "Reject"),
+          h("button", { type: "button", class: chosen ? "btn btn-chosen" : "btn", "aria-pressed": String(chosen),
+            onclick: () => tpost(`/api/projects/${pid}/things/${x.id}/approve`, { candidate_id: chosen ? null : c.id }) },
+          icon(chosen ? "check" : "plus"), chosen ? (c.source === "upload" ? "Your photo" : "Approved") : "Approve")));
+        if (c.source !== "upload") {
+          if (changeOpen.has(c.id)) {
+            if (!changeFields.has(c.id)) changeFields.set(c.id, h("input", { class: "input", type: "text", maxlength: 500, placeholder: "e.g. make the label green", "aria-label": `Change to ${x.name}` }));
+            const field = changeFields.get(c.id);
+            const send = () => {
+              const words = field.value.trim();
+              if (!words) { field.focus(); return; }
+              changeOpen.delete(c.id); changeFields.delete(c.id);
+              // A new picture with the change; the original is kept. The words go to the director as feedback
+              // (the prompt is reworked once, not grown by every request).
+              tpost(`/api/projects/${pid}/candidates/${c.id}/regenerate`, Logic.changeRequestBody(words));
+            };
+            field.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); send(); } };
+            kids.push(h("div", { class: "ask-row" }, field, h("button", { type: "button", class: "btn btn-primary", text: "Send", onclick: send })));
+          } else {
+            kids.push(h("button", { type: "button", class: "link-btn", text: "Ask for a change", onclick: () => { changeOpen.add(c.id); update(); const fl = changeFields.get(c.id); if (fl) fl.focus(); } }));
+          }
+        }
+      }
+      return h("div", { class: `thing-card${chosen ? " chosen" : ""}`, "data-candidate": c.id }, kids);
+    }
+    function uploadTile(x) {
+      const file = h("input", { type: "file", accept: "image/jpeg,image/png,image/gif,image/webp,image/heic,image/avif", hidden: true });
+      file.onchange = () => { if (file.files[0]) uploadThingPhoto(x, file.files[0]); file.value = ""; };
+      const tile = h("div", { class: "dropzone thing-drop", tabindex: "0", role: "button", "aria-label": `Upload your own photo of ${x.name}` },
+        icon("upload"), h("strong", { text: "Upload your own" }), h("span", { class: "small" }, "Drop a photo here or ", h("span", { class: "browse", text: "browse" })));
+      tile.onclick = () => file.click();
+      tile.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); file.click(); } };
+      tile.ondragover = (e) => { e.preventDefault(); tile.classList.add("over"); };
+      tile.ondragleave = () => tile.classList.remove("over");
+      tile.ondrop = (e) => { e.preventDefault(); tile.classList.remove("over"); if (e.dataTransfer.files[0]) uploadThingPhoto(x, e.dataTransfer.files[0]); };
+      const err = groupErr.get(x.id);
+      return h("div", { class: "thing-card" }, tile, file,
+        h("p", { class: err ? "error-text small" : "muted small", role: err ? "alert" : null,
+          text: err || (x.kind === "person" ? "Only use a photo of someone who has agreed to it." : "Photos up to 25 MB · Approved straight away") }));
+    }
+    const groupState = (t, x) => {
+      const c = (t.images || []).find((y) => y.id === x.approved_id);
+      return c ? (c.source === "upload" ? "Your photo" : "Approved") : "Choose one";
+    };
+    function thingPanel(p) {
+      const t = p.things;
+      if (!t) {
+        // Only for a video that hasn't started its images: reading the idea is asked for, never by itself.
+        const shot = Logic.heroShot(p);
+        if ((shot && shot.images.length) || planWanted) return null;
+        if (p.busy) return h("p", { class: "status-line muted" }, `The director is busy (${p.busy.message}). You can read your idea when it’s done.`);
+        return h("div", { class: "notice" }, icon("spark"), h("div", null, h("strong", { text: "Work out what the video needs" }),
+          h("p", { text: "We read your idea and list each person, product and place that needs its own picture." }),
+          h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-selected", onclick: readIdea }, icon("retry"), "Read my idea"))));
+      }
+      if (t.status === "planning") return h("div", { class: "things-panel" }, h("p", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), `${directorName()} is reading your idea…`));
+      if (t.status === "unread") return h("div", { class: "notice", role: "alert" }, icon("alert"), h("div", null,
+        h("strong", { text: "We couldn’t read your idea this time." }),
+        h("p", { text: p.busy ? `The director is busy (${p.busy.message}). Try again when it’s done.` : "Try again, or make images of the whole idea." }),
+        h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-selected", disabled: !!p.busy, onclick: readIdea }, icon("retry"), "Try again"),
+          h("button", { type: "button", class: "btn btn-quiet", text: "Make images of the whole idea", onclick: () => tpost(`/api/projects/${pid}/things/skip`) }))));
+      if (t.status === "single" || t.status === "whole_scene") return null;
+      if (t.status === "scenes") return scenesSummary(p, t);
+      const combine = thingInfo && thingInfo.combine;
+      const kids = [];
+      if (t.status === "planned") {
+        kids.push(h("div", { class: "thing-head", "aria-hidden": "true" }, h("span"), h("span", { text: "Name" }), h("span", { text: "Description" }), h("span", { text: "Your photo · Optional" })));
+        kids.push(h("div", { class: "thing-rows" }, t.items.map((x) => planRow(t, x))));
+        const full = t.items.length >= 6;
+        kids.push(h("div", { class: "thing-add" }, h("button", { type: "button", class: "link-btn", disabled: full,
+          onclick: () => saveList([...rowItems(t), { name: "New thing", description: "" }]) }, icon("plus"), "Add another"),
+          full ? h("span", { class: "muted small", text: "The list is full: up to 6 things. Remove one to add another." }) : null));
+        if (combine && !combine.available) kids.push(missingNotice(combine));
+        else if (choices) { modelsBox.replaceChildren(h("summary", { text: "Image models for these pictures" }), chooserPanel()); kids.push(modelsBox); }
+      } else {
+        // Choosing: the summary links to each group.
+        const done = t.items.filter((x) => x.approved_id).length;
+        kids.push(h("nav", { class: "thing-summary", "aria-label": "Things in the video" }, t.items.map((x) =>
+          h("a", { class: "thing-sum", href: `#thing-${x.id}`, onclick: (e) => { e.preventDefault(); const g = document.getElementById(`thing-${x.id}`); if (g) g.scrollIntoView({ behavior: "smooth", block: "start" }); } },
+            h("span", { class: "thing-icon" }, icon(THING_ICON[x.kind] || "image")),
+            h("span", null, h("strong", { text: x.name }), h("span", { class: `thing-state${x.approved_id ? " ok" : ""}`, text: groupState(t, x) })),
+            icon("down", "i chev")))));
+        kids.push(h("div", { class: "thing-sumline" }, h("span", null, h("strong", { text: `${done} of ${t.items.length} chosen` }), h("span", { class: "muted small", text: " Your own photos are approved straight away." }))));
+        t.items.forEach((x) => {
+          const pics = (t.images || []).filter((c) => c.thing_id === x.id && c.status !== "cancelled" && !hidden.has(c.id) && c.approval !== "rejected");
+          const stale = x.stale ? h("div", { class: "notice", "data-tone": "warn" }, icon("alert"), h("div", null,
+            h("p", { text: "You changed the words after approving this picture, so it may no longer match." }),
+            h("div", { class: "actions" }, h("button", { type: "button", class: "btn", onclick: () => tpost(`/api/projects/${pid}/things/pictures`, { thing_id: x.id }) }, icon("retry"), "Make new pictures")))) : null;
+          const again = !pics.some((c) => ACTIVE.has(c.status)) && !x.approved_id
+            ? h("button", { type: "button", class: "link-btn", onclick: () => tpost(`/api/projects/${pid}/things/pictures`, { thing_id: x.id }) }, icon("retry"), "Make more") : null;
+          kids.push(h("section", { class: "thing-group", id: `thing-${x.id}`, "aria-labelledby": `thing-h-${x.id}` },
+            h("div", { class: "thing-group-head" }, h("div", null, h("h2", { id: `thing-h-${x.id}`, text: x.name }), h("p", { class: "muted small", text: x.description })),
+              h("span", { class: `thing-state${x.approved_id ? " ok" : ""}`, text: groupState(t, x) })),
+            stale, h("div", { class: "thing-cards" }, pics.map((c) => thingCard(p, t, x, c)), uploadTile(x)), again));
+        });
+      }
+      return h("section", { class: "things-panel", "aria-label": "What the video needs" }, kids);
+    }
+    function missingNotice(combine) {
+      const m = combine.models && combine.models[0];
+      return h("div", { class: "notice", "data-tone": "warn" }, icon("alert"), h("div", null,
+        h("strong", { text: "The model that combines your pictures isn’t installed" }), h("p", { text: combine.message }),
+        m && m.command ? commandBlock(m.command) : null,
+        h("div", { class: "actions" },
+          m && m.url ? h("a", { class: "btn", href: m.url, target: "_blank", rel: "noopener", text: "View download" }) : null,
+          h("button", { type: "button", class: "btn", text: "Check again", onclick: () => { thingKey = null; update(); } }),
+          h("button", { type: "button", class: "btn btn-primary", text: "Carry on with one picture of the whole scene", onclick: () => tpost(`/api/projects/${pid}/things/whole-scene`) })),
+        h("p", { class: "muted small", text: "We’ll use your words alone. The picture may look different." })));
+    }
+    // After "Make scenes": the approved pictures, each a link back to its group, and what the review said.
+    function scenesSummary(p, t) {
+      const back = (x) => tpost(`/api/projects/${pid}/things/back`, { thing_id: x.id });
+      return h("section", { class: "things-panel", "aria-label": "Your approved pictures" },
+        h("div", { class: "thing-chosen" }, t.items.map((x) => {
+          const c = (t.images || []).find((y) => y.id === x.approved_id);
+          return h("button", { type: "button", class: "thing-chip", title: `Go back to ${x.name}`, onclick: () => back(x) },
+            c && c.file_url ? h("img", { src: c.file_url, alt: "" }) : h("span", { class: "thing-icon" }, icon(THING_ICON[x.kind] || "image")),
+            h("span", null, h("strong", { text: x.name }), h("span", { class: "muted small", text: "Change" })));
+        })));
+    }
+    let thingInfo = null, thingKey = null;
+    // The server's own count and time for the ticked models: it picks at most two of them, quick ones first.
+    function refreshThingInfo(p) {
+      const t = p.things;
+      if (!t || !["planned", "pictures"].includes(t.status)) return;
+      const models = tickedModels();
+      const key = `${t.items.map((x) => x.id + (x.approved_id || "")).join(",")}|${t.status}|${models.join(",")}`;
+      if (key === thingKey) return;
+      thingKey = key;
+      const q = models.length ? `?${new URLSearchParams({ models: models.join(",") })}` : "";
+      api("GET", `/api/projects/${pid}/things/pictures` + q).then((out) => { if (thingKey === key) { thingInfo = { ...out, key }; update(); } })
+        .catch(() => { if (thingKey === key) thingKey = null; });   // asked again at the next update
+    }
+    const tickedModels = () => (choices && ticked ? Logic.chooserPlan(choices, [...ticked]).model_ids : []);
+    // The one "Make pictures" of the plan: the models ticked in the chooser, quick ones first.
+    function thingFooter(p) {
+      const t = p.things;
+      const todo = t.items.filter((x) => !x.approved_id).length;
+      const models = tickedModels();
+      refreshThingInfo(p);
+      const fresh = thingInfo && thingInfo.key === thingKey ? thingInfo : null;   // the server's plan for these models
+      const f = Logic.thingEstimate(fresh, todo, choices && ticked ? models.length : null);
+      const n = f.n, secs = f.seconds;
+      const combine = thingInfo && thingInfo.combine;
+      if (f.waiting) return { text: "Working out the time…", note: "Upload a photo and we’ll use it instead.", disabled: true, models, allPhotos: false };
+      return { text: n ? `${plural(n, "picture")} · about ${Logic.mins(secs)} on this Mac` : todo ? "Tick at least one image model." : "Every thing has your photo.",
+        note: "Upload a photo and we’ll use it instead.", disabled: (!n && todo > 0) || (combine && !combine.available) || !!p.busy,
+        models: models.length ? models : null, allPhotos: !todo };
+    }
     // The model chooser (before the first images) and the offers after a round, from the server.
     let choices = null, choicesKey = null, ticked = null, starting = false;
     let imgPlan = null, imgPlanKey = null, offerComment = "";
@@ -2039,6 +2360,46 @@
         return;
       }
       if (p.name) document.title = `${p.name} · Images · Video Studio`;
+      refreshThingInfo(p);
+      // Rows and fields are reused, so typing survives; moving them would drop the focus, so it is put back.
+      const ae = document.activeElement;
+      const keep = ae && thingsBox.contains(ae) && ae.tagName === "INPUT" ? { el: ae, a: ae.selectionStart, b: ae.selectionEnd } : null;
+      const tp = thingPanel(p);
+      thingsBox.replaceChildren(...(tp ? [tp] : []));
+      if (keep && keep.el.isConnected && document.activeElement !== keep.el) {
+        keep.el.focus({ preventScroll: true });
+        try { keep.el.setSelectionRange(keep.a, keep.b); } catch (_) { /* not a text field */ }
+      }
+      if (thingsActive(p)) {
+        // Page two's list and groups: the chooser belongs to the things' pictures, and the bar has one action.
+        refreshChoices(p);
+        grid.hidden = true; emptyBox.replaceChildren(); offerBox.replaceChildren(); ask.hidden = true;
+        make.hidden = true; next.hidden = true;
+        const t = p.things;
+        thingBtn.hidden = !["planned", "pictures"].includes(t.status);
+        sub.textContent = t.status === "planned" ? "Check what’s in the video before you make any pictures."
+          : t.status === "pictures" ? "Approve one picture for each, or upload your own." : "";
+        const combine = thingInfo && thingInfo.combine;
+        const sumUp = Logic.thingsSummary(t);
+        const allChosen = !!sumUp.ready;
+        if (!sumUp.make) {   // reading the idea, or reading failed: no action in the bar
+          setKids(summary, sumUp.text, h("small", { class: "eta", text: sumUp.note }));
+          thingBtn.hidden = true;
+        } else if (sumUp.make === "pictures") {
+          const f = thingFooter(p);
+          setKids(summary, h("span", null, icon("clock"), " ", f.text), h("small", { class: "eta", text: f.note }));
+          thingBtn.replaceChildren("Make pictures", icon("arrow"));
+          thingBtn.disabled = f.disabled || starting;
+          thingBtn.onclick = () => { starting = true; tpost(`/api/projects/${pid}/things/pictures`, f.models ? { models: f.models } : {}).finally(() => { starting = false; update(); }); };
+        } else {
+          setKids(summary, sumUp.text, h("small", { class: "eta", text: sumUp.note }));
+          thingBtn.replaceChildren("Make scenes", icon("arrow"));
+          thingBtn.disabled = !allChosen || (combine && !combine.available) || !!p.busy || starting;
+          thingBtn.onclick = () => { starting = true; tpost(`/api/projects/${pid}/things/scenes`).finally(() => { starting = false; update(); }); };
+        }
+        return;
+      }
+      grid.hidden = false; thingBtn.hidden = true;
       // New or half-started project: finish setting it up (by itself only if nothing failed yet).
       const shot = Logic.heroShot(p);
       const bootFail = BootFail.get(pid);
@@ -2153,7 +2514,8 @@
         update: (it) => {
           card.el.style.setProperty("--ar", ar);
           const c = it.c;
-          card.update(c, it.q, { title: modelName(c.model_id), by: c.upscale_of ? "2× upscale" : (c.parent_id ? "Variation" : ""), note: c.review && c.review.strengths ? `Director: ${c.review.strengths}` : "" });
+          card.update(c, it.q, { title: modelName(c.model_id), by: c.upscale_of ? "2× upscale" : (c.parent_id ? "Variation" : ""), note: [c.review && c.review.strengths ? `Director: ${c.review.strengths}` : "",
+            ...Logic.sceneCheckLines(c.review)].filter(Boolean).join("\n") });
         },
       };
     }

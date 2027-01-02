@@ -6,6 +6,8 @@ sequence so the server can push live updates (Server-Sent Events).
 """
 from __future__ import annotations
 
+from .errors import NotFound
+
 import copy
 import json
 import re
@@ -188,9 +190,17 @@ def clean_brief(data: dict, base: dict | None = None) -> dict:
     data = dict(data or {})
     if "idea" in data and "description" not in data:
         data["description"] = data["idea"]  # a plain description of the video
-    for k in ("product", "description", "audience", "message", "tone", "style_notes", "avoid", "platform"):
+    for k in ("product", "description", "audience", "message", "tone", "style_notes", "avoid", "platform",
+              "setting", "what_happens", "closing_message"):
         if k in data:
             b[k] = str(data[k] or "").strip()[:2000]
+    if "must_show" in data:   # page one: "Who or what must be shown?", one item each (task 06f)
+        items = data.get("must_show") or []
+        if isinstance(items, str):
+            items = [x for x in re.split(r"[\n;,]", items)]
+        if not isinstance(items, list):
+            raise ProjectError("must_show must be a list of names.")
+        b["must_show"] = [str(x).strip()[:120] for x in items if str(x).strip()][:6]
     if "aspect_ratio" in data or "platform" in data:
         aspect = data.get("aspect_ratio") or PLATFORMS.get(b.get("platform") or "", {}).get("aspect_ratio") \
             or b.get("aspect_ratio") or "16:9"
@@ -529,8 +539,13 @@ def exploration_view(p: dict) -> dict:
 
 
 def find_candidate(p: dict, cid: str):
-    for s in p.get("shots", []):
-        for c in s["images"] + s["videos"]:
+    """The shot (or, for a picture of one thing the video needs, ``p["things"]``: task 06f) and the
+    candidate with this id."""
+    groups = list(p.get("shots", []))
+    if isinstance(p.get("things"), dict):
+        groups.append(p["things"])
+    for s in groups:
+        for c in s.get("images", []) + s.get("videos", []):
             if c["id"] == cid:
                 return s, c
     return None, None
@@ -621,7 +636,7 @@ class ProjectStore:
     def raw(self, pid: str) -> dict:
         p = self._projects.get(pid)
         if not p:
-            raise KeyError(pid)
+            raise NotFound(pid)
         return p
 
     def view(self, p: dict) -> dict:
@@ -630,6 +645,9 @@ class ProjectStore:
         for s in v.get("shots", []):
             s["stage"] = shot_stage(s)
             for c in s["images"] + s["videos"]:
+                c["file_url"] = f"/projects/{p['id']}/assets/{c['file']}" if c.get("file") else None
+        if isinstance(v.get("things"), dict):   # pictures of each thing (task 06f)
+            for c in v["things"].get("images", []):
                 c["file_url"] = f"/projects/{p['id']}/assets/{c['file']}" if c.get("file") else None
         for e in v.get("exports", []):
             e["file_url"] = f"/projects/{p['id']}/assets/{e['file']}" if e.get("file") else None

@@ -110,6 +110,7 @@ def call_cost(model: str | None, input_tokens: int = 0, output_tokens: int = 0,
 TYPICAL_TOKENS = {
     "concepts": (2600, 6000),
     "plan_image_prompts": (2300, 4500),
+    "things_plan": (1900, 2200),    # what the idea needs a picture of (task 06f)
     "image_prompts": (2100, 3200),
     "review": (1600, 2500),
     "video_prompts": (1900, 2600),
@@ -340,6 +341,14 @@ def brief_text(brief: dict, references: list[dict] | None = None) -> str:
         for key, label in (("product", "Subject"), ("audience", "Audience"), ("message", "Key message / theme")):
             if b.get(key):
                 lines.append(f"{label}: {b[key]}")
+    # Page one of the idea (task 06f): the person's own words, each in its own field. They always win.
+    if b.get("must_show"):
+        lines.append(f"Must be shown (the person named these): {'; '.join(str(x) for x in b['must_show'])}")
+    for key, label in (("setting", "Setting"), ("what_happens", "What happens")):
+        if b.get(key):
+            lines.append(f"{label}: {b[key]}")
+    if is_advert(b) and b.get("closing_message"):
+        lines.append(f"Closing message: {b['closing_message']}")
     lines += [
         f"Tone: {b.get('tone') or '-'}",
         f"Visual style notes: {b.get('style_notes') or '-'}",
@@ -442,8 +451,10 @@ def _video_prompts_schema(ids: list[str]) -> dict:
     return _obj({"prompts": {"type": "array", "items": _obj(item)}})
 
 
-def _review_schema(ids: list[str], kind: str = "video") -> dict:
-    """``main_flaw`` (images): the biggest flaw, in one short line, shown when no picture is good enough."""
+def _review_schema(ids: list[str], kind: str = "video", thing_ids: list[str] | None = None) -> dict:
+    """``main_flaw`` (images): the biggest flaw, in one short line, shown when no picture is good enough.
+    ``thing_ids`` (scene pictures, task 06f): ``thing_checks``, one per scene and thing, whether the thing
+    still matches its approved picture (face, clothes, label, shape) and, when not, one plain line."""
     props = {
         "reviews": {"type": "array", "items": _obj({
             "candidate_id": {"type": "string", "enum": ids}, "score": {"type": "integer"},
@@ -452,6 +463,10 @@ def _review_schema(ids: list[str], kind: str = "video") -> dict:
     }
     if kind == "image":
         props["main_flaw"] = STR
+    if thing_ids:
+        props["thing_checks"] = {"type": "array", "items": _obj({
+            "candidate_id": {"type": "string", "enum": ids}, "thing_id": {"type": "string", "enum": thing_ids},
+            "matches": {"type": "boolean"}, "problem": STR})}
     return _obj(props)
 
 
@@ -485,6 +500,12 @@ def _theme_schema(image_ids: list[str], video_ids: list[str]) -> dict:
                  "note": STR})
 
 
+# The things an idea needs (task 06f): each person, product or object, and place that must look right or
+# stay the same, which shots it is in (0 = the first shot), and the scene that combines them.
+THINGS_SCHEMA = _obj({"things": {"type": "array", "items": _obj({
+    "name": STR, "description": STR, "why": STR, "kind": {"type": "string", "enum": ["person", "object", "place"]},
+    "shots": {"type": "array", "items": {"type": "integer"}}})}, "scene": STR})
+
 REFINE_SCHEMA = _obj({"prompt": STR, "negative_prompt": STR, "note": STR})
 COPY_SCHEMA = _obj({"headline": STR, "tagline": STR, "cta": STR, "caption": STR,
                     "hashtags": {"type": "array", "items": STR}, "voiceover": STR, "end_card_color": STR})
@@ -510,6 +531,13 @@ class BaseDirector:
 
     def info(self) -> dict:
         return {"provider": self.name}
+
+    def plan_things(self, brief, references, ref_images):
+        """What the video needs a picture of (task 06f): {"things": [...], "scene": str}. Simple word rules
+        here; directors that ask a model override it (one call with THINGS_SCHEMA)."""
+        from .things import offline_plan
+        plan = offline_plan(brief)
+        return {"things": plan["things"], "scene": plan["scene"]}
 
     def plan_and_image_prompts(self, brief, references, concept, shot, models, ref_images):
         """Plan the look from the description (one short plan), then write the image prompts that
@@ -575,6 +603,21 @@ class PromptDirector(BaseDirector):
             + self._image_prompts_ask(brief, models) + fix_notes_text(shot))}]
         return self._call("image_prompts", content, _prompts_schema([m["id"] for m in models]))
 
+    def plan_things(self, brief, references, ref_images):
+        """One call: the things the video needs a picture of, and the scene that combines them."""
+        content = self._images(ref_images) + [{"type": "text", "text": (
+            f"Client brief:\n{brief_text(brief, references)}\n\nList what this {_noun(brief)} needs a picture "
+            f"of before any scene is made: each person, product or object, and place that must look right or "
+            f"stay the same from shot to shot. For each: a short name, one line on how it looks (description), "
+            f"why it is needed, kind (person, object or place) and the shots it is in (0 = the first shot). "
+            f"Include everything the person named under 'Must be shown', with their name for it. Usually 1 to "
+            f"4 things; an idea with one subject (e.g. a red fox exploring a snowy town) is one thing. People "
+            f"are adults unless the brief says otherwise, and clearly adults when alcohol, gambling or similar "
+            f"is shown. Keep a real brand's label or logo only when the brief names or uploads it; otherwise "
+            f"describe an invented, plain label. Then 'scene': one or two sentences of the first shot with "
+            f"every thing together (e.g. the person drinking from that bottle at the bar).")}]
+        return self._call("things_plan", content, THINGS_SCHEMA)
+
     def plan_and_image_prompts(self, brief, references, concept, shot, models, ref_images):
         """One call: a short plan of the look from the description, then prompts that follow it."""
         c = concept or {}
@@ -592,11 +635,14 @@ class PromptDirector(BaseDirector):
             + plan + self._image_prompts_ask(brief, models) + fix_notes_text(shot))}]
         return self._call("plan_image_prompts", content, _plan_prompts_schema([m["id"] for m in models]))
 
-    def review(self, brief, references, concept, shot, items, kind="image"):
+    def review(self, brief, references, concept, shot, items, kind="image", things=None):
         """``items``: (candidate id, picture bytes, media type, model name) each; for clips the bytes may
         be a list of frames in order, ``[(bytes, media type, seconds), ...]``, and the model name may
-        carry the measured movement."""
+        carry the measured movement. ``things`` (scene pictures, task 06f): (thing id, name, description,
+        approved picture bytes, media type) each, so the review can say whether each thing still matches."""
         blocks = []
+        for tid, name, desc, data, mtype in things or []:
+            blocks += self._images([(f"Approved picture of thing {tid}: {name} ({desc})", data, mtype)])
         for cid, data, mtype, model_name in items:
             if isinstance(data, list):
                 n = len(data)
@@ -622,8 +668,13 @@ class PromptDirector(BaseDirector):
             f"{', food or drink touching the face wrongly, missing parts of the food' if kind == 'image' else ''})."
             + (" In main_flaw, name the biggest flaw the pictures share, in one short plain sentence a "
                "non-expert understands (e.g. 'The cheese runs from her lips to the bun like a tongue')."
-               if kind == "image" else ""))})
-        return self._call("review", blocks, _review_schema([i[0] for i in items], kind), effort="medium")
+               if kind == "image" else "")
+            + (" These are scene pictures made from the approved pictures shown first. In thing_checks, for "
+               "each candidate and each thing, say whether the thing still matches its approved picture "
+               "(face, clothes, label, shape); when it doesn't, say what differs in one short plain line "
+               "(e.g. 'The label on the bottle is green, not cream')." if things else ""))})
+        return self._call("review", blocks, _review_schema([i[0] for i in items], kind, [t[0] for t in things or []] or None),
+                          effort="medium")
 
     def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0, takes=None):
         """Motion prompts for each model, in one call. ``takes``: {model id: how many takes} (default 1
@@ -1182,7 +1233,7 @@ class OfflineDirector(BaseDirector):
             prompts.append({"model_id": m["id"], "prompt": " ".join(prompt.split()), "negative_prompt": neg})
         return {"prompts": prompts}
 
-    def review(self, brief, references, concept, shot, items, kind="image"):
+    def review(self, brief, references, concept, shot, items, kind="image", things=None):
         return {"reviews": [{"candidate_id": i[0], "score": 0, "strengths": "", "issues": ""} for i in items],
                 "pick_id": items[0][0] if items else "",
                 "summary": "Automatic review needs the Claude director: install Claude Code, run claude in Terminal "
