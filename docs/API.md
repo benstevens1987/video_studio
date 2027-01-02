@@ -76,7 +76,10 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
   "last_error": {"action": "image_prompts", "message": "…", "at": "…",
                  "image_id": "… (video_prompts of a clip round: the image it was for)",
                  "round_id": "…", "candidate_id": "… (refine: the image or clip the change was for)",
-                 "reason": "budget (only when the monthly budget stopped the call before it was sent)"} | null,
+                 "reason": "budget | plan_limit | not_signed_in | not_installed | offline | timeout | bad_answer | busy | too_old | cli_error",
+                 // budget: the monthly budget stopped the call before it was sent (API director only);
+                 // the others come from the Claude CLI director (see "The director through the Claude CLI")
+                 "resets_at": 1798902000} | null,   // plan_limit: when the Claude plan's limit resets (Unix s), if known
   "pending": [PendingItem],         // director work waiting its turn (clip rounds, change requests)
   "clip_rounds": [ClipRound],       // example-clip rounds from approved images, oldest first
   "exploration": Exploration,       // computed on GET: the exploration round on the hero shot
@@ -315,21 +318,37 @@ director's monthly limit is reached, so it wasn't asked for this shot (nothing w
 are kept. Raise the monthly limit in Settings, or wait for next month, then press Resume."). No shot fails
 and nothing finished is lost. `plan.director` has the estimate and whether it fits the budget.
 
+**The Claude plan's limit** (the Claude CLI director): every shot needs two director calls, one after the
+other (its image prompt, then its motion prompt). When the plan's usage limit is reached part way, the build
+is **paused** (`pause_reason: "plan_limit"`) with a plain message ("Paused at shot 4 of 10: your Claude
+plan's usage limit is reached, so the director couldn't write this shot. Finished shots are kept. Press
+Resume once the limit resets. (… it resets at 15:00 …)"). No shot fails and nothing finished is lost.
+The same happens when the CLI is signed out, missing, too old or can't reach Claude
+(`pause_reason: "not_signed_in" | "not_installed" | "too_old" | "offline"`): every shot would fail the
+same way, so the build waits for Resume instead. A call that times out or gives an answer that doesn't fit
+fails only that shot (retry it). `plan.director` says how many Claude calls the build makes.
+
 **The theme changes during the build** (an edit, a revision, another concept): the build pauses
-(`pause_reason: "theme"`) until the theme is approved again and Resume is pressed.
+(`pause_reason: "theme"`) until the theme is approved again and Resume is pressed. Resume then follows the
+theme approved now: its image and video model, its version, and its shot list (shots it added are made
+too, shots it dropped go). Finished shots are kept; a shot still on its way starts again with the new
+models.
 
 **The join**: the picked clips of every shot, in the order of `project.shots`, each held to exactly
 `clip_seconds` (a shorter clip holds its last frame, a longer one is trimmed), plus the end card when on
-(default `brief.end_card`), so the video is `shots × clip_seconds` (+ 2.5 s end card): a 30 s idea at 3 s
+(default `brief.end_card`; `end_card` must be `true` or `false`, anything else → 400), so the video is
+`shots × clip_seconds` (+ the 2.5 s end card, `END_CARD_SECONDS`): a 30 s idea at 3 s
 clips is 10 shots = 30 s. Optional music (`music_reference_id`: an uploaded audio file, or a video whose
 sound is used) plays under the whole video; **music shorter than the video is followed by silence and never
-cuts the video short**, longer music is cut at the end. Needs ffmpeg (without it the build ends `failed`
+cuts the video short**, longer music is cut at the end (also when a clip's length can't be read: the video
+is joined first and the music is fitted to it). Needs ffmpeg (without it the build ends `failed`
 with a message saying so; Resume joins again).
 
 ```jsonc
 // Build (GET /api/projects/<id> → build)
 {"id": "…", "status": "running | paused | joining | done | needs_retry | failed | cancelled",
- "pause_reason": "you | budget | theme | null", "message": "… | null",   // plain words for the person
+ "pause_reason": "you | budget | plan_limit | not_signed_in | not_installed | too_old | offline | theme | null",
+ "message": "… | null",   // plain words for the person
  "created_at": "…", "finished_at": "… | null",
  "theme_version": 3, "image_model": "juggernaut_xl", "video_model": "ltxv_2b_distilled",
  "base_image_id": "… | null", "denoise": 0.7,          // null base = images from the words only
@@ -362,7 +381,10 @@ times once there are any). `GET /api/projects` summaries have `build_status`.
  "one_at_a_time": true, "clip_seconds": 3.0, "end_card": false, "video_seconds": 30.0, "requested_seconds": 30,
  "consistency": {"method": "image_to_image | text", "base_image_id": "…", "denoise": 0.7, "approved_images_shown": 2},
  "music_reference_id": null,
- "director": {"cost_usd": 0.0, "message": "The offline director is free: this costs nothing.", "fits_budget": true},
+ "director": {"provider": "offline | claude_cli | claude", "cost_usd": 0.0, "calls": 18,
+              "plan": false,               // true: the Claude CLI on your plan (calls and tokens, no money)
+              "input_tokens": 0, "output_tokens": 0,
+              "message": "The offline director is free: this costs nothing.", "fits_budget": true},
  "message": "9 images and 9 clips to make for 10 shots, one job at a time: about 77 min."}
 ```
 The time is the GPU work (images × the image model's time + clips × the video model's time, one job at a
@@ -481,9 +503,9 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 ### System
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/health` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: {provider: "claude"\|"offline", model?, effort?, ok, error?}, ffmpeg: bool, sips: bool, mock_mode: bool}` |
-| GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls` (all time), `director_budget` (Budget, below) and `director_model_priced` (false: the studio has no price for `director_model`, so it can't estimate it or keep to a budget). |
-| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `shot_denoise` (0.3–1.0, default 0.7: how much of the approved image each shot of the whole-video build redraws; 1.0 = from the words only), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
+| GET | `/api/health?refresh=1` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: Director status (below), ffmpeg: bool, sips: bool, mock_mode: bool}`. The Claude CLI's status is cached (10 min when ready, 30 s when not); `refresh=1` checks again now. Checking uses none of the Claude plan. |
+| GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls` (all time), `director_budget` (Budget, below), `director_model_priced` (false: the studio has no price for `director_model`, so it can't estimate it or keep to a budget) and `director_plan_usage` (Claude CLI calls on your plan: `{calls, input_tokens, output_tokens, month, month_calls, month_input_tokens, month_output_tokens}`; never money). |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude_cli`\|`claude`\|`offline`; see "Choosing the director"), `director_cli_model` (the Claude CLI director's model: `opus` (default), `sonnet`, `haiku`, `fable` or a full name such as `claude-sonnet-5`), `claude_cli_path` (the `claude` program; "" = find it; must exist), `director_cli_timeout_seconds` (30–1800, default 300), `director_model` (the API director's model, e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`, both Claude directors), `anthropic_api_key` (used only with `director_provider: "claude"`), `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `shot_denoise` (0.3–1.0, default 0.7: how much of the approved image each shot of the whole-video build redraws; 1.0 = from the words only), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
 | GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
 | GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
@@ -564,6 +586,61 @@ See "Exploration round" above for the flow. The per-shot routes keep working alo
 | POST | `/api/projects/<id>/build/shots/<sid>/retry` | *async*. A failed shot again, from the step that failed. 400 unless the shot failed. |
 | POST | `/api/projects/<id>/build/shots/<sid>/redo` | *async*. `{from: "image" (default) \| "clip"}` Make this one shot again and join the video again; the other shots aren't touched. 400 while that shot is being made, while joining, or after a cancel. |
 
+### Choosing the director
+| `director_provider` | Director | Paid how |
+| --- | --- | --- |
+| `auto` (default) | The Claude CLI when it is installed and signed in with a Claude plan, otherwise the offline templates | the plan, or free |
+| `claude_cli` | The Claude CLI (Claude Code) on this Mac | the Claude plan's usage limits; no API key |
+| `claude` | The Anthropic API with `anthropic_api_key` (or `ANTHROPIC_API_KEY`) | per use, in dollars, within `monthly_budget_usd` |
+| `offline` | Free templates | free |
+
+The API key is used only when `claude` is chosen: `auto` never falls back to it. A failed Claude call
+(either kind) shows in the error notice (`last_error`) and is never quietly redone with the templates.
+
+```jsonc
+// Director status (GET /api/health → director)
+{"provider": "claude_cli | claude | offline",   // the director in use now
+ "setting": "auto",                              // director_provider
+ "model": "opus", "effort": "high", "billing": "plan",   // claude_cli; the API director has priced instead
+ "ok": true, "error": "… (when not ok)",
+ "summary": "Claude CLI on your Claude plan (opus, effort high): ready",   // the start-up line says the same
+ "claude_cli": {                                 // with setting auto or claude_cli (or refresh=1)
+   "installed": true, "path": "/Users/ben/.local/bin/claude", "found_by": "PATH | a usual install place | the claude_cli_path setting",
+   "version": "2.1.281", "signed_in": true,
+   "login": "claude.ai",                         // only a Claude plan login ("claude.ai") is used
+   "plan": "max", "ready": true, "checked_at": 1798900000,
+   "message": "Ready: the Claude CLI is signed in with your Claude plan (max)."}}
+```
+The studio keeps only these fields from `claude auth status`: never the account's email, organisation or
+any part of the login, which it never reads, copies or stores. Signing in is Anthropic's own flow: run
+`claude` in Terminal and sign in.
+
+### The director through the Claude CLI
+`studio/cli_director.py`. Same methods, prompts, schemas and results as the API director. Each call runs
+the installed `claude` once: `claude -p --input-format stream-json --output-format stream-json --verbose
+--json-schema <schema> --system-prompt <director> --model <director_cli_model> --effort <level> --tools ""
+--strict-mcp-config --setting-sources "" --disable-slash-commands --no-session-persistence --permission-mode
+dontAsk --max-turns 4`, with the request on stdin (one stream-json user message with the same text and
+base64 image blocks as the API call, so pictures need no tool), never through a shell, in an empty
+temporary folder that is removed afterwards. The answer is the `structured_output` of the stream's `result`
+message; `is_error` and the exit code are both checked, and the answer is checked against the schema.
+The process gets a short allow-list of environment variables (no `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, cloud-provider switches or credentials), no settings
+files, CLAUDE.md, memory, MCP servers, hooks, plugins or skills; if its first message says it would use a
+key instead of the plan login, it is stopped before it asks anything. `--bare` isn't used (it ignores the
+plan login). It is stopped at `director_cli_timeout_seconds`, when the work is cancelled (cancel the build
+or the example clips, delete the video) and when the app closes.
+
+Errors, in plain words (`last_error.reason`): `not_installed`, `not_signed_in` ("Open Terminal, run claude
+and sign in…"), `plan_limit` (with `resets_at` and the time in the message when the CLI says it),
+`offline` (no internet connection), `timeout`, `bad_answer` (an answer that doesn't fit the form),
+`busy` (Claude's servers), `too_old` (run `claude update`), `cli_error`.
+
+**Money.** Claude CLI calls are covered by the plan: they never count against `monthly_budget_usd` and
+are never stopped by it (`budget.applies: false` in their estimates). Their calls and tokens are counted
+(`director_plan_usage`, and `director_usage.plan_calls` on the project). The CLI's `total_cost_usd` is
+only what a call would cost at API prices: it is never counted or shown as money spent.
+
 ### Director cost: estimate before starting, and the monthly limit
 Show the estimate before a round or a whole video starts, and the budget next to it (tasks 09 and 10
 put them on screen). Estimates change nothing and send nothing.
@@ -576,7 +653,11 @@ put them on screen). Estimates change nothing and send nothing.
 
 ```jsonc
 // Estimate
-{"step": "images", "provider": "claude | offline", "model": "claude-opus-5 | null", "effort": "high | null",
+{"step": "images", "provider": "claude | claude_cli | offline", "model": "claude-opus-5 | opus | null", "effort": "high | null",
+ "plan": false,                  // true (claude_cli): calls and tokens on your Claude plan, cost_usd 0.0, no money;
+                                 // message e.g. "18 Claude calls through the Claude CLI on your Claude plan (about
+                                 // 90,000 tokens). They use your plan's usage limits, not money, so the monthly
+                                 // budget doesn't apply." Each call's cost_usd is null.
  "priced": true,                 // false: no known price for the model (cost_usd is null)
  "auto_review": true, "plan_look": true,      // this step plans the look first (same call)
  "calls": [{"action": "plan_image_prompts", "label": "Plan the look + image prompts", "count": 1,

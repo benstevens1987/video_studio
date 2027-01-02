@@ -60,7 +60,9 @@ Everything is planned around a **MacBook Pro M1 Max** (Apple silicon, Metal/MPS,
 - **Models page data**: install status per model (read from your existing ComfyUI), files used under other
   names, missing files with sizes and licences, and a one-line download command. Nothing downloads by itself.
 - **Demo mode**: placeholder outputs with no ComfyUI, for trying the flow or working on the UI.
-- **Offline director**: template prompts with no API key, so it works for free too.
+- **Claude on your own plan**: the director runs through the Claude CLI (Claude Code) you already have signed in
+  on your Mac, on your Claude Pro or Max plan. No API key, nothing billed per use (see "Director settings").
+- **Offline director**: template prompts with no Claude at all, so it works for free too.
 - Live updates to the browser over Server-Sent Events.
 
 ## The UI is built by ChatGPT
@@ -100,8 +102,8 @@ Start your ComfyUI the way you usually do, then from this folder run:
   took, where the files are, and any error in plain words. If no image model is installed, it uses your
   `--photo` as the image instead (so on a Mac with only LTX-Video 2B it still tests the whole clip step).
   It runs in `data/real_test/`, so it never touches your projects, and it uses the free offline director
-  (add `--director` to use Claude; your API key stays in `data/settings.json` and is never copied into
-  `data/real_test/`). A report is saved to `data/real_test/last_report.json`. Each step has a time limit
+  (add `--director` to use your Claude director: the Claude CLI on your plan, or the API key if you chose
+  that; a key stays in `data/settings.json` and is never copied into `data/real_test/`). A report is saved to `data/real_test/last_report.json`. Each step has a time limit
   (`--timeout`, default 45 min), including waiting for the job to be picked up.
 
 > **Status:** this has only been tested against a fake ComfyUI (see `tests/test_local_comfy.py`).
@@ -170,7 +172,7 @@ options, so `start.sh` starts it straight away. Both scripts run with the bash 3
 ### Other commands
 
 ```bash
-export ANTHROPIC_API_KEY=sk-ant-...         # or paste it into Settings in the app
+claude                                      # once: sign in to Claude Code with your Claude plan (then /exit)
 ./scripts/start.sh                          # the studio against your ComfyUI, opens http://127.0.0.1:8000
 ./scripts/start.sh --mock                   # demo mode, no ComfyUI needed
 .venv/bin/python scripts/download_models.py --preset starter   # only when you decide to (~30 GB)
@@ -217,7 +219,11 @@ Mac's measured times once there are any). A 30 s video is 10 shots of 3 s: with 
 2B that is about **77 minutes** of GPU work, so the server does it by itself: it keeps going with the page
 closed, carries on after a restart, and can be paused, resumed or cancelled (finished shots are always
 kept). If a shot fails, the others are finished and that one can be retried; any single shot can be
-redone without redoing the rest. If the monthly director limit is reached, it pauses and says so.
+redone without redoing the rest. If the monthly director limit is reached, or your Claude plan's usage
+limit (with the Claude CLI director; it says when the limit resets when the CLI tells it), it pauses and
+says so; finished shots are kept and Resume carries on. Each shot needs two director calls, one after the
+other (its image prompt, then its motion prompt), so the plan says how many Claude calls the whole build
+makes. Being signed out or offline pauses it the same way instead of failing every shot.
 
 **How the shots are kept consistent.** Each new shot's image is made **image-to-image from the approved
 image** of the first shot (the one whose clip you approved): ComfyUI starts from that picture, adds noise
@@ -247,19 +253,69 @@ it is cut at the end. Joining needs ffmpeg (`brew install ffmpeg`).
 
 ## Director settings
 
+`director_provider` picks who plans the video:
+
+| Setting | Director | Paid how |
+| --- | --- | --- |
+| `auto` (default) | The Claude CLI when it is installed and signed in with a Claude plan, otherwise the offline templates | Your Claude plan, or free |
+| `claude_cli` | The Claude CLI (Claude Code) on this Mac | Your Claude plan's usage limits, no API key |
+| `claude` | The Anthropic API with the key in Settings (`anthropic_api_key` or `ANTHROPIC_API_KEY`) | Per use, in dollars |
+| `offline` | Free template prompts | Free |
+
+The API key is used **only** when you choose `claude`: `auto` never falls back to it. And when Claude was
+chosen (or `auto` found the CLI ready), a failed call shows in the error notice and is never quietly redone
+with the templates.
+
+### Claude through the Claude CLI (no API key)
+
+1. Install Claude Code (https://code.claude.com), open Terminal, run `claude` and sign in with your Claude
+   account (Pro or Max plan). That sign-in is Anthropic's own; the studio never reads, copies or stores it.
+2. Start the studio. The start-up line and `GET /api/health` say which director is in use and whether the
+   CLI is ready, e.g. `Director: Claude CLI on your Claude plan (opus, effort high): ready`.
+
+Settings: `director_cli_model` (`opus` by default; `sonnet`, `haiku`, `fable` or a full model name such as
+`claude-sonnet-5`), `director_effort` (`low` … `max`, shared with the API director), `claude_cli_path` (the
+`claude` program, when it isn't on PATH or in a usual place such as `~/.local/bin`, `~/.claude/local`,
+`/opt/homebrew/bin`, `/usr/local/bin`, npm/bun/volta/nvm folders) and `director_cli_timeout_seconds` (300).
+
+How each call is kept small and safe (`studio/cli_director.py`): the unmodified `claude` runs once per call
+in non-interactive mode (`-p`), with the director's own system prompt, the request (the brief, references
+and pictures) on stdin and never through a shell, `--json-schema` for the answer, no tools (`--tools ""`; the
+pictures go in the message itself, so no file access is needed), no MCP servers, hooks, plugins, skills,
+settings files, CLAUDE.md or memory, no saved session, in an empty temporary folder, with a time limit. It is
+stopped when the work is cancelled (cancel the build or the clips, delete the video) or the app closes.
+Text in a brief or a reference can't make it do anything but answer. It gets a short list of environment
+variables only: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and other keys, tokens and cloud switches are
+left out, and if the CLI still reports it would use a key instead of your plan, it is stopped before it asks
+anything. (`--bare` isn't used: it ignores the plan sign-in.)
+
+Plain messages when something is wrong: not installed, not signed in (run `claude` in Terminal and sign in),
+the plan's usage limit reached (with the time it resets, when known), no internet connection, too slow
+(stopped at the time limit), or an answer that doesn't fit the expected form. These show in the app's error
+notice.
+
+**Money.** Claude CLI calls are covered by your plan: they never count against `monthly_budget_usd` and are
+never stopped by it. The studio counts their calls and tokens (`director_plan_usage` in Settings, and per
+project), and the estimate (`…/director/estimate`, `…/build/plan`) says how many Claude calls a step needs
+and that they use your plan's usage limits. The CLI reports what a call *would* cost at API prices; that is
+only an estimate and is never shown as money spent.
+
+### Claude through the API (per use)
+
 Default: `claude-opus-5` at `high` effort, with adaptive thinking, structured JSON outputs
-and server-side refusal fallbacks. Switch to `claude-sonnet-5` for cheaper runs, or `offline`
-for free template prompts. Before a new video's first images the director plans its look
-(style, palette, mood, setting, idea) in the same call as the image prompts, so planning costs
-no extra call. Spend is tracked per project and per month; `monthly_budget_usd` (default $20,
+and server-side refusal fallbacks. Switch to `claude-sonnet-5` for cheaper runs. Spend is tracked per
+project and per month; `monthly_budget_usd` (default $20,
 0 = no limit) is a real limit: before each call the studio holds the most it can cost (its
 input plus the 16000-token answer cap), and a call that could go over the budget is stopped
-before it is sent. What the person already chose for the look (palette, mood…) is kept; the
-director only fills the gaps.
+before it is sent.
 `GET /api/projects/<id>/director/estimate` says what a round or the whole video should cost
 first. Prices come from Anthropic's pricing page (`PRICING` in `studio/director.py`); a model
-not listed there is never priced as another one. Auto-review after each round can be turned off
-to save a call.
+not listed there is never priced as another one.
+
+With every director: before a new video's first images the director plans its look (style, palette, mood,
+setting, idea) in the same call as the image prompts, so planning costs no extra call. What the person
+already chose for the look (palette, mood…) is kept; the director only fills the gaps. Auto-review after
+each round can be turned off to save a call.
 
 ## Run without the scripts
 
@@ -277,9 +333,11 @@ python3 -m unittest -v
 
 The tests cover the workflow graphs for every model and aspect ratio, the full pipeline in
 demo mode (adverts and non-advert videos such as a 30 s short film), a fake ComfyUI server,
-a stubbed Anthropic client, finding an existing ComfyUI (several installs, spaces in paths, a shared
+a stubbed Anthropic client, a stand-in `claude` program for the Claude CLI director (every call, pictures,
+each error, the cleaned environment, cancelling, the budget left alone), finding an existing ComfyUI (several installs, spaces in paths, a shared
 models folder), file-name matching, installed-only rounds, and `real_test.py` end to end against a fake
-ComfyUI. No GPU or API key is needed.
+ComfyUI. No GPU, API key or Claude sign-in is needed: the tests never run the real `claude`
+(`tests/__init__.py` sets `VIDEO_STUDIO_CLAUDE_CLI=none`).
 
 ## Code map
 
@@ -287,7 +345,8 @@ ComfyUI. No GPU or API key is needed.
 | --- | --- |
 | `studio/pipeline.py` | The orchestrator: director calls, GPU queue, candidate lifecycle, export |
 | `studio/build.py` | Making the rest of the video from the approved theme with one action (the whole-video build) |
-| `studio/director.py` | Claude director + offline director, prompt style guides, JSON schemas |
+| `studio/director.py` | The shared prompts and JSON schemas (`PromptDirector`), the API director, the offline director |
+| `studio/cli_director.py` | The director through the Claude CLI on your Claude plan: finding it, the safe call, status, errors |
 | `studio/comfy.py` | ComfyUI HTTP/websocket client and the demo-mode backend |
 | `studio/workflows.py` | ComfyUI graph builders per model family |
 | `studio/models.py` | Model registry (files, URLs, settings, timings, other names files are saved under) |

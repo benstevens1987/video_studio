@@ -10,12 +10,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import signal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .comfy import ComfyError
+from .cli_director import CLI_MODELS
 from .director import DirectorError
 from .jobs import JobStore
 from .pipeline import Studio
@@ -232,7 +234,8 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         # -- studio: system ----------------------------------------------------
         @route("GET", r"/api/health")
         def health(self):
-            self._json(200, self._need_studio().health())
+            # ?refresh=1 checks the Claude CLI again now; otherwise its status is cached (cli_director).
+            self._json(200, self._need_studio().health(refresh=self._query().get("refresh") in ("1", "true")))
 
         @route("GET", r"/api/settings")
         def get_settings(self):
@@ -250,7 +253,9 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
             self._json(200, {"platforms": [{"id": k, **v} for k, v in PLATFORMS.items()], "tones": list(TONES),
                              "video_types": [{"id": k, "label": v} for k, v in VIDEO_TYPES.items()],
                              "reference_roles": list(ROLES) + ["logo"], "aspect_ratios": ["16:9", "9:16", "1:1", "4:5"],
-                             "director_efforts": ["low", "medium", "high", "xhigh", "max"]})
+                             "director_efforts": ["low", "medium", "high", "xhigh", "max"],
+                             "director_providers": ["auto", "claude_cli", "claude", "offline"],
+                             "director_cli_models": list(CLI_MODELS)})
 
         @route("GET", r"/api/models")
         def models(self):
@@ -332,6 +337,7 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def delete_project(self, pid):
             s = self._need_studio()
             s.cancel_all(pid)
+            s.stop_director(pid)      # a director call still running for it (its Claude CLI process) stops
             if not s.projects.delete(pid):
                 return self._error(404, "Project not found.")
             self._no_content()
@@ -504,8 +510,8 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def build_plan(self, pid):
             q = self._query()
             body = {k: q[k] for k in ("music_reference_id", "denoise", "base_image_id") if q.get(k)}
-            if q.get("end_card") in ("true", "false"):
-                body["end_card"] = q["end_card"] == "true"
+            if "end_card" in q:   # only true or false; anything else is refused (end_card_choice)
+                body["end_card"] = {"true": True, "false": False}.get(q["end_card"], q["end_card"])
             self._json(200, self._need_studio().build_plan(pid, body))
 
         @route("GET", rf"/api/projects/{ID}/build")
@@ -596,11 +602,21 @@ def main() -> None:
     print(f"Video Studio running at http://{args.host}:{srv.server_port}", flush=True)
     print(f"  ComfyUI:  {'demo mode' if h['mock_mode'] else ('connected' if h['comfyui']['ok'] else 'not reachable')}"
           f" ({h['comfyui'].get('url')})")
-    print(f"  Director: {h['director'].get('provider')} {h['director'].get('model', '')}", flush=True)
+    print(f"  Director: {h['director'].get('summary') or h['director'].get('provider')}", flush=True)
+    cli = h["director"].get("claude_cli")
+    if cli and h["director"].get("provider") != "claude_cli" and cli.get("message") \
+            and cli["message"] not in (h["director"].get("summary") or ""):
+        print(f"  Claude CLI: {cli.get('message')}", flush=True)
+
+    def closing(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, closing)     # closing the app stops any director call still running
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        srv.studio.stop()
 
 
 if __name__ == "__main__":

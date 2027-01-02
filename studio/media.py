@@ -14,6 +14,8 @@ import tempfile
 import zlib
 from pathlib import Path
 
+from .projects import END_CARD_SECONDS
+
 
 # -- encoders -------------------------------------------------------------
 
@@ -197,13 +199,15 @@ def _esc(text: str) -> str:
 
 def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_card: dict | None = None,
               music: Path | None = None, fps: int = 24, shot_seconds: float | None = None) -> Path:
-    """Concatenate ``clips`` (scaled/padded to one size) and optionally append a
-    2.5 s end card with headline + call to action. Requires ffmpeg.
+    """Concatenate ``clips`` (scaled/padded to one size) and optionally append an end card
+    (``END_CARD_SECONDS`` long) with headline + call to action. Requires ffmpeg.
 
     ``shot_seconds``: make every clip exactly this long (a short clip holds its last frame, a long
     one is trimmed), so the video comes out at the planned length.
     ``music``: laid under the whole video. The video sets the length: music that is shorter is
-    followed by silence (it never cuts the video short), music that is longer is cut at the end."""
+    followed by silence (it never cuts the video short), music that is longer is cut at the end.
+    When a clip's length can't be read, the video is joined first and the music is fitted to the
+    length of the joined file."""
     ff = which("ffmpeg")
     if not ff:
         raise RuntimeError("ffmpeg is not installed (brew install ffmpeg).")
@@ -221,7 +225,7 @@ def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_ca
     if end_card:
         n = len(clips)
         color = (end_card.get("color") or "#111111").lstrip("#")
-        inputs += ["-f", "lavfi", "-t", "2.5", "-i", f"color=c=0x{color}:s={width}x{height}:r={fps}"]
+        inputs += ["-f", "lavfi", "-t", f"{END_CARD_SECONDS:g}", "-i", f"color=c=0x{color}:s={width}x{height}:r={fps}"]
         font = _font()
         parts = [f"[{n}:v]format=yuv420p,setsar=1"]
         fontarg = f"fontfile='{font}':" if font else ""
@@ -234,28 +238,54 @@ def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_ca
         filters.append(",".join(parts) + f"[v{n}]")
         labels.append(f"[v{n}]")
     filters.append("".join(labels) + f"concat=n={len(labels)}:v=1:a=0[outv]")
+    music = music if music and music.exists() else None
+    total = _video_length(clips, shot_seconds, END_CARD_SECONDS if end_card else 0.0) if music else None
+    video_out = out_path
+    if music and not total:
+        # A clip's length can't be read: join the video first, then fit the music to that file.
+        video_out = out_path.with_name(out_path.stem + ".video" + out_path.suffix)
     cmd = [ff, "-y", "-v", "error", *inputs]
     maps = ["-map", "[outv]"]
-    if music and music.exists():
+    if music and total:
         cmd += ["-i", str(music)]
         # The video sets the length (the old export ended the file with the music). The music is
         # padded with silence and trimmed to exactly the video's length. ``apad`` + ``-shortest``
         # would be simpler but never finishes in a filter graph, so the length is worked out here.
-        total = _video_length(clips, shot_seconds, 2.5 if end_card else 0.0)
-        if total:
-            t = f"{total:.3f}"
-            filters.append(f"[{len(labels)}:a]apad=whole_dur={t},atrim=duration={t}[outa]")
-        else:   # a clip's length can't be read: keep the music as it is and never cut the video
-            filters.append(f"[{len(labels)}:a]anull[outa]")
-        maps += ["-map", "[outa]", "-c:a", "aac"]
-        if total:
-            maps += ["-t", f"{total:.3f}"]
+        t = f"{total:.3f}"
+        filters.append(f"[{len(labels)}:a]apad=whole_dur={t},atrim=duration={t}[outa]")
+        maps += ["-map", "[outa]", "-c:a", "aac", "-t", t]
     cmd += ["-filter_complex", ";".join(filters), *maps, "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart", str(out_path)]
+            "-movflags", "+faststart", str(video_out)]
+    _ffmpeg(cmd)
+    if video_out != out_path:
+        try:
+            length = duration_seconds(video_out) or _ffmpeg_length(ff, video_out)
+            if not length:
+                raise RuntimeError("the length of the joined video couldn't be read, so the music couldn't be fitted")
+            t = f"{length:.3f}"
+            _ffmpeg([ff, "-y", "-v", "error", "-i", str(video_out), "-i", str(music), "-filter_complex",
+                     f"[1:a]apad=whole_dur={t},atrim=duration={t}[outa]", "-map", "0:v", "-map", "[outa]",
+                     "-c:v", "copy", "-c:a", "aac", "-t", t, "-movflags", "+faststart", str(out_path)])
+        finally:
+            video_out.unlink(missing_ok=True)
+    return out_path
+
+
+def _ffmpeg(cmd: list[str]) -> None:
     r = subprocess.run(cmd, capture_output=True, timeout=600)
     if r.returncode != 0:
         raise RuntimeError("ffmpeg failed: " + r.stderr.decode(errors="replace")[-800:])
-    return out_path
+
+
+def _ffmpeg_length(ff: str, path: Path) -> float | None:
+    """A file's length from ffmpeg's own report ("Duration: 00:00:12.00"), for when ffprobe can't say."""
+    import re
+    try:
+        r = subprocess.run([ff, "-hide_banner", "-i", str(path)], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr.decode(errors="replace"))
+    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else None
 
 
 def _video_length(clips: list[Path], shot_seconds: float | None, extra: float) -> float | None:

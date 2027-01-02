@@ -38,6 +38,17 @@ VIDEO_TYPES = {
 END_CARD_SECONDS = 2.5  # length of the export end card (see media.export_ad)
 
 
+def end_card_choice(payload: dict) -> bool | None:
+    """``end_card`` from a request: True, False, or None when it isn't given. Anything else (a
+    string, a number, null) is refused, so "false" can never turn the end card on."""
+    if "end_card" not in (payload or {}):
+        return None
+    v = payload["end_card"]
+    if not isinstance(v, bool):
+        raise ProjectError("end_card must be true or false.")
+    return v
+
+
 class ProjectError(ValueError):
     pass
 

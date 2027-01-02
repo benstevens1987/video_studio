@@ -19,10 +19,13 @@ DEFAULTS = {
     "file_overrides": {},               # {"file the studio wants": "installed file to use instead"}
     "only_installed_models": True,      # default rounds skip models whose files aren't installed
     "mock_mode": False,                 # demo mode: placeholder outputs, no ComfyUI needed
-    "director_provider": "auto",        # auto | claude | offline
-    "director_model": "claude-opus-5",
-    "director_effort": "high",          # low | medium | high | xhigh | max
-    "anthropic_api_key": "",
+    "director_provider": "auto",        # auto | claude_cli | claude | offline (auto: the Claude CLI if ready, else offline)
+    "director_model": "claude-opus-5",  # the API director's model (provider "claude")
+    "director_cli_model": "opus",       # the Claude CLI director's model: opus | sonnet | haiku | fable | a full name
+    "director_effort": "high",          # low | medium | high | xhigh | max (both Claude directors)
+    "claude_cli_path": "",              # the claude program ("" = find it on PATH and in the usual places)
+    "director_cli_timeout_seconds": 300,  # time limit for one Claude CLI call
+    "anthropic_api_key": "",            # used only with director_provider "claude"
     "default_image_models": None,       # None = registry defaults
     "default_video_models": None,
     "clip_seconds": 3.0,
@@ -36,7 +39,7 @@ DEFAULTS = {
 }
 EDITABLE = set(DEFAULTS)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-PROVIDERS = ("auto", "claude", "offline")
+PROVIDERS = ("auto", "claude_cli", "claude", "offline")
 
 
 class SettingsError(ValueError):
@@ -64,6 +67,10 @@ class Settings:
         self.usage.setdefault("month_cost_usd", 0.0)
         self.usage.setdefault("month_calls", 0)
         self.usage.setdefault("unpriced_calls", 0)
+        # Claude CLI calls (covered by the Claude plan, never by the budget): calls and tokens.
+        for k in ("plan_calls", "plan_input_tokens", "plan_output_tokens", "month_plan_calls",
+                  "month_plan_input_tokens", "month_plan_output_tokens"):
+            self.usage.setdefault(k, 0)
         # Measured tokens per kind of director call: {"model|action|effort": {calls, avg_text_input, avg_output}}.
         self.director_stats: dict = saved.get("_director_stats") or {}
         self._held = 0.0          # estimated cost of paid calls being sent right now
@@ -90,11 +97,13 @@ class Settings:
     def public(self) -> dict:
         d = self.all()
         key = d.pop("anthropic_api_key", "") or ""
+        # The key is used only with director_provider "claude" (never as a fallback).
         d["anthropic_api_key_set"] = bool(key) or bool(os.environ.get("ANTHROPIC_API_KEY"))
         d["anthropic_api_key_hint"] = f"…{key[-4:]}" if len(key) > 8 else ""
         d["director_spend_usd"] = round(self.usage.get("cost_usd", 0.0), 4)
         d["director_calls"] = self.usage.get("calls", 0)
         d["director_budget"] = self.budget_state()
+        d["director_plan_usage"] = self.plan_usage()   # Claude CLI calls: the plan's limits, not money
         from .director import model_price
         d["director_model_priced"] = model_price(d.get("director_model")) is not None
         return d
@@ -108,6 +117,24 @@ class Settings:
                 raise SettingsError(f"Effort must be one of: {', '.join(EFFORTS)}.")
             if k == "director_provider" and v not in PROVIDERS:
                 raise SettingsError(f"Director must be one of: {', '.join(PROVIDERS)}.")
+            if k == "director_cli_model":
+                from .cli_director import CLI_MODELS, valid_cli_model
+                v = str(v or "").strip()
+                if not valid_cli_model(v):
+                    raise SettingsError(f"The Claude CLI model must be one of {', '.join(CLI_MODELS)} or a full model "
+                                        f"name such as claude-sonnet-5.")
+            if k == "claude_cli_path":
+                v = str(v or "").strip()
+                p = Path(v).expanduser() if v else None
+                if p is not None and not (p.is_file() and os.access(p, os.X_OK)):
+                    raise SettingsError(f"No Claude CLI program at {v}.")
+            if k == "director_cli_timeout_seconds":
+                try:
+                    v = int(v)
+                except (TypeError, ValueError):
+                    raise SettingsError("director_cli_timeout_seconds must be 30 to 1800 seconds.") from None
+                if isinstance(patch[k], bool) or not 30 <= v <= 1800:
+                    raise SettingsError("director_cli_timeout_seconds must be 30 to 1800 seconds.")
             if k == "clip_seconds":
                 v = float(v)
                 if not 1 <= v <= 10:
@@ -165,7 +192,8 @@ class Settings:
         """Start the month's count again when a new calendar month begins (call under the lock)."""
         m = self._month()
         if self.usage.get("month") != m:
-            self.usage.update({"month": m, "month_cost_usd": 0.0, "month_calls": 0, "unpriced_calls": 0})
+            self.usage.update({"month": m, "month_cost_usd": 0.0, "month_calls": 0, "unpriced_calls": 0,
+                               "month_plan_calls": 0, "month_plan_input_tokens": 0, "month_plan_output_tokens": 0})
 
     def budget_limit(self) -> float:
         try:
@@ -238,6 +266,28 @@ class Settings:
                 self.usage["month_cost_usd"] = round(self.usage["month_cost_usd"] + cost, 6)
             self._learn(usage)
             self._save()
+
+    def record_plan_call(self, usage: dict) -> None:
+        """A Claude CLI call has ended: count it and its tokens. It is covered by the Claude plan, so
+        it is never added to the month's spend and never held against the budget. (The CLI's
+        ``api_equivalent_usd`` is only what it would cost at API prices: not counted as money.)"""
+        with self._lock:
+            self._roll()
+            for pre in ("plan_", "month_plan_"):
+                self.usage[pre + "calls"] += 1
+                self.usage[pre + "input_tokens"] += int(usage.get("input_tokens") or 0)
+                self.usage[pre + "output_tokens"] += int(usage.get("output_tokens") or 0)
+            self._learn(usage)
+            self._save()
+
+    def plan_usage(self) -> dict:
+        with self._lock:
+            self._roll()
+            u = self.usage
+            return {"calls": u["plan_calls"], "input_tokens": u["plan_input_tokens"],
+                    "output_tokens": u["plan_output_tokens"], "month": u["month"], "month_calls": u["month_plan_calls"],
+                    "month_input_tokens": u["month_plan_input_tokens"],
+                    "month_output_tokens": u["month_plan_output_tokens"]}
 
     def add_usage(self, cost: float) -> None:
         """Count a call's cost (older callers; director calls use reserve/settle)."""
