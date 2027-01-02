@@ -422,6 +422,39 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def delete_candidate(self, pid, cid):
             self._json(200, self._need_studio().delete_candidate(pid, cid))
 
+        # -- exploration round: approve several images, example clips from all of them ------
+        @route("POST", rf"/api/projects/{ID}/explore")
+        def explore(self, pid):
+            self._json(202, self._need_studio().explore(pid, self._json_body()))
+
+        @route("GET", rf"/api/projects/{ID}/clips/plan")
+        def clip_plan(self, pid):
+            q = self._query()
+            body = {k: q[k] for k in ("image_ids", "clips_per_image") if q.get(k)}
+            if q.get("models"):
+                body["models"] = [m for m in q["models"].split(",") if m]
+            self._json(200, self._need_studio().clip_plan(pid, body))
+
+        @route("POST", rf"/api/projects/{ID}/clips")
+        def start_clips(self, pid):
+            self._json(202, self._need_studio().start_clips(pid, self._json_body()))
+
+        @route("POST", rf"/api/projects/{ID}/clips/cancel")
+        def cancel_clips(self, pid):
+            self._json(200, self._need_studio().cancel_clips(pid))
+
+        @route("POST", rf"/api/projects/{ID}/candidates/{ID}/approve")
+        def approve(self, pid, cid):
+            self._json(200, self._need_studio().approve(pid, cid, bool(self._json_body().get("approved", True))))
+
+        @route("POST", rf"/api/projects/{ID}/candidates/{ID}/reject")
+        def reject(self, pid, cid):
+            self._json(200, self._need_studio().reject(pid, cid, bool(self._json_body().get("rejected", True))))
+
+        @route("POST", rf"/api/projects/{ID}/candidates/{ID}/changes")
+        def changes(self, pid, cid):
+            self._json(202, self._need_studio().request_changes(pid, cid, self._json_body().get("text", "")))
+
         @route("POST", rf"/api/projects/{ID}/copy")
         def ad_copy(self, pid):
             self._json(202, self._need_studio().ad_copy(pid))
