@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from datetime import datetime
 from pathlib import Path
 
 DEFAULTS = {
@@ -30,7 +31,7 @@ DEFAULTS = {
     "concept_count": 3,
     "auto_review": True,                # director reviews each finished image round
     "free_memory_between_stages": True,  # unload image models before video models (unified memory)
-    "monthly_budget_usd": 20.0,         # soft limit shown in the UI for director spend
+    "monthly_budget_usd": 20.0,         # limit for director spend per calendar month (0 = no limit)
 }
 EDITABLE = set(DEFAULTS)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -56,7 +57,16 @@ class Settings:
         for key, env in (("comfy_dir", "COMFY_DIR"), ("models_dir", "COMFY_MODELS_DIR")):
             if os.environ.get(env):
                 self._overrides[key] = os.environ[env]
+        # Director spend: all time (cost_usd, calls) and this calendar month (month_*; local time).
         self.usage = saved.get("_usage") or {"cost_usd": 0.0, "calls": 0}
+        self.usage.setdefault("month", None)
+        self.usage.setdefault("month_cost_usd", 0.0)
+        self.usage.setdefault("month_calls", 0)
+        self.usage.setdefault("unpriced_calls", 0)
+        # Measured tokens per kind of director call: {"model|action|effort": {calls, avg_text_input, avg_output}}.
+        self.director_stats: dict = saved.get("_director_stats") or {}
+        self._held = 0.0          # estimated cost of paid calls being sent right now
+        self.clock = datetime.now  # tests replace it
         if os.environ.get("VIDEO_STUDIO_MOCK") in ("1", "true", "yes"):
             self._overrides["mock_mode"] = True  # this run only
         stats_path = Path(data_dir) / "model_stats.json"
@@ -83,6 +93,9 @@ class Settings:
         d["anthropic_api_key_hint"] = f"…{key[-4:]}" if len(key) > 8 else ""
         d["director_spend_usd"] = round(self.usage.get("cost_usd", 0.0), 4)
         d["director_calls"] = self.usage.get("calls", 0)
+        d["director_budget"] = self.budget_state()
+        from .director import model_price
+        d["director_model_priced"] = model_price(d.get("director_model")) is not None
         return d
 
     def update(self, patch: dict) -> dict:
@@ -109,6 +122,13 @@ class Settings:
                 v = int(v)
                 if not 1 <= v <= 6:
                     raise SettingsError(f"{k} must be between 1 and 6.")
+            if k == "monthly_budget_usd":
+                try:
+                    v = round(float(v if v is not None else 0), 2)
+                except (TypeError, ValueError):
+                    raise SettingsError("The monthly budget must be an amount in US dollars (0 = no limit).") from None
+                if isinstance(patch[k], bool) or not 0 <= v <= 100000:
+                    raise SettingsError("The monthly budget must be an amount in US dollars (0 = no limit).")
             if k == "comfy_url" and not str(v).startswith(("http://", "https://")):
                 raise SettingsError("ComfyUI URL must start with http:// or https://")
             if k in ("mock_mode", "auto_review", "free_memory_between_stages", "only_installed_models"):
@@ -129,11 +149,101 @@ class Settings:
             self._save()
         return self.public()
 
-    def add_usage(self, cost: float) -> None:
+    # -- director spend and the monthly budget ------------------------------------------------
+    def _month(self) -> str:
+        return self.clock().strftime("%Y-%m")
+
+    def _roll(self) -> None:
+        """Start the month's count again when a new calendar month begins (call under the lock)."""
+        m = self._month()
+        if self.usage.get("month") != m:
+            self.usage.update({"month": m, "month_cost_usd": 0.0, "month_calls": 0, "unpriced_calls": 0})
+
+    def budget_limit(self) -> float:
+        try:
+            return max(0.0, float(self.get("monthly_budget_usd") or 0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def budget_state(self, extra_usd: float = 0.0) -> dict:
+        """This month's director spend against the budget. ``extra_usd``: a call or round about to start."""
         with self._lock:
-            self.usage["cost_usd"] = self.usage.get("cost_usd", 0.0) + cost
+            self._roll()
+            spent = self.usage["month_cost_usd"]
+            held = self._held
+            calls, unpriced = self.usage["month_calls"], self.usage["unpriced_calls"]
+            month = self.usage["month"]
+        limit = self.budget_limit()
+        remaining = max(0.0, limit - spent - held) if limit else None
+        fits = not limit or spent + held + extra_usd <= limit + 1e-9
+        return {"month": month, "monthly_budget_usd": limit or 0.0, "limited": bool(limit),
+                "spent_usd": round(spent, 4), "in_progress_usd": round(held, 4),
+                "remaining_usd": None if remaining is None else round(remaining, 4),
+                "calls": calls, "unpriced_calls": unpriced, "fits": fits}
+
+    def reserve(self, estimate_usd: float | None, model: str = "", action: str = "") -> float:
+        """Hold ``estimate_usd`` for a paid call about to be sent, or stop it (BudgetError) when it
+        would take this month's director spend past the budget. Returns the amount held."""
+        from .director import BudgetError
+        limit = self.budget_limit()
+        with self._lock:
+            self._roll()
+            if not limit:
+                return 0.0
+            if estimate_usd is None:
+                raise BudgetError(
+                    f"The studio doesn't know what the director model {model or '(none set)'} costs, so it "
+                    f"can't keep to your monthly budget of ${limit:.2f}. Nothing was sent. Choose a listed "
+                    f"model in Settings, or set the budget to 0 for no limit.")
+            spent = self.usage["month_cost_usd"] + self._held
+            if spent + estimate_usd > limit + 1e-9:
+                left = max(0.0, limit - spent)
+                raise BudgetError(
+                    f"Stopped before asking the director: this step costs about ${estimate_usd:.2f}, and only "
+                    f"${left:.2f} of your ${limit:.2f} monthly budget is left "
+                    f"(${self.usage['month_cost_usd']:.2f} spent this month). Nothing was sent or charged. "
+                    f"Raise the budget in Settings, switch to the free offline director, or wait until next month.")
+            self._held += estimate_usd
+            return estimate_usd
+
+    def settle(self, hold: float | None, cost: float | None, usage: dict | None = None) -> None:
+        """A paid call has ended: drop its hold and count what it really cost (None = unpriced)."""
+        with self._lock:
+            self._held = max(0.0, self._held - (hold or 0.0))
+            if usage is None:  # never sent, or failed before an answer: nothing to count
+                return
+            self._roll()
             self.usage["calls"] = self.usage.get("calls", 0) + 1
+            self.usage["month_calls"] += 1
+            if cost is None:
+                self.usage["unpriced_calls"] += 1
+            else:
+                self.usage["cost_usd"] = round(self.usage.get("cost_usd", 0.0) + cost, 6)
+                self.usage["month_cost_usd"] = round(self.usage["month_cost_usd"] + cost, 6)
+            self._learn(usage)
             self._save()
+
+    def add_usage(self, cost: float) -> None:
+        """Count a call's cost (older callers; director calls use reserve/settle)."""
+        self.settle(None, cost, {})
+
+    def _learn(self, usage: dict) -> None:
+        from .director import IMAGE_TOKENS
+        if not usage.get("action"):
+            return
+        key = f"{usage.get('model')}|{usage['action']}|{usage.get('effort')}"
+        text_in = max(0, usage.get("input_tokens", 0) - usage.get("images", 0) * IMAGE_TOKENS)
+        st = self.director_stats.setdefault(key, {"calls": 0, "avg_text_input": text_in,
+                                                  "avg_output": usage.get("output_tokens", 0)})
+        n = min(st["calls"], 9)  # a running average over about the last 10 calls
+        st["avg_text_input"] = round((st["avg_text_input"] * n + text_in) / (n + 1))
+        st["avg_output"] = round((st["avg_output"] * n + usage.get("output_tokens", 0)) / (n + 1))
+        st["calls"] += 1
+
+    def director_stat(self, model: str, action: str, effort: str) -> dict | None:
+        with self._lock:
+            st = self.director_stats.get(f"{model}|{action}|{effort}")
+            return dict(st) if st else None
 
     def record_time(self, model_id: str, seconds: float) -> None:
         with self._lock:
@@ -145,5 +255,6 @@ class Settings:
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({**self._data, "_usage": self.usage}, indent=2))
+        tmp.write_text(json.dumps({**self._data, "_usage": self.usage, "_director_stats": self.director_stats},
+                                  indent=2))
         tmp.replace(self.path)

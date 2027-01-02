@@ -22,10 +22,11 @@ from pathlib import Path
 
 from . import local_comfy, media, workflows
 from .comfy import ComfyClient, ComfyError, ComfyValidationError, MockComfy
-from .director import DirectorError, OfflineDirector, make_director, normalise_prompts
+from .director import (FIXED_EFFORT, BudgetError, DirectorError, OfflineDirector, call_cost, estimate_tokens,
+                       fill_look, make_director, model_price, needs_look, normalise_prompts)
 from .models import ModelRegistry
-from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, ProjectStore, find_candidate, is_rejected,
-                       new_candidate, new_id, new_shot, now, wants_end_card)
+from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, ProjectStore, apply_look, clean_brief, find_candidate,
+                       is_rejected, new_candidate, new_id, new_shot, now, wants_end_card)
 from .references import ReferenceStore
 from .settings import Settings
 
@@ -115,9 +116,12 @@ class Studio:
         return ComfyClient(self.settings.get("comfy_url"))
 
     def director(self):
-        if self._director_override is not None:
-            return self._director_override
-        return make_director(self.settings.all())
+        d = self._director_override if self._director_override is not None else make_director(self.settings.all())
+        # Paid calls are checked against the monthly budget before they are sent, and counted after.
+        if hasattr(d, "budget"):
+            d.budget = self.settings
+            d.stats = self.settings.director_stat
+        return d
 
     def stop(self):
         self._stop = True
@@ -454,9 +458,16 @@ class Studio:
         du = p["director_usage"]
         du["input_tokens"] += u.get("input_tokens", 0)
         du["output_tokens"] += u.get("output_tokens", 0)
-        du["cost_usd"] = round(du["cost_usd"] + u.get("cost_usd", 0.0), 5)
+        if u.get("cost_usd") is None:  # a model the studio has no price for: counted, never guessed
+            du["unpriced_calls"] = du.get("unpriced_calls", 0) + 1
+        else:
+            du["cost_usd"] = round(du["cost_usd"] + u["cost_usd"], 5)
         du["calls"] += 1
-        self.settings.add_usage(u.get("cost_usd", 0.0))
+        # The month's spend (Settings) is counted by the director itself (budget.settle); a director
+        # without the budget hook (tests, other providers) is counted here.
+        if getattr(director, "budget", None) is None:
+            self.settings.add_usage(u.get("cost_usd") or 0.0)
+        director.last_usage = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
 
     def _run_director(self, pid: str, action: str, message: str, work, done, pending_id: str | None = None,
                       error_extra: dict | None = None, on_error=None) -> None:
@@ -501,6 +512,8 @@ class Studio:
                         self._record_usage(p, director)
                     drop_pending(p)
                     p["last_error"] = {"action": action, "message": str(e), "at": now(), **(error_extra or {})}
+                    if isinstance(e, BudgetError):
+                        p["last_error"]["reason"] = "budget"  # stopped before sending: nothing was charged
                     if on_error:
                         on_error(p, str(e))
                     self.projects.log(p, f"Director error ({action}): {e}")
@@ -524,7 +537,10 @@ class Studio:
         count = int(count or self.settings.get("concept_count", 3))
         clip = self.clip_seconds()
 
+        src = {"name": "director", "model": None}
+
         def work(d, p):
+            src.update(name=getattr(d, "name", "director"), model=(d.info() if hasattr(d, "info") else {}).get("model"))
             refs = self._references(p["brief"])
             shots = plan_shot_count(p["brief"], clip)
             return d.concepts(p["brief"], refs, self._reference_images(refs), count=count, shots=shots,
@@ -533,7 +549,11 @@ class Studio:
         def done(p, result):
             concepts = []
             for c in (result or {}).get("concepts", [])[:count]:
-                concepts.append({**c, "id": new_id()})
+                c = {**c, "id": new_id()}
+                # Each concept's look (the logline is its idea): the starting point for its images.
+                apply_look(c, fill_look({**c, "idea": c.get("idea") or c.get("logline")}, p["brief"]),
+                           stage="start", source=src["name"], model=src["model"])
+                concepts.append(c)
             if not concepts:
                 raise DirectorError("The director returned no concepts.")
             p["concepts"] = concepts
@@ -666,11 +686,29 @@ class Studio:
             refs = self._references(p["brief"])
             s = self._shot(p, sid)
             need = [m for m in models if not (have.get(m["id"]) or {}).get("prompt")]
-            res = d.image_prompts(p["brief"], refs, self._concept(p), s, need, self._reference_images(refs))
+            concept = self._concept(p)
+            look = None
+            if needs_look(concept):
+                # No look yet (a new video's one-shot concept): the director plans it from the
+                # description and writes the prompts that follow it, in the same call.
+                res = d.plan_and_image_prompts(p["brief"], refs, concept, s, need, self._reference_images(refs))
+                look = fill_look((res or {}).get("look"), p["brief"], concept)
+            else:
+                res = d.image_prompts(p["brief"], refs, concept, s, need, self._reference_images(refs))
             prompts = normalise_prompts(res, need)
             prompts.update({k: v for k, v in have.items() if v and v.get("prompt")})
-            return prompts
-        self._run_director(pid, "image_prompts", "Writing image prompts for each model", work, enqueue)
+            return {"prompts": prompts, "look": look, "concept_id": (concept or {}).get("id"),
+                    "source": getattr(d, "name", "director"), "model": (d.info() if hasattr(d, "info") else {}).get("model")}
+
+        def done(p, out):
+            c = next((c for c in p["concepts"] if c["id"] == out["concept_id"]), None)
+            if out["look"] and c is not None and needs_look(c):
+                apply_look(c, out["look"], stage="start", source=out["source"], model=out["model"])
+                self.projects.log(p, f"Director planned the look: {c['mood']}; {', '.join(c['palette'])}.")
+            enqueue(p, out["prompts"])
+        msg = "Planning the look and writing image prompts" if needs_look(self._concept(p0)) else \
+            "Writing image prompts for each model"
+        self._run_director(pid, "image_prompts", msg, work, done)
         return self.projects.get(pid)
 
     def add_own_image(self, pid: str, sid: str, reference_id: str) -> dict:
@@ -878,7 +916,7 @@ class Studio:
                 _, c = find_candidate(p, cid)
                 img = self._asset_for_vision(pid, c) if c.get("status") == "done" else None
                 res = d.refine(p["brief"], model, c["kind"], c["prompt"], c.get("negative_prompt"),
-                               str(payload["feedback"]), img)
+                               str(payload["feedback"]), img, concept=self._concept(p))
                 return {"prompt": res.get("prompt") or c["prompt"], "negative_prompt": res.get("negative_prompt", ""),
                         "note": res.get("note")}
             self._run_director(pid, "refine", "Reworking the prompt from your feedback", work, enqueue,
@@ -1314,6 +1352,128 @@ class Studio:
             item["running"] = False
             raise
         return True
+
+    # -- director cost estimate ----------------------------------------------------------------
+    ESTIMATE_STEPS = ("concepts", "images", "clips", "video")
+    ESTIMATE_LABELS = {"concepts": "Creative concepts", "plan_image_prompts": "Plan the look + image prompts",
+                       "image_prompts": "Image prompts", "review": "Review the candidates (vision)",
+                       "video_prompts": "Motion prompts per image (vision)", "refine": "Rework a prompt",
+                       "ad_copy": "Titles, caption and narration"}
+
+    def director_estimate(self, pid: str | None, payload: dict | None = None) -> dict:
+        """What the director would cost for the next step of a video, before it starts. Changes nothing.
+        ``step``: concepts | images (next image round) | clips (a clip round) | video (the whole video:
+        every shot's images and clips, plus the copy when the brief asks for it). With no ``pid`` the
+        brief comes from ``payload["brief"]`` (a video not made yet)."""
+        payload = payload or {}
+        step = str(payload.get("step") or "images")
+        if step not in self.ESTIMATE_STEPS:
+            raise ProjectError(f"step must be one of: {', '.join(self.ESTIMATE_STEPS)}.")
+        if pid is None:
+            p = {"brief": clean_brief(payload.get("brief") or {}), "concepts": [], "concept_id": None, "shots": [],
+                 "options": {}}
+        else:
+            p = self.projects.get(pid)
+            if p is None:
+                raise KeyError(pid)
+        try:
+            d = self.director()
+        except DirectorError:
+            d = OfflineDirector()
+        paid = not isinstance(d, OfflineDirector) and getattr(d, "name", "") != "offline"
+        model = getattr(d, "model", None) or self.settings.get("director_model")
+        effort = getattr(d, "effort", None) or self.settings.get("director_effort") or "high"
+        auto_review = bool(self.settings.get("auto_review")) and paid
+        refs = [r for r in self._references(p["brief"]) if r.get("kind") == "image"][:6]
+        concept = self._concept(p) if p.get("concept_id") else None
+        plan_needed = concept is None or needs_look(concept)
+        calls: list[tuple[str, int, int]] = []   # (action, count, images per call)
+
+        def image_round(n_images: int, plan: bool) -> None:
+            calls.append(("plan_image_prompts" if plan else "image_prompts", 1, len(refs)))
+            if auto_review and n_images >= 2:
+                calls.append(("review", 1, min(12, n_images)))
+
+        def models_for(kind, ids):
+            try:
+                return self._resolve_models(kind, ids)
+            except ProjectError:
+                if ids:
+                    raise  # a model named by the request that doesn't exist
+                # Nothing installed yet: estimate with the usual default models.
+                return [m for m in (self.registry.get(i) for i in self.registry.defaults(kind)) if m]
+
+        img_models = models_for("image", payload.get("models") if step == "images" else
+                                (p.get("options") or {}).get("image_models"))
+        try:
+            variations = max(1, min(6, int(payload.get("variations") or self.settings.get("variations_per_model", 1))))
+        except (TypeError, ValueError):
+            raise ProjectError("variations must be a number.")
+        if step == "concepts":
+            calls.append(("concepts", 1, len(refs)))
+        elif step == "images":
+            image_round(len(img_models) * variations, plan_needed)
+        elif step == "clips":
+            plan = self.clip_plan(pid, payload) if pid else None
+            if not plan:
+                raise ProjectError("Clips are estimated for a video that has approved images.")
+            if plan["image_ids"]:
+                calls.append(("video_prompts", len(plan["image_ids"]), 1))
+                shot = self._hero(p)
+                if auto_review and plan["clip_count"] >= 2 and not shot.get("video_review"):
+                    calls.append(("review", 1, min(12, plan["clip_count"])))
+        else:  # the whole video
+            vid_models = models_for("video", (p.get("options") or {}).get("video_models"))
+            shots = len(p["shots"]) or (len((concept or {}).get("shots") or []) if concept and not plan_needed else 0) \
+                or plan_shot_count(p["brief"], self.clip_seconds())
+            for i in range(shots):
+                image_round(len(img_models) * variations, plan_needed and i == 0)
+                calls.append(("video_prompts", 1, 1))
+                if auto_review and len(vid_models) >= 2:
+                    calls.append(("review", 1, min(12, len(vid_models))))
+            if p["brief"].get("ad_copy"):
+                calls.append(("ad_copy", 1, 0))
+
+        merged: dict[tuple[str, int], int] = {}
+        for action, count, images in calls:
+            merged[(action, images)] = merged.get((action, images), 0) + count
+        priced = (not paid) or model_price(model) is not None
+        lines, total_in, total_out, total_cost = [], 0, 0, 0.0
+        for (action, images), count in merged.items():
+            eff = FIXED_EFFORT.get(action, effort)
+            measured = self.settings.director_stat(model, action, eff) if paid else None
+            inp, out, basis = estimate_tokens(action, eff, images, measured=measured)
+            one = (call_cost(model, inp, out) if paid else 0.0)
+            cost = None if one is None else round(one * count, 4)
+            lines.append({"action": action, "label": self.ESTIMATE_LABELS.get(action, action), "count": count,
+                          "images_per_call": images, "effort": eff, "basis": basis,
+                          "input_tokens": inp * count, "output_tokens": out * count, "cost_usd": cost})
+            total_in += inp * count
+            total_out += out * count
+            total_cost += cost or 0.0
+        total = round(total_cost, 4) if priced else None
+        budget = self.settings.budget_state(extra_usd=total or 0.0)
+        if not paid:
+            message = "The offline director is free: this costs nothing."
+        elif not priced:
+            message = (f"The studio doesn't know what {model} costs, so it can't estimate this"
+                       + (" or keep to your monthly budget: the director won't be asked while a budget is set."
+                          if budget["limited"] else "."))
+            budget["fits"] = not budget["limited"]
+        elif budget["limited"] and not budget["fits"]:
+            message = (f"This would cost about ${total:.2f}, but only ${budget['remaining_usd']:.2f} of your "
+                       f"${budget['monthly_budget_usd']:.2f} monthly budget is left. The director stops before "
+                       f"a call that would go over it.")
+        else:
+            message = f"About ${total:.2f} for the director" + (
+                f"; ${budget['remaining_usd']:.2f} of your ${budget['monthly_budget_usd']:.2f} monthly budget is left."
+                if budget["limited"] else " (no monthly budget set).")
+        return {"step": step, "provider": "claude" if paid else "offline", "model": model if paid else None,
+                "effort": effort if paid else None, "priced": priced, "auto_review": auto_review,
+                "plan_look": plan_needed and step in ("images", "video"),
+                "calls": lines, "total_calls": sum(x["count"] for x in lines),
+                "input_tokens": total_in, "output_tokens": total_out, "cost_usd": total if paid else 0.0,
+                "rough": True, "budget": budget, "message": message}
 
     # -- copy & export -------------------------------------------------------------
     def ad_copy(self, pid: str) -> dict:

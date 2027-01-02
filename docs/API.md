@@ -75,12 +75,14 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
   "busy": {"action": "concepts", "message": "Developing creative concepts", "started_at": "…"} | null,
   "last_error": {"action": "image_prompts", "message": "…", "at": "…",
                  "image_id": "… (video_prompts of a clip round: the image it was for)",
-                 "round_id": "…", "candidate_id": "… (refine: the image or clip the change was for)"} | null,
+                 "round_id": "…", "candidate_id": "… (refine: the image or clip the change was for)",
+                 "reason": "budget (only when the monthly budget stopped the call before it was sent)"} | null,
   "pending": [PendingItem],         // director work waiting its turn (clip rounds, change requests)
   "clip_rounds": [ClipRound],       // example-clip rounds from approved images, oldest first
   "exploration": Exploration,       // computed on GET: the exploration round on the hero shot
   "activity": [{"at": "…", "text": "Queued 5 images across 5 models."}],   // newest last, max 200
-  "director_usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "calls": 0},
+  "director_usage": {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "calls": 0,
+                     "unpriced_calls": 0},   // calls on a model with no known price: counted, never priced
   "options": {"image_models": null, "video_models": null}
 }
 ```
@@ -148,8 +150,35 @@ the first take (`directed`) follows the director.
 ```jsonc
 {"id": "…", "title": "Hero on a pedestal", "logline": "…", "visual_style": "…",
  "palette": ["warm white", "#0B3D2E"], "mood": "…", "setting": "…", "why_it_works": "…",
- "shots": [{"description": "…", "camera": "slow push-in"}]}
+ "idea": "… (the idea for the images, one or two sentences)",
+ "shots": [{"description": "…", "camera": "slow push-in"}],
+ "look": Look | null,            // the look in force (see below); null until it is planned
+ "look_history": [Look]}         // looks it replaced, oldest first (max 20); may be missing
 ```
+`visual_style`, `palette`, `mood`, `setting` and `idea` always hold the look in force: every director
+prompt (image, review, motion, refine, copy) reads them, and leaves out any that are empty.
+
+### Look (the plan for the images)
+```jsonc
+{"visual_style": "moody 35mm film still, storm light", "palette": ["slate", "lamp amber", "sea green"],
+ "mood": "lonely but hopeful", "setting": "a lighthouse on a rocky island",
+ "idea": "The keeper's small world, then the bottle that opens it.",
+ "stage": "start | theme",       // start: planned from the description before the first images
+                                 // theme: agreed after the first clips (task 04; replaces the start look)
+ "source": "claude | offline | clips | user", "model": "claude-opus-5 | null", "note": "… | null",
+ "at": "…", "version": 1}        // +1 each time a new look replaces it
+```
+**How a video gets its look.** A new video's first concept is the description alone (the screens send
+`concepts/custom` with just a title and logline; `explore` does the same). When its first image round
+starts without prompts, the director plans the look **in the same call** as the image prompts, so the
+plan costs no extra call (`busy.message` "Planning the look and writing image prompts"; `busy.action`
+stays `image_prompts`). Fields the person filled in on the concept are kept; any gap the director leaves
+is filled from the brief (tone, style notes, colours) and a template for the kind of video, so no prompt
+ever has an empty piece. The offline director plans the same way, for free. Concepts from
+`POST …/concepts` already have a full look (`stage: "start"`, their logline as the `idea`), so they are
+not planned again. Later rounds reuse the look. Task 04 can replace it with
+`projects.apply_look(concept, look, stage="theme", source="clips")`, which keeps the old one in
+`look_history`.
 
 ### Shot
 ```jsonc
@@ -257,8 +286,8 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/api/health` | `{comfyui: {ok, url, device, vram_total_gb, vram_free_gb, comfyui_version, mock?, error?}, director: {provider: "claude"\|"offline", model?, effort?, ok, error?}, ffmpeg: bool, sips: bool, mock_mode: bool}` |
-| GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls`. |
-| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-sonnet-5`), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd`, `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
+| GET | `/api/settings` | See below. `anthropic_api_key` is never returned; `anthropic_api_key_set` / `anthropic_api_key_hint` ("…abcd") are. Also `director_spend_usd`, `director_calls` (all time), `director_budget` (Budget, below) and `director_model_priced` (false: the studio has no price for `director_model`, so it can't estimate it or keep to a budget). |
+| PATCH | `/api/settings` | Any of: `comfy_url`, `mock_mode`, `director_provider` (`auto`\|`claude`\|`offline`), `director_model` (e.g. `claude-opus-5`, `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`; see Director cost), `director_effort` (`low`…`max`), `anthropic_api_key`, `default_image_models` [ids], `default_video_models` [ids], `clip_seconds` (1–10, default 3), `variations_per_model` (1–6), `clips_per_image` (1–4, default 2), `concept_count` (1–6), `auto_review` (bool), `free_memory_between_stages` (bool), `monthly_budget_usd` (US dollars per calendar month, 0–100000, default 20; 0 = no limit; 400 otherwise), `comfy_dir` (your ComfyUI folder, "" = find it), `models_dir` (models folder, "" = ComfyUI's own + its extra_model_paths.yaml), `file_overrides` ({"wanted file": "installed file"}), `only_installed_models` (bool, default true). Folders must exist (400 otherwise). |
 | GET | `/api/presets` | `{platforms: [{id, label, aspect_ratio}], tones: [...], video_types: [{id, label}], reference_roles: [...], aspect_ratios: [...], director_efforts: [...]}` |
 | GET | `/api/models?refresh=1` | Model catalogue with install status (see above). |
 | GET | `/api/queue` | `{items: [{project_id, project_name, shot_id, shot_index, candidate_id, kind, model_id, model_name, status, progress, stage, eta_seconds, finishes_in_seconds}], total_eta_seconds, running}` — the first item is the one running. |
@@ -315,13 +344,62 @@ See "Exploration round" above for the flow. The per-shot routes keep working alo
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| POST | `/api/projects/<id>/explore` | *async*. `{models?: [ids], variations?: 1-6}` Images of the idea from several image models (the installed ones by default) on the hero shot. With no concept yet the description becomes a one-shot concept; with several concepts and none chosen → 400 (choose one first). Same as `…/shots/<sid>/images` otherwise. |
+| POST | `/api/projects/<id>/explore` | *async*. `{models?: [ids], variations?: 1-6}` Images of the idea from several image models (the installed ones by default) on the hero shot. With no concept yet the description becomes a one-shot concept, whose look the director plans in the same call as the prompts (see Look); with several concepts and none chosen → 400 (choose one first). Same as `…/shots/<sid>/images` otherwise. |
 | POST | `/api/projects/<id>/candidates/<cid>/approve` | `{approved?: true|false}` (default true; anything else → 400). Approve an image or clip; several can be approved. Must be finished. Approving a clip also makes it the shot's picked clip (`chosen_video_id`, and its image `chosen_image_id`); un-approving the picked clip picks the newest other approved clip, or none. Un-approving a rejected one leaves it rejected. |
 | POST | `/api/projects/<id>/candidates/<cid>/reject` | `{rejected?: true|false}` (default true; `false` undoes it; anything else → 400). Sets `approval: "rejected"`; the file is kept. Queued/running work is cancelled. A rejected image gets no more clips (its finished clips are kept); a rejected clip stops being the picked clip. |
 | POST | `/api/projects/<id>/candidates/<cid>/changes` | *async (queued)*. `{text: "slower, less camera shake"}` Ask for a change in words. Waits in `pending` until the director is free, then works like `regenerate` with `feedback`: a new take with `parent_id`. Not for queued/running work, a rejected one (400: undo the rejection first) or your own photo. |
 | GET | `/api/projects/<id>/clips/plan?image_ids=a,b&models=x,y&clips_per_image=2` | Changes nothing. How many clips a round makes and how long it takes (see the `clips/plan` example above). Default images: approved, finished ones without clips (an image whose clips all failed or were cancelled counts as without). Default models: the project's `options.video_models`, else the installed default video models. |
 | POST | `/api/projects/<id>/clips` | *async (queued)*. `{image_ids?: [ids], models?: [ids], clips_per_image?: 1-4}` → 202 Project with a new `clip_rounds` entry and one `pending` item per image. Defaults as for the plan; 400 if no image needs clips. Images in `image_ids` that are already waiting for the director or have round clips queued/running are skipped (a second click, a second tab or a retry makes no duplicates); if all are skipped, 202 with the project unchanged. An image whose clips are finished may get new ones. Asking again for an image clears its old round failure. The chosen image is not needed or changed. |
 | POST | `/api/projects/<id>/clips/cancel` | Drops clip work still waiting for the director, cancels queued and running clips of the hero shot, marks active rounds `cancelled`, and drops clips a director call already under way would add. Finished clips are kept. |
+
+### Director cost: estimate before starting, and the monthly limit
+Show the estimate before a round or a whole video starts, and the budget next to it (tasks 09 and 10
+put them on screen). Estimates change nothing and send nothing.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/projects/<id>/director/estimate?step=images&models=a,b&variations=1` | Estimate (below). `step`: `images` (the next image round on the hero shot; includes planning the look when there is none yet, and the automatic review), `clips` (a clip round: `image_ids`, `models`, `clips_per_image` as for `clips/plan`; 400 when no image needs clips), `video` (the whole video: every shot's image prompts, reviews and motion prompts, plus the copy when `brief.ad_copy`), `concepts`. Other values → 400. |
+| POST | `/api/director/estimate` | `{step, brief: {...Brief fields}, models?, variations?}` Same, for a video not created yet (nothing is saved). |
+| GET | `/api/director/budget` | Budget (below). |
+
+```jsonc
+// Estimate
+{"step": "images", "provider": "claude | offline", "model": "claude-opus-5 | null", "effort": "high | null",
+ "priced": true,                 // false: no known price for the model (cost_usd is null)
+ "auto_review": true, "plan_look": true,      // this step plans the look first (same call)
+ "calls": [{"action": "plan_image_prompts", "label": "Plan the look + image prompts", "count": 1,
+            "images_per_call": 0, "effort": "high",
+            "basis": "typical | measured",    // measured = average of this model's real calls of that kind
+            "input_tokens": 2300, "output_tokens": 4500, "cost_usd": 0.124}],
+ "total_calls": 2, "input_tokens": 6800, "output_tokens": 6250, "cost_usd": 0.17,   // 0.0 offline; null if unpriced
+ "rough": true,                  // thinking makes output length vary: treat it as "about"
+ "budget": Budget,               // with fits = this estimate fits in what is left
+ "message": "About $0.17 for the director; $19.40 of your $20.00 monthly budget is left."}
+
+// Budget (this calendar month, local time)
+{"month": "2027-01", "monthly_budget_usd": 20.0, "limited": true,   // limited false = budget 0, no limit
+ "spent_usd": 0.6, "in_progress_usd": 0.0,      // calls being sent right now are held at their estimate
+ "remaining_usd": 19.4,                          // null when there is no limit
+ "calls": 12, "unpriced_calls": 0, "fits": true}
+```
+`action` values: `concepts`, `plan_image_prompts`, `image_prompts`, `review`, `video_prompts`, `refine`, `ad_copy`.
+
+**The limit.** Before every paid call the director estimates it (the real prompt, its images, and the
+measured or typical answer length). When this month's spend plus calls already under way plus that
+estimate would pass `monthly_budget_usd`, the call is **not sent**: the step fails with
+`last_error.reason: "budget"` and a plain message, e.g. "Stopped before asking the director: this step
+costs about $0.09, and only $0.05 of your $1.05 monthly budget is left ($1.00 spent this month). Nothing
+was sent or charged. Raise the budget in Settings, switch to the free offline director, or wait until next
+month." With a budget set, a model the studio has no price for is stopped the same way (set the budget
+to 0 to use it without a limit). The month's count starts again on the 1st. What a call really cost is
+counted when it ends, so one call can end a little over the limit; the next one is stopped.
+
+**Prices.** `PRICING` in `studio/director.py`: Anthropic's standard API prices per million tokens,
+checked against the pricing page on 2027-01-02 (Fable 5.2 $8/$40, Fable 5.1 $10/$50, Opus 5.6 and 5.5
+$4/$20, Opus 5 and 4.8–4.5 $5/$25, Sonnet 5.6, 5.5 and 5 $2/$10, Sonnet 4.6 $3/$15, Haiku 5.5
+$0.10/$0.50 up to 100k prompt tokens and $0.50/$2.50 above, Haiku 4.5 $1/$5; cache reads and writes at
+their own rates). A dated snapshot of a listed model (`claude-haiku-4-5-20251001`) uses its price; any
+other model has none and is never priced as another one.
 
 ### Legacy
 `GET/POST /api/jobs`: the original simple request queue (`{output_type, prompt, aspect_ratio, duration_seconds, reference_ids}`), kept for compatibility.

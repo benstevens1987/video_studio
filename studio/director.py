@@ -26,16 +26,109 @@ import base64
 import json
 from typing import Any
 
-from .projects import is_advert, video_type_of
+from .projects import LOOK_FIELDS, is_advert, video_type_of
 
-PRICING = {  # USD per million tokens (input, output)
-    "claude-opus-5": (5.0, 25.0),
-    "claude-opus-5-5": (4.0, 20.0),
-    "claude-sonnet-5": (2.0, 10.0),
-    "claude-haiku-4-5": (1.0, 5.0),
-    "claude-fable-5-1": (10.0, 50.0),
+# USD per million tokens: (input, output, cache-read multiplier of the input price).
+# From Anthropic's pricing page (platform.claude.com/docs/en/about-claude/pricing), checked 2027-01-02.
+# Standard first-party API rates: no Batch discount, fast mode or US-only inference (``inference_geo``).
+# A model that isn't listed has NO price: it is never priced as another model (see ``model_price``).
+PRICING = {
+    "claude-fable-5-2": (8.0, 40.0, 0.025),
+    "claude-fable-5-1": (10.0, 50.0, 0.025),
+    "claude-mythos-5-1": (10.0, 50.0, 0.025),
+    "claude-fable-5": (10.0, 50.0, 0.1),
+    "claude-opus-5-6": (4.0, 20.0, 0.05),
+    "claude-opus-5-5": (4.0, 20.0, 0.05),
+    "claude-opus-5": (5.0, 25.0, 0.1),
+    "claude-opus-4-8": (5.0, 25.0, 0.1),
+    "claude-opus-4-7": (5.0, 25.0, 0.1),
+    "claude-opus-4-6": (5.0, 25.0, 0.1),
+    "claude-opus-4-5": (5.0, 25.0, 0.1),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.05),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.05),
+    "claude-sonnet-5": (2.0, 10.0, 0.1),
+    "claude-sonnet-4-6": (3.0, 15.0, 0.1),
+    "claude-haiku-5-5": (0.10, 0.50, 0.1),   # prompts up to 100,000 tokens; see LONG_PROMPT_PRICING
+    "claude-haiku-4-5": (1.0, 5.0, 0.1),
 }
+# Models whose price goes up for long prompts: {model: (prompt tokens threshold, input, output)}.
+LONG_PROMPT_PRICING = {"claude-haiku-5-5": (100_000, 0.50, 2.50)}
+CACHE_WRITE_MULTIPLIER = 1.25  # 5-minute cache writes
 DEFAULT_MODEL = "claude-opus-5"
+
+
+def _price_key(model: str | None) -> str | None:
+    """The PRICING key for a model id: exact, or a dated snapshot of a listed model
+    ("claude-haiku-4-5-20251001" -> "claude-haiku-4-5"). Anything else -> None (unknown)."""
+    m = str(model or "").strip()
+    if m in PRICING:
+        return m
+    import re
+    base = re.sub(r"-\d{8}$", "", m)
+    return base if base != m and base in PRICING else None
+
+
+def model_price(model: str | None) -> dict | None:
+    """USD per million tokens for ``model``, or None when the studio doesn't know its price."""
+    key = _price_key(model)
+    if not key:
+        return None
+    inp, out, cache = PRICING[key]
+    return {"model": key, "input": inp, "output": out, "cache_read": round(inp * cache, 4),
+            "cache_write": round(inp * CACHE_WRITE_MULTIPLIER, 4)}
+
+
+def call_cost(model: str | None, input_tokens: int = 0, output_tokens: int = 0,
+              cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> float | None:
+    """What one call costs in USD, or None when the model's price is unknown."""
+    price = model_price(model)
+    if not price:
+        return None
+    inp, out, cr, cw = price["input"], price["output"], price["cache_read"], price["cache_write"]
+    long = LONG_PROMPT_PRICING.get(price["model"])
+    if long and input_tokens + cache_read_tokens + cache_write_tokens > long[0]:
+        scale = long[1] / inp
+        inp, out, cr, cw = long[1], long[2], cr * scale, cw * scale
+    return round((input_tokens * inp + output_tokens * out + cache_read_tokens * cr
+                  + cache_write_tokens * cw) / 1e6, 6)
+
+
+# -- estimates ------------------------------------------------------------------------------------
+# Rough token counts for one call of each kind, before it is sent: (text input, output incl.
+# thinking at effort "high"). Images add IMAGE_TOKENS each. Once calls have run, the studio uses
+# the measured averages instead (Settings.director_stats).
+TYPICAL_TOKENS = {
+    "concepts": (2600, 6000),
+    "plan_image_prompts": (2300, 4500),
+    "image_prompts": (2100, 3200),
+    "review": (1600, 2500),
+    "video_prompts": (1900, 2600),
+    "refine": (1300, 1600),
+    "ad_copy": (1600, 2200),
+}
+IMAGE_TOKENS = 1600            # about one ~1.15 megapixel image
+EFFORT_OUTPUT = {"low": 0.4, "medium": 0.7, "high": 1.0, "xhigh": 1.5, "max": 2.5}
+FIXED_EFFORT = {"review": "medium", "refine": "medium", "ad_copy": "medium"}  # set in the calls below
+CHARS_PER_TOKEN = 3.2
+
+
+def estimate_tokens(action: str, effort: str = "high", images: int = 0, text_chars: int | None = None,
+                    measured: dict | None = None) -> tuple[int, int, str]:
+    """(input tokens, output tokens, basis) for one call. ``basis`` is "measured" when an average of
+    real calls of this kind is known (``measured`` = {"calls", "avg_input", "avg_output", ...}),
+    else "typical". ``text_chars``: the real prompt text when it is known (just before sending)."""
+    base_in, base_out = TYPICAL_TOKENS.get(action, (2000, 3000))
+    eff = FIXED_EFFORT.get(action, effort or "high")
+    out = base_out * EFFORT_OUTPUT.get(eff, 1.0)
+    inp = (text_chars / CHARS_PER_TOKEN + len(SYSTEM) / CHARS_PER_TOKEN) if text_chars is not None else base_in
+    inp += images * IMAGE_TOKENS
+    basis = "typical"
+    if measured and measured.get("calls"):
+        out = measured["avg_output"]
+        if text_chars is None:
+            inp = measured.get("avg_text_input", base_in) + images * IMAGE_TOKENS
+        basis = "measured"
+    return int(round(inp)), int(round(out)), basis
 
 STYLE_GUIDES = {
     "sdxl": ("SDXL checkpoint. Write comma-separated descriptive phrases, most important first: subject, "
@@ -157,14 +250,41 @@ def brief_text(brief: dict, references: list[dict] | None = None) -> str:
     return "\n".join(lines)
 
 
+def _clean(v) -> str:
+    return " ".join(str(v or "").split())
+
+
+def _palette(v) -> list[str]:
+    if isinstance(v, str):
+        v = v.split(",")
+    return [_clean(x) for x in (v or []) if _clean(x)]
+
+
+def needs_look(concept: dict | None) -> bool:
+    """True when the concept has no planned look and is missing part of one (e.g. the one-shot
+    concept a new video gets from its description). Concepts from the director are complete."""
+    if not concept or concept.get("look"):
+        return False
+    return any(not (_palette(concept.get(k)) if k == "palette" else _clean(concept.get(k)))
+               for k in ("visual_style", "palette", "mood", "setting"))
+
+
 def _concept_text(concept: dict | None, shot: dict | None) -> str:
+    """The chosen concept and its look for a prompt, leaving out anything that isn't filled in."""
     parts = []
     if concept:
-        parts.append(f"Chosen concept: {concept.get('title')}: {concept.get('logline')}\n"
-                     f"Visual style: {concept.get('visual_style')}\nPalette: {', '.join(concept.get('palette') or [])}\n"
-                     f"Mood: {concept.get('mood')}\nSetting: {concept.get('setting')}")
+        c = concept
+        rows = [("Chosen concept", ": ".join(x for x in (_clean(c.get("title")), _clean(c.get("logline"))) if x)),
+                ("Idea for the images", _clean(c.get("idea"))),
+                ("Visual style", _clean(c.get("visual_style"))),
+                ("Palette", ", ".join(_palette(c.get("palette")))),
+                ("Mood", _clean(c.get("mood"))),
+                ("Setting", _clean(c.get("setting")))]
+        parts += [f"{k}: {v}" for k, v in rows if v]
     if shot:
-        parts.append(f"This shot: {shot.get('description')}\nCamera: {shot.get('camera') or '-'}")
+        if _clean(shot.get("description")):
+            parts.append(f"This shot: {_clean(shot.get('description'))}")
+        parts.append(f"Camera: {_clean(shot.get('camera')) or 'your choice'}")
     return "\n".join(parts)
 
 
@@ -198,9 +318,22 @@ def _review_schema(ids: list[str]) -> dict:
     })
 
 
+LOOK_SCHEMA = _obj({"visual_style": STR, "palette": {"type": "array", "items": STR}, "mood": STR,
+                    "setting": STR, "idea": STR})
+
+
+def _plan_prompts_schema(ids: list[str]) -> dict:
+    """The look first, then the prompts that follow it: one call instead of two."""
+    return _obj({"look": LOOK_SCHEMA, "prompts": _prompts_schema(ids)["properties"]["prompts"]})
+
+
 REFINE_SCHEMA = _obj({"prompt": STR, "negative_prompt": STR, "note": STR})
 COPY_SCHEMA = _obj({"headline": STR, "tagline": STR, "cta": STR, "caption": STR,
                     "hashtags": {"type": "array", "items": STR}, "voiceover": STR, "end_card_color": STR})
+
+
+class BudgetError(DirectorError):
+    """A paid call was stopped before it was sent because it would pass the monthly budget."""
 
 
 class BaseDirector:
@@ -208,9 +341,22 @@ class BaseDirector:
 
     def __init__(self):
         self.last_usage: dict = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+        # Set by the studio: checks each paid call against the monthly budget before it is sent.
+        # ``budget.reserve(estimate_usd, model, action)`` -> hold (raises BudgetError to stop);
+        # ``budget.settle(hold, cost_usd_or_None, usage)`` after the call, sent or not.
+        self.budget = None
+        # Measured averages per call kind: ``stats(model, action, effort)`` -> dict | None.
+        self.stats = None
 
     def info(self) -> dict:
         return {"provider": self.name}
+
+    def plan_and_image_prompts(self, brief, references, concept, shot, models, ref_images):
+        """Plan the look from the description (one short plan), then write the image prompts that
+        follow it. Returns {"look": {visual_style, palette, mood, setting, idea}, "prompts": [...]}."""
+        look = offline_look(brief, concept)
+        res = self.image_prompts(brief, references, {**(concept or {}), **look}, shot, models, ref_images)
+        return {"look": look, "prompts": (res or {}).get("prompts", [])}
 
 
 class ClaudeDirector(BaseDirector):
@@ -229,42 +375,69 @@ class ClaudeDirector(BaseDirector):
         self.effort = effort or "high"
 
     def info(self) -> dict:
-        return {"provider": self.name, "model": self.model, "effort": self.effort}
+        return {"provider": self.name, "model": self.model, "effort": self.effort,
+                "priced": model_price(self.model) is not None}
 
-    def _call(self, content: list, schema: dict, effort: str | None = None, max_tokens: int = 16000) -> dict:
+    def estimate_call(self, action: str, content: list, effort: str | None = None) -> dict:
+        """Tokens and USD for this call, worked out before it is sent (cost None if unpriced)."""
+        eff = FIXED_EFFORT.get(action, effort or self.effort)
+        chars = sum(len(b.get("text", "")) for b in content if b.get("type") == "text")
+        images = sum(b.get("type") == "image" for b in content)
+        measured = self.stats(self.model, action, eff) if self.stats else None
+        inp, out, basis = estimate_tokens(action, eff, images, text_chars=chars, measured=measured)
+        return {"action": action, "input_tokens": inp, "output_tokens": out, "basis": basis,
+                "cost_usd": call_cost(self.model, inp, out)}
+
+    def _call(self, action: str, content: list, schema: dict, effort: str | None = None,
+              max_tokens: int = 16000) -> dict:
         a = self._anthropic
-        kwargs = dict(
-            model=self.model,
-            max_tokens=max_tokens,
-            betas=["server-side-fallback-2026-07-01"],
-            thinking={"type": "adaptive"},
-            system=SYSTEM,
-            messages=[{"role": "user", "content": content}],
-        )
-        # Refusal fallbacks route a declined request to another model server-side.
-        newer = {"fallbacks": "default",
-                 "output_config": {"effort": effort or self.effort,
-                                   "format": {"type": "json_schema", "schema": schema}}}
+        est = self.estimate_call(action, content, effort)
+        hold = self.budget.reserve(est["cost_usd"], self.model, action) if self.budget else None
+        cost, usage = 0.0, None
         try:
+            kwargs = dict(
+                model=self.model,
+                max_tokens=max_tokens,
+                betas=["server-side-fallback-2026-07-01"],
+                thinking={"type": "adaptive"},
+                system=SYSTEM,
+                messages=[{"role": "user", "content": content}],
+            )
+            # Refusal fallbacks route a declined request to another model server-side.
+            newer = {"fallbacks": "default",
+                     "output_config": {"effort": effort or self.effort,
+                                       "format": {"type": "json_schema", "schema": schema}}}
             try:
-                resp = self.client.beta.messages.create(**kwargs, **newer)
-            except TypeError:
-                # Older SDK builds don't know these parameters yet; send them as raw body fields.
-                resp = self.client.beta.messages.create(**kwargs, extra_body=newer)
-        except a.AuthenticationError as e:
-            raise DirectorError("Anthropic API key was rejected. Check it in Settings.") from e
-        except a.RateLimitError as e:
-            raise DirectorError("The director is rate limited right now; try again in a minute.") from e
-        except a.APIStatusError as e:
-            raise DirectorError(f"Director API error ({e.status_code}): {getattr(e, 'message', e)}") from e
-        except a.APIConnectionError as e:
-            raise DirectorError("Couldn't reach the Anthropic API. Check your internet connection.") from e
-        u = resp.usage
-        inp = (u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0) + \
-            (getattr(u, "cache_creation_input_tokens", 0) or 0)
-        price_in, price_out = PRICING.get(self.model, PRICING[DEFAULT_MODEL])
-        self.last_usage = {"input_tokens": inp, "output_tokens": u.output_tokens or 0,
-                           "cost_usd": round(inp / 1e6 * price_in + (u.output_tokens or 0) / 1e6 * price_out, 5)}
+                try:
+                    resp = self.client.beta.messages.create(**kwargs, **newer)
+                except TypeError:
+                    # Older SDK builds don't know these parameters yet; send them as raw body fields.
+                    resp = self.client.beta.messages.create(**kwargs, extra_body=newer)
+            except a.AuthenticationError as e:
+                raise DirectorError("Anthropic API key was rejected. Check it in Settings.") from e
+            except a.RateLimitError as e:
+                raise DirectorError("The director is rate limited right now; try again in a minute.") from e
+            except a.APIStatusError as e:
+                raise DirectorError(f"Director API error ({e.status_code}): {getattr(e, 'message', e)}") from e
+            except a.APIConnectionError as e:
+                raise DirectorError("Couldn't reach the Anthropic API. Check your internet connection.") from e
+            u = resp.usage
+            plain = u.input_tokens or 0
+            cread = getattr(u, "cache_read_input_tokens", 0) or 0
+            cwrite = getattr(u, "cache_creation_input_tokens", 0) or 0
+            out = u.output_tokens or 0
+            # The model that answered: a refusal fallback may have served it.
+            served = getattr(resp, "model", None)
+            served = served if isinstance(served, str) and served else self.model
+            cost = call_cost(served, plain, out, cread, cwrite)
+            usage = {"action": action, "effort": FIXED_EFFORT.get(action, effort or self.effort),
+                     "model": served, "input_tokens": plain + cread + cwrite, "output_tokens": out,
+                     "images": sum(b.get("type") == "image" for b in content),
+                     "cost_usd": cost, "priced": cost is not None}
+            self.last_usage = usage
+        finally:
+            if self.budget:
+                self.budget.settle(hold, cost, usage)
         if resp.stop_reason == "refusal":
             raise DirectorError("The director declined this request. Try rewording the brief.")
         if resp.stop_reason == "max_tokens":
@@ -296,21 +469,41 @@ class ClaudeDirector(BaseDirector):
             f"list of exactly {shots} shots of about {clip_seconds:g} seconds each ({first}). Shot "
             f"descriptions should be visual and specific, and keep characters and places consistent between "
             f"shots; camera is the framing/move. Make the concepts genuinely different from each other.")}]
-        return self._call(content, CONCEPTS_SCHEMA)
+        return self._call("concepts", content, CONCEPTS_SCHEMA)
 
-    def image_prompts(self, brief, references, concept, shot, models, ref_images):
+    def _image_prompts_ask(self, brief, models) -> str:
         guide = "\n".join(f"- {m['id']} ({m['name']}): {STYLE_GUIDES.get(m.get('prompt_style'), STYLE_GUIDES['natural'])}"
                           for m in models)
+        return (f"Write one text-to-image prompt per model for this shot, each tailored to its model:\n{guide}\n\n"
+                f"All prompts must depict the same shot and idea so the models can be compared fairly. "
+                + (f"Leave natural negative space for ad copy where it suits the platform's aspect ratio "
+                   f"({brief.get('aspect_ratio', '16:9')})." if is_advert(brief) else
+                   f"Frame it for the {brief.get('aspect_ratio', '16:9')} aspect ratio as a still from "
+                   f"{a_kind(brief)}; keep characters, wardrobe and places consistent with the concept. "
+                   f"No text, logos or products unless the description asks for them."))
+
+    def image_prompts(self, brief, references, concept, shot, models, ref_images):
         content = self._images(ref_images) + [{"type": "text", "text": (
             f"Client brief:\n{brief_text(brief, references)}\n\n{_concept_text(concept, shot)}\n\n"
-            f"Write one text-to-image prompt per model for this shot, each tailored to its model:\n{guide}\n\n"
-            f"All prompts must depict the same shot and idea so the models can be compared fairly. "
-            + (f"Leave natural negative space for ad copy where it suits the platform's aspect ratio "
-               f"({brief.get('aspect_ratio', '16:9')})." if is_advert(brief) else
-               f"Frame it for the {brief.get('aspect_ratio', '16:9')} aspect ratio as a still from "
-               f"{a_kind(brief)}; keep characters, wardrobe and places consistent with the concept. "
-               f"No text, logos or products unless the description asks for them."))}]
-        return self._call(content, _prompts_schema([m["id"] for m in models]))
+            + self._image_prompts_ask(brief, models))}]
+        return self._call("image_prompts", content, _prompts_schema([m["id"] for m in models]))
+
+    def plan_and_image_prompts(self, brief, references, concept, shot, models, ref_images):
+        """One call: a short plan of the look from the description, then prompts that follow it."""
+        c = concept or {}
+        kept = [f"{k.replace('_', ' ')}: {', '.join(_palette(c[k])) if k == 'palette' else _clean(c[k])}"
+                for k in LOOK_FIELDS if (_palette(c.get(k)) if k == "palette" else _clean(c.get(k)))]
+        plan = (f"First plan the look of this {_noun(brief)} from the description, briefly, in 'look': "
+                f"visual_style (one line: medium, lighting, lens, texture), palette (3-5 colours, names or hex), "
+                f"mood (a few words), setting (where it happens, one line) and idea (one or two sentences: "
+                f"what the images show and why). It is a starting point for the first images; it may change "
+                f"after the first clips. Follow the description, tone, style notes and references"
+                + ("" if not kept else "; keep what the person already chose (" + "; ".join(kept) + ")")
+                + ". Then write the prompts so every one follows that look.\n\n")
+        content = self._images(ref_images) + [{"type": "text", "text": (
+            f"Client brief:\n{brief_text(brief, references)}\n\n{_concept_text(concept, shot)}\n\n"
+            + plan + self._image_prompts_ask(brief, models))}]
+        return self._call("plan_image_prompts", content, _plan_prompts_schema([m["id"] for m in models]))
 
     def review(self, brief, references, concept, shot, items, kind="image"):
         blocks = []
@@ -325,7 +518,7 @@ class ClaudeDirector(BaseDirector):
             f"best one (pick_id) and give a one-paragraph summary. Be concrete and honest about flaws "
             f"(warped hands, garbled text, plastic skin"
             f"{', wrong product details' if is_advert(brief) else ', inconsistent characters'}).")})
-        return self._call(blocks, _review_schema([i[0] for i in items]), effort="medium")
+        return self._call("review", blocks, _review_schema([i[0] for i in items]), effort="medium")
 
     def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0):
         guide = "\n".join(f"- {m['id']} ({m['name']}): {SVD_GUIDE if m.get('prompt_style') == 'none' else VIDEO_GUIDE}"
@@ -336,18 +529,20 @@ class ClaudeDirector(BaseDirector):
                 f"Write an image-to-video prompt per model to animate the start frame into a "
                 f"~{clip_seconds:g} second shot of the {_noun(brief)}. Follow any 'motion' reference notes in the brief.\n{guide}\n"
                 f"For models that use text, set motion_intensity to your best guess as well.")}]
-        return self._call(content, _prompts_schema([m["id"] for m in models], with_motion=True))
+        return self._call("video_prompts", content, _prompts_schema([m["id"] for m in models], with_motion=True))
 
-    def refine(self, brief, model, kind, prompt, negative, feedback, image=None):
+    def refine(self, brief, model, kind, prompt, negative, feedback, image=None, concept=None):
         guide = (SVD_GUIDE if model.get("prompt_style") == "none" else VIDEO_GUIDE) if kind == "video" else \
             STYLE_GUIDES.get(model.get("prompt_style"), STYLE_GUIDES["natural"])
         content = (self._images([("The current result:", image[0], image[1])]) if image else []) + [
             {"type": "text", "text": (
-                f"Brief:\n{brief_text(brief)}\n\nModel: {model['name']}. {guide}\n\nCurrent prompt:\n"
+                f"Brief:\n{brief_text(brief)}\n\n"
+                + (f"{_concept_text(concept, None)}\n\n" if concept else "")
+                + f"Model: {model['name']}. {guide}\n\nCurrent prompt:\n"
                 f"{prompt}\nCurrent negative prompt:\n{negative or '-'}\n\nThe person's feedback: {feedback}\n\n"
                 f"Rewrite the prompt (and negative prompt) to address the feedback while keeping what works. "
                 f"In 'note', say in one sentence what you changed.")}]
-        return self._call(content, REFINE_SCHEMA, effort="medium")
+        return self._call("refine", content, REFINE_SCHEMA, effort="medium")
 
     def ad_copy(self, brief, references, concept):
         secs = (brief or {}).get("duration_seconds") or 15
@@ -365,7 +560,7 @@ class ClaudeDirector(BaseDirector):
                    f"would not suit it, e.g. a music video), and an end_card_color hex that suits the palette.")
         content = [{"type": "text", "text": (
             f"Brief:\n{brief_text(brief, references)}\n\n{_concept_text(concept, None)}\n\n{ask}")}]
-        return self._call(content, COPY_SCHEMA, effort="medium")
+        return self._call("ad_copy", content, COPY_SCHEMA, effort="medium")
 
 
 # -- offline templates ------------------------------------------------------
@@ -428,6 +623,75 @@ def _subject(brief: dict) -> str:
     first = text.split(". ")[0]
     words = first.split()
     return " ".join(words[:14]) if words else (brief or {}).get("product") or ""
+
+
+# A starting look per kind of video for the offline director: (visual style, palette, mood, setting, idea).
+# {s} is the subject from the description; {a_noun} is e.g. "a short film".
+KIND_LOOKS = {
+    "advert": ("high-end commercial product photography, clean composition, soft directional light, crisp focus",
+               ["warm white", "charcoal", "a bright accent colour"], "confident and premium",
+               "a minimal studio set with a soft gradient backdrop",
+               "{s} as the hero of every frame, beautifully lit, with room for the headline."),
+    "short_film": ("naturalistic cinematic film still, motivated window light, shallow depth of field, 35mm film grain",
+                   ["warm amber", "soft grey", "muted teal"], "tender and quiet",
+                   "the real, lived-in places of {s}",
+                   "{s}, told up close as {a_noun}: the same characters and places from shot to shot."),
+    "music_video": ("bold stylised music-video imagery, strong coloured light, high contrast, dynamic framing",
+                    ["electric blue", "magenta", "deep black"], "energetic and dreamlike",
+                    "a striking stage-like space built around {s}",
+                    "{s} as recurring visual motifs that cut well on the beat."),
+    "explainer": ("clean, simple and well-lit imagery, uncluttered backgrounds, clear focus on one thing at a time",
+                  ["bright white", "friendly blue", "warm yellow"], "clear and friendly",
+                  "a tidy, bright space that suits {s}",
+                  "{s}, shown one clear step at a time."),
+    "documentary": ("observational documentary photography, natural light, real textures, handheld feel",
+                    ["earthy brown", "natural green", "soft daylight grey"], "honest and reflective",
+                    "the real places where {s} happens",
+                    "Authentic moments of {s}: real people, places and details."),
+    "social": ("vivid, punchy social-media imagery, saturated colour, close framing, crisp light",
+               ["hot coral", "sunny yellow", "bright turquoise"], "playful and punchy",
+               "a bright, eye-catching setting for {s}",
+               "{s} in scroll-stopping, close-up moments."),
+    "other": ("cinematic imagery, considered composition, soft natural light, rich detail",
+              ["warm gold", "deep blue", "soft cream"], "calm and cinematic",
+              "a fitting, atmospheric place for {s}",
+              "{s}, shown clearly and beautifully from opening to ending."),
+}
+
+
+def offline_look(brief: dict, concept: dict | None = None) -> dict:
+    """A short plan of the look from the brief alone (free, no API). What the person already
+    chose (on the concept, or tone / style notes / colours in the brief) wins; nothing is left empty."""
+    b = brief or {}
+    c = concept or {}
+    kind = "advert" if is_advert(b) else video_kind(b)
+    style, palette, mood, setting, idea = KIND_LOOKS.get(kind, KIND_LOOKS["other"])
+    subj = (b.get("product") if kind == "advert" else None) or _subject(b) or \
+        ("the product" if kind == "advert" else "the idea")
+    fmt = dict(s=subj, a_noun=a_kind(b))
+    look = {
+        "visual_style": ", ".join(x for x in (style, _clean(b.get("style_notes"))) if x),
+        "palette": _palette((b.get("brand") or {}).get("colors")) or list(palette),
+        "mood": _clean(b.get("tone")) or mood,
+        "setting": setting.format(**fmt),
+        "idea": (lambda t: t[:1].upper() + t[1:])(idea.format(**fmt)),
+    }
+    for k in LOOK_FIELDS:  # keep what the person wrote on the concept
+        v = _palette(c.get(k)) if k == "palette" else _clean(c.get(k))
+        if v:
+            look[k] = v
+    return look
+
+
+def fill_look(look: dict | None, brief: dict, concept: dict | None = None) -> dict:
+    """The director's look with any gap filled, so no prompt ever gets an empty piece."""
+    base = offline_look(brief, concept)
+    out = {}
+    for k in LOOK_FIELDS:
+        v = (look or {}).get(k)
+        v = _palette(v) if k == "palette" else _clean(v)
+        out[k] = v or base[k]
+    return out
 
 
 def _spread(descs: list[str], cams: list[str], n: int) -> list[dict]:
@@ -504,27 +768,28 @@ class OfflineDirector(BaseDirector):
 
     def image_prompts(self, brief, references, concept, shot, models, ref_images):
         ad = is_advert(brief)
-        desc = (shot or {}).get("description") or brief.get("product") or _subject(brief) or "the subject"
-        c = concept or {}
-        look = "professional advertising photography" if ad else f"cinematic still from {a_kind(brief)}"
-        palette = ", ".join(c.get("palette") or [])
-        avoid = brief.get("avoid") or ""
+        # Whatever the concept leaves out comes from the offline look, so no piece is ever empty.
+        look = fill_look(concept, brief, concept)
+        desc = _clean((shot or {}).get("description")) or _clean(brief.get("product")) or _subject(brief) or "the subject"
+        kind_look = "professional advertising photography" if ad else f"cinematic still from {a_kind(brief)}"
+        palette = ", ".join(look["palette"])
+        avoid = _clean(brief.get("avoid"))
         prompts = []
         for m in models:
             if m.get("prompt_style") == "sdxl":
-                prompt = (f"{desc}, {c.get('setting', '')}, {c.get('visual_style', '')}, {palette} colour palette, "
-                          f"{c.get('mood', '')} mood, {look}, "
-                          + ("85mm lens, softbox lighting" if ad else "35mm lens, motivated natural lighting")
-                          + ", sharp focus, high detail")
+                parts = [desc, look["setting"], look["visual_style"], f"{palette} colour palette", f"{look['mood']} mood",
+                         kind_look, "85mm lens, softbox lighting" if ad else "35mm lens, motivated natural lighting",
+                         "sharp focus, high detail"]
+                prompt = ", ".join(x.strip(" ,.") for x in parts if x and x.strip(" ,."))
                 neg = ", ".join(x for x in ["text, watermark, logo, blurry, lowres, deformed, extra fingers, "
                                             "oversaturated, cluttered background", avoid] if x)
             else:
-                prompt = (f"A {look}: {desc}. The setting is {c.get('setting', 'a clean set' if ad else 'a fitting location')}, "
-                          f"styled as {c.get('visual_style', 'premium commercial photography' if ad else 'cinematic film')} "
-                          f"with a {palette or 'harmonious'} palette and a {c.get('mood', 'confident')} mood. "
+                prompt = (f"A {kind_look}: {desc.rstrip('.')}. The setting is {look['setting'].rstrip('.')}, "
+                          f"styled as {look['visual_style'].rstrip('.')}, with a {palette} palette and a "
+                          f"{look['mood'].rstrip('.')} mood. "
                           + ("Shot on an 85mm lens with soft, directional light, crisp focus on the product, no text."
                              if ad else "Shot on a 35mm lens with motivated, atmospheric light, no text.")
-                          + (f" Avoid {avoid}." if avoid else ""))
+                          + (f" Avoid {avoid.rstrip('.')}." if avoid else ""))
                 neg = ""
             prompts.append({"model_id": m["id"], "prompt": " ".join(prompt.split()), "negative_prompt": neg})
         return {"prompts": prompts}
@@ -539,6 +804,9 @@ class OfflineDirector(BaseDirector):
         ad = is_advert(brief)
         subj = (brief.get("product") or "the product") if ad else (_subject(brief) or "the subject")
         look = "high-end commercial look" if ad else f"cinematic {kind_label(brief)} look"
+        mood = _clean((concept or {}).get("mood"))
+        if mood:
+            look = f"{mood} mood, {look}"
         prompts = []
         for m in models:
             if m.get("prompt_style") == "none":
@@ -552,7 +820,7 @@ class OfflineDirector(BaseDirector):
                     "motion_intensity": "medium"})
         return {"prompts": prompts}
 
-    def refine(self, brief, model, kind, prompt, negative, feedback, image=None):
+    def refine(self, brief, model, kind, prompt, negative, feedback, image=None, concept=None):
         joiner = ", " if model.get("prompt_style") == "sdxl" else ". "
         return {"prompt": f"{prompt}{joiner}{feedback.strip()}", "negative_prompt": negative or "",
                 "note": "Appended your feedback to the prompt (offline director)."}

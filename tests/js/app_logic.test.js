@@ -305,3 +305,37 @@ test("08b-4: errors are shown in plain words", () => {
   assert.ok(long.length <= 200 && long.startsWith("ComfyUI stopped: "), long);
   assert.equal(L.plainError("FLUX.1 schnell isn't installed."), "FLUX.1 schnell isn't installed.", "plain messages stay as they are");
 });
+
+// 03b ---------------------------------------------------------------------------------------------
+test("03b: a failed image's clip error never comes back as the general notice", () => {
+  const err = { action: "video_prompts", message: "Director API error (500)", at: "t1", image_id: "a", round_id: "r1" };
+  const round = (failed) => ({ id: "r1", status: "failed", image_ids: ["a"], failed_images: failed });
+  // Dismiss hides the round's notice; the failure is still on the round (the filtered list is empty).
+  const dismissed = project({ images: [img("a")] }, {
+    last_error: err, exploration: { clip_rounds: [round([{ image_id: "a", message: "x", at: "t1" }])] } });
+  assert.equal(L.errorOnClipRound(dismissed), true);
+  // A cancelled round still counts: every failure on every round, not only the ones shown.
+  const cancelled = project({ images: [img("a")] }, {
+    last_error: err, exploration: { clip_rounds: [{ ...round([{ image_id: "a", message: "x", at: "t1" }]), status: "cancelled" }] } });
+  assert.equal(L.errorOnClipRound(cancelled), true);
+  // "Try again" while the director is busy: the server cleared the round's failure and queued the image.
+  const retried = project({ images: [img("a")] }, {
+    last_error: err, exploration: { clip_rounds: [round([])] },
+    pending: [{ id: "q1", t: "clips", image_id: "a", round_id: "r2", running: false }] });
+  assert.equal(L.errorOnClipRound(retried), true);
+  // ... or the retry is still waiting on this page (not sent yet).
+  assert.equal(L.errorOnClipRound(project({ images: [img("a")] }, { last_error: err }), ["a"]), true);
+  // Other director errors still get the general notice.
+  assert.equal(L.errorOnClipRound(project({}, { last_error: { action: "refine", message: "x", at: "t", candidate_id: "c" } })), false);
+  assert.equal(L.errorOnClipRound(project({ images: [img("a")] }, { last_error: err })), false, "nothing else shows it");
+  assert.equal(L.errorOnClipRound(project()), false);
+});
+
+test("03b: the planned look is shown in one line, without empty pieces", () => {
+  const look = { visual_style: "soft window light, 35mm grain.", palette: ["warm amber", "", "muted teal"], mood: "tender",
+    setting: "", idea: "x", look: { stage: "start", source: "claude" } };
+  const p = project({}, { concepts: [{ id: "k1", title: "Shoe", ...look }] });
+  assert.equal(L.lookSummary(p), "soft window light, 35mm grain · tender · palette: warm amber, muted teal");
+  assert.equal(L.lookSummary(project()), null, "no planned look yet");
+  assert.equal(L.lookSummary(project({}, { concept_id: null })), null);
+});
