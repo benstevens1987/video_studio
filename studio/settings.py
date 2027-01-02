@@ -28,6 +28,7 @@ DEFAULTS = {
     "clip_seconds": 3.0,
     "variations_per_model": 1,
     "clips_per_image": 2,               # example clips per approved image (spread across the video models)
+    "shot_denoise": 0.7,                # whole-video build: how much of the approved image each new shot redraws (1.0 = text only)
     "concept_count": 3,
     "auto_review": True,                # director reviews each finished image round
     "free_memory_between_stages": True,  # unload image models before video models (unified memory)
@@ -118,6 +119,13 @@ class Settings:
                     raise SettingsError("clips_per_image must be between 1 and 4.") from None
                 if isinstance(patch[k], bool) or not 1 <= v <= 4:
                     raise SettingsError("clips_per_image must be between 1 and 4.")
+            if k == "shot_denoise":
+                try:
+                    v = round(float(v), 2)
+                except (TypeError, ValueError):
+                    raise SettingsError("shot_denoise must be a number from 0.3 to 1.0.") from None
+                if isinstance(patch[k], bool) or not 0.3 <= v <= 1.0:
+                    raise SettingsError("shot_denoise must be a number from 0.3 to 1.0.")
             if k in ("variations_per_model", "concept_count"):
                 v = int(v)
                 if not 1 <= v <= 6:

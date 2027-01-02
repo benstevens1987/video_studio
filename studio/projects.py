@@ -594,6 +594,7 @@ class ProjectStore:
                 "product": p["brief"].get("product"), "video_type": video_type_of(p["brief"]),
                 "thumbnail_url": thumb, "shots": len(p.get("shots", [])),
                 "busy": bool(p.get("busy")), "failed": project_failure(p), "theme_status": theme_status(p),
+                "build_status": (p.get("build") or {}).get("status"),
                 "director_cost_usd": p["director_usage"]["cost_usd"]}
 
     def get(self, pid: str) -> dict | None:
@@ -619,6 +620,12 @@ class ProjectStore:
         v["exploration"] = exploration_view(p)
         v["theme"] = theme_view(p)
         v["theme_required"] = bool(p.get("theme_required", True))
+        if p.get("build"):
+            from .build import build_state   # build imports this module
+            b = {k: copy.deepcopy(val) for k, val in p["build"].items() if k != "shots"}
+            v["build"] = {**b, **build_state(p)}
+        else:
+            v["build"] = None
         return v
 
     # -- mutations ---------------------------------------------------------

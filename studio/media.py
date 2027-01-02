@@ -196,9 +196,14 @@ def _esc(text: str) -> str:
 
 
 def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_card: dict | None = None,
-              music: Path | None = None, fps: int = 24) -> Path:
+              music: Path | None = None, fps: int = 24, shot_seconds: float | None = None) -> Path:
     """Concatenate ``clips`` (scaled/padded to one size) and optionally append a
-    2.5 s end card with headline + call to action. Requires ffmpeg."""
+    2.5 s end card with headline + call to action. Requires ffmpeg.
+
+    ``shot_seconds``: make every clip exactly this long (a short clip holds its last frame, a long
+    one is trimmed), so the video comes out at the planned length.
+    ``music``: laid under the whole video. The video sets the length: music that is shorter is
+    followed by silence (it never cuts the video short), music that is longer is cut at the end."""
     ff = which("ffmpeg")
     if not ff:
         raise RuntimeError("ffmpeg is not installed (brew install ffmpeg).")
@@ -206,6 +211,9 @@ def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_ca
     inputs, filters, labels = [], [], []
     norm = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format=yuv420p,setsar=1")
+    if shot_seconds:
+        sec = f"{float(shot_seconds):.3f}"
+        norm += f",tpad=stop_mode=clone:stop_duration={sec},trim=duration={sec},setpts=PTS-STARTPTS"
     for i, clip in enumerate(clips):
         inputs += ["-i", str(clip)]
         filters.append(f"[{i}:v]{norm}[v{i}]")
@@ -230,10 +238,26 @@ def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_ca
     maps = ["-map", "[outv]"]
     if music and music.exists():
         cmd += ["-i", str(music)]
-        maps += ["-map", f"{len(labels)}:a", "-shortest"]
+        # apad: silence after the music ends, so the audio is never the shorter stream and
+        # -shortest ends the file with the video (it used to end it with the music).
+        filters.append(f"[{len(labels)}:a]apad[outa]")
+        maps += ["-map", "[outa]", "-c:a", "aac", "-shortest"]
     cmd += ["-filter_complex", ";".join(filters), *maps, "-c:v", "libx264", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", str(out_path)]
     r = subprocess.run(cmd, capture_output=True, timeout=600)
     if r.returncode != 0:
         raise RuntimeError("ffmpeg failed: " + r.stderr.decode(errors="replace")[-800:])
     return out_path
+
+
+def duration_seconds(path: Path) -> float | None:
+    """Length of a media file in seconds (ffprobe), or None when it can't be read."""
+    probe = which("ffprobe")
+    if not probe:
+        return None
+    try:
+        r = subprocess.run([probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                           capture_output=True, timeout=60)
+        return round(float(r.stdout.decode().strip()), 2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None

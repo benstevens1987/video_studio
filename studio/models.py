@@ -6,8 +6,12 @@ around a MacBook Pro M1 Max, 32-64 GB unified memory, PyTorch MPS backend):
 * No fp8 weights. MPS can't run float8, so every file is fp16/bf16 or GGUF.
 * Big models (FLUX, Wan 14B) use GGUF quantisations via the ComfyUI-GGUF
   custom node, which keeps them inside unified memory.
-* ``est_seconds`` are rough M1 Max timings at the default settings, used for
-  ETAs in the UI. They are refined from real runs (see ``pipeline.py``).
+* ``est_seconds`` are M1 Max timings at the default settings, used for ETAs
+  in the UI until the studio has measured its own runs (``Settings.record_time``;
+  measured times always win). Measured on a real run, one job at a time:
+  Juggernaut XL 119 s for a 1344x768 image, LTX-Video 2B 384 s for a 3 s
+  768x448 clip. The other models are scaled from those (about 1.6x the old
+  guesses for images, 2x or more for video) and are still rough.
 
 Extra models can be added without code by writing ``<data_dir>/models.json``
 (a list of entries in the same shape as below; an entry with an existing
@@ -44,7 +48,7 @@ IMAGE_MODELS = [
         "strengths": ["photorealism", "skin and materials", "studio lighting"],
         "prompt_style": "sdxl",
         "default": True,
-        "est_seconds": 75,
+        "est_seconds": 120,
         "memory_gb": 9,
         "license": "CreativeML Open RAIL++-M (commercial use allowed)",
         "params": {"steps": 30, "cfg": 4.5, "sampler": "dpmpp_2m_sde", "scheduler": "karras"},
@@ -59,7 +63,7 @@ IMAGE_MODELS = [
         "strengths": ["people", "natural light", "cinematic colour"],
         "prompt_style": "sdxl",
         "default": True,
-        "est_seconds": 75,
+        "est_seconds": 120,
         "memory_gb": 9,
         "license": "CreativeML Open RAIL++-M (commercial use allowed)",
         "params": {"steps": 30, "cfg": 5.0, "sampler": "dpmpp_2m", "scheduler": "karras"},
@@ -74,7 +78,7 @@ IMAGE_MODELS = [
         "strengths": ["speed", "stylised looks", "bold colour"],
         "prompt_style": "sdxl",
         "default": True,
-        "est_seconds": 25,
+        "est_seconds": 40,
         "memory_gb": 9,
         "license": "CreativeML Open RAIL++-M (commercial use allowed)",
         "params": {"steps": 6, "cfg": 2.0, "sampler": "dpmpp_sde", "scheduler": "karras"},
@@ -89,7 +93,7 @@ IMAGE_MODELS = [
         "strengths": ["prompt adherence", "typography", "clean compositions"],
         "prompt_style": "natural",
         "default": True,
-        "est_seconds": 110,
+        "est_seconds": 180,
         "memory_gb": 24,
         "license": "Apache 2.0",
         "params": {"steps": 4, "cfg": 1.0, "guidance": None, "sampler": "euler", "scheduler": "simple"},
@@ -106,7 +110,7 @@ IMAGE_MODELS = [
         "strengths": ["fine detail", "lighting", "premium look"],
         "prompt_style": "natural",
         "default": True,
-        "est_seconds": 420,
+        "est_seconds": 680,
         "memory_gb": 24,
         "license": "FLUX.1 [dev] Non-Commercial License: check terms before commercial use",
         "params": {"steps": 20, "cfg": 1.0, "guidance": 3.5, "sampler": "euler", "scheduler": "simple"},
@@ -126,7 +130,7 @@ VIDEO_MODELS = [
         "strengths": ["speed", "camera moves", "smooth motion"],
         "prompt_style": "natural",
         "default": True,
-        "est_seconds": 90,
+        "est_seconds": 390,
         "memory_gb": 16,
         "license": "LTX-Video Open Weights License",
         "fps": 24, "frame_step": 8,
@@ -143,7 +147,7 @@ VIDEO_MODELS = [
         "strengths": ["detail", "prompt-driven motion"],
         "prompt_style": "natural",
         "default": True,
-        "est_seconds": 300,
+        "est_seconds": 1200,
         "memory_gb": 16,
         "license": "LTX-Video Open Weights License",
         "fps": 24, "frame_step": 8,
@@ -160,7 +164,7 @@ VIDEO_MODELS = [
         "strengths": ["realistic motion", "people", "physics"],
         "prompt_style": "natural",
         "default": True,
-        "est_seconds": 720,
+        "est_seconds": 1500,
         "memory_gb": 26,
         "license": "Apache 2.0",
         "fps": 24, "frame_step": 4,
@@ -179,7 +183,7 @@ VIDEO_MODELS = [
         "strengths": ["keeps the image faithful", "subtle parallax"],
         "prompt_style": "none",
         "default": True,
-        "est_seconds": 240,
+        "est_seconds": 500,
         "memory_gb": 14,
         "license": "Stability AI Community License (free under $1M revenue)",
         "fps": 8, "frame_step": 1,
@@ -196,7 +200,7 @@ VIDEO_MODELS = [
         "strengths": ["cinematic motion", "complex scenes"],
         "prompt_style": "natural",
         "default": False,
-        "est_seconds": 1800,
+        "est_seconds": 3600,
         "memory_gb": 30,
         "license": "Apache 2.0",
         "fps": 16, "frame_step": 4,

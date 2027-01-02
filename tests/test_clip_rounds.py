@@ -223,7 +223,7 @@ class ClipRoundTests(unittest.TestCase):
         self.assertEqual(plan["clip_count"], 4)
         self.assertEqual({m["id"]: m["clips"] for m in plan["models"]}, {"ltxv_2b_distilled": 2, "svd_xt": 2})
         self.assertEqual([x["image_id"] for x in plan["slots"]], [imgs[0], imgs[0], imgs[1], imgs[1]])
-        self.assertEqual(plan["estimate_seconds"], 2 * 90 + 2 * 240)  # est_seconds of each model
+        self.assertEqual(plan["estimate_seconds"], 2 * 390 + 2 * 500)  # est_seconds of each model
         plan = s.clip_plan(pid, {"models": VIDEO_MODELS, "clips_per_image": 3})
         self.assertEqual(plan["clip_count"], 6)
         self.assertEqual([x["take"] for x in plan["slots"]], [0, 1, 2, 0, 1, 2])
