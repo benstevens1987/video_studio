@@ -6,8 +6,11 @@
     python3 scripts/download_models.py --preset recommended      # every default model (~110 GB)
     python3 scripts/download_models.py --models flux_schnell wan22_ti2v_5b
     python3 scripts/download_models.py --preset all --dry-run
+    python3 scripts/download_models.py --models z_image_turbo flux2_klein_4b --yes   # no question
 
-Nothing is downloaded unless you name models or a preset. Files go to your
+Nothing is downloaded unless you name models or a preset, and it asks first: it lists each file
+with its size and the total, checks the free disk space, then waits for "y" (``--yes`` skips the
+question). Files go to your
 existing ComfyUI's models folder (found automatically, or ``--models-dir``);
 files you already have, even under another name, are skipped, and so are
 files already in the folder that ComfyUI hasn't loaded yet (restart ComfyUI). Downloads
@@ -92,7 +95,8 @@ def main() -> None:
     ap.add_argument("--models", nargs="*", default=[], help="model ids (see --list)")
     ap.add_argument("--preset", choices=sorted(PRESETS))
     ap.add_argument("--list", action="store_true", help="show installed/missing models (same as models_status.py)")
-    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="show what would be downloaded, then stop")
+    ap.add_argument("--yes", "-y", action="store_true", help="don't ask before downloading")
     args = ap.parse_args()
 
     from models_status import open_studio, report  # same folder
@@ -123,28 +127,73 @@ def main() -> None:
 
     files = reg.all_files(set(ids))
     todo, waiting = plan_downloads(studio, ids, models_dir)
-    need_gb = sum(f.get("size_gb", 0) for f in todo)
     print(f"ComfyUI models folder: {models_dir}")
-    print(f"{len(files)} files needed, {len(todo)} to download (~{need_gb:.1f} GB).")
     if waiting:
         print("Already on disk, but ComfyUI hasn't loaded them yet (not downloaded again):")
         for f, where in waiting:
             print(f"- {f['folder']}/{f['name']}  (you have {where})")
         print("  Restart ComfyUI so it sees them.")
     free_gb = shutil.disk_usage(models_dir).free / 1e9
-    if need_gb > free_gb - 10:
-        raise SystemExit(f"Not enough disk space: need ~{need_gb:.0f} GB, {free_gb:.0f} GB free.")
-    for f in todo:
-        print(f"- {f['folder']}/{f['name']} (~{f.get('size_gb', '?')} GB)")
+    print(plan_text(files, todo, free_gb))
+    if not todo:
+        print("Nothing to download." + (" Restart ComfyUI so it picks up the files above." if waiting else ""))
+        return
+    problem = space_problem(todo, free_gb)
+    if problem:
+        raise SystemExit(problem)
     if args.dry_run:
+        print("Dry run: nothing was downloaded.")
+        return
+    if not args.yes and not confirm(f"Download {len(todo)} file{'s' if len(todo) != 1 else ''} "
+                                    f"({total_gb(todo):.1f} GB)? [y/N] "):
+        print("Nothing was downloaded.")
         return
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     for f in todo:
         download(f["url"], models_dir / f["folder"] / f["name"], token)
-    if todo or waiting:
-        print("Done. Restart ComfyUI so it picks up the new files (then press 'Refresh' in the studio's Models page).")
-    else:
-        print("Nothing to download.")
+    print("Done. Restart ComfyUI so it picks up the new files (then press 'Refresh' in the studio's Models page).")
+
+
+SPARE_GB = 10   # left free after the downloads
+
+
+def total_gb(files: list[dict]) -> float:
+    """The download size of ``files`` (each file once, even if several models use it)."""
+    seen, total = set(), 0.0
+    for f in files:
+        key = (f["folder"], f["name"])
+        if key not in seen:
+            seen.add(key)
+            total += float(f.get("size_gb") or 0)
+    return round(total, 2)
+
+
+def plan_text(files: list[dict], todo: list[dict], free_gb: float | None = None) -> str:
+    """What will be downloaded: each file with its size and whether it is gated, then the total and the
+    free disk space. Files several models share are listed (and counted) once."""
+    lines = [f"{len(files)} file{'s' if len(files) != 1 else ''} needed, {len(todo)} to download:"]
+    for f in todo:
+        gated = "  [gated: accept the licence on Hugging Face and set HF_TOKEN]" if f.get("gated") else ""
+        lines.append(f"  - {f['folder']}/{f['name']}  {float(f.get('size_gb') or 0):.2f} GB{gated}")
+    lines.append(f"Total: {total_gb(todo):.1f} GB to download"
+                 + (f"; {free_gb:.0f} GB free on that disk." if free_gb is not None else "."))
+    return "\n".join(lines)
+
+
+def space_problem(todo: list[dict], free_gb: float) -> str:
+    """A plain message when the downloads wouldn't fit (leaving SPARE_GB free), else ""."""
+    need = total_gb(todo)
+    if need > free_gb - SPARE_GB:
+        return (f"Not enough disk space: the downloads need about {need:.0f} GB and {free_gb:.0f} GB is free "
+                f"(the studio leaves {SPARE_GB} GB spare). Nothing was downloaded.")
+    return ""
+
+
+def confirm(question: str, ask=input) -> bool:
+    try:
+        return ask(question).strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
 
 
 def plan_downloads(studio, ids, models_dir: Path) -> tuple[list[dict], list[tuple[dict, str]]]:
