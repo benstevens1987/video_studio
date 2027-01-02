@@ -471,3 +471,106 @@ main { max-width: 1440px; margin: 0 auto; padding: 32px 32px 48px; outline: none
 }
 
 .card .note, .cand .note { white-space: pre-line; }
+
+/* 06b · Connect your AI (design: ChatGPT, on the task 07 look). A centred dialog on laptops, full screen on a phone.
+   The panel (.ai-panel) doesn't depend on the dialog, so the Settings screen (task 10) can show it in place. */
+.ai-btn { min-height: 38px; padding: 6px 12px; font-size: 14px; gap: 8px; }
+.ai-btn .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--primary); flex: none; }
+.ai-btn[data-state="ready"] .dot { background: var(--ok); }
+.ai-btn .short { display: none; }
+.ai-dialog {
+  width: min(600px, calc(100vw - 32px)); max-height: 90dvh; padding: 0; border: 1px solid var(--line); border-radius: 16px;
+  background: var(--canvas); color: var(--text); box-shadow: var(--shadow); overflow: hidden;
+}
+.ai-dialog[open] { display: flex; flex-direction: column; }
+.ai-dialog::backdrop { background: var(--overlay); }
+.ai-dialog-head {
+  display: flex; align-items: flex-start; gap: 12px; padding: 24px 28px 16px; border-bottom: 1px solid var(--line);
+  position: sticky; top: 0; background: var(--canvas); z-index: 1;
+}
+.ai-dialog-head > div { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.ai-dialog-head h2 { font-size: 26px; }
+.ai-dialog-body { overflow-y: auto; padding: 20px 28px 28px; overscroll-behavior: contain; }
+.ai-panel { display: grid; gap: 20px; }
+.ai-choice { display: grid; gap: 8px; border: 0; margin: 0; padding: 0; min-width: 0; }
+.ai-choice legend { font-weight: 700; font-size: 16px; padding: 0; margin-bottom: 8px; }
+.segmented { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.segmented label { position: relative; }
+.segmented input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.segmented span {
+  display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; padding: 8px 10px;
+  border: 1.5px solid var(--line-strong); border-radius: var(--r-field); font-weight: 600; cursor: pointer; text-align: center;
+}
+.segmented .i { width: 16px; height: 16px; display: none; }
+.segmented input:checked + span { border-color: var(--primary-text); color: var(--primary-text); }
+.segmented input:checked + span .i { display: block; }
+.segmented input:focus-visible + span { outline: 2px solid var(--primary-text); outline-offset: 2px; }
+.segmented input:disabled + span { opacity: .5; cursor: wait; }
+.ai-now { font-size: 14px; }
+.ai-now.warn { color: var(--warn); font-weight: 600; }
+.ai-cards { display: grid; gap: 12px; }
+.ai-card {
+  display: grid; gap: 10px; padding: 16px; border-radius: var(--r-media); border: 1px solid var(--line); background: var(--control);
+  scroll-margin-top: 16px; min-width: 0;
+}
+.ai-card.focus { border-color: var(--primary-text); }
+.ai-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.ai-card-head h3 { font-size: 20px; }
+.ai-card-head .muted { font-size: 14px; margin-top: 2px; }
+.ai-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 8px; font-weight: 700; font-size: 13px;
+  background: var(--raise); color: var(--text); white-space: nowrap; flex: none;
+}
+.ai-chip .i { width: 14px; height: 14px; }
+.ai-chip .spinner { width: 12px; height: 12px; border-width: 2px; }
+.ai-chip[data-tone="next"] { background: var(--primary); color: var(--on-primary); }
+.ai-chip[data-tone="done"] { color: var(--ok); }
+.ai-chip[data-tone="error"] { color: var(--danger); }
+.ai-card .ai-line { font-size: 15px; }
+.ai-card .ai-line strong { display: block; font-size: 16px; }
+.ai-card .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.ai-card .btn-primary { font-size: 16px; min-width: 140px; }
+.ai-card .cmd-row { margin-top: 0; }
+.ai-card .cmd { flex: 1 1 240px; min-width: 0; }
+.ai-watch { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; }
+.ai-watch .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--primary-text); animation: ai-pulse 1.6s ease-in-out infinite; }
+@keyframes ai-pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+.ai-help { display: grid; gap: 8px; padding: 12px; border-radius: var(--r-field); border: 1px dashed var(--line-strong); font-size: 14px; }
+.ai-help strong { font-size: 15px; }
+.ai-result { font-size: 14px; }
+.ai-result.err { color: var(--danger); font-weight: 600; }
+.ai-foot { display: grid; gap: 10px; font-size: 14px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 16px; }
+.ai-foot p:first-child { color: var(--text); }
+.ai-foot summary { cursor: pointer; font-weight: 600; color: var(--text); }
+.ai-foot details p { margin-top: 8px; }
+.ai-foot code { font-family: ui-monospace, monospace; font-size: 13px; padding: 1px 5px; border-radius: 5px; background: var(--control); border: 1px solid var(--line); }
+/* The top bar keeps its one row with the new button: a little tighter where it would overflow. */
+@media (max-width: 1023px) {
+  .topbar { gap: 16px; }
+  .mainnav { padding-left: 16px; gap: 4px; }
+  .mainnav a { padding-left: 10px; padding-right: 10px; }
+  .conn { padding: 0 6px; }
+  .ai-btn .long { display: none; }
+  .ai-btn .short { display: inline; }
+}
+@media (max-width: 760px) {
+  .topbar-end { gap: 4px; }
+  .ai-btn { padding: 6px 10px; }
+  .mainnav a { padding: 14px 4px; }
+}
+@media (max-width: 420px) {
+  .topbar { gap: 8px; }
+  .brand { font-size: 19px; gap: 8px; }
+  .brand-mark { width: 24px; height: 24px; }
+}
+@media (max-width: 350px) {
+  .ai-btn .short { display: none; }
+  .ai-btn::after { content: "AI"; }
+}
+@media (max-width: 600px) {
+  .ai-dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; border: 0; margin: 0; }
+  .ai-dialog-head { padding: calc(16px + env(safe-area-inset-top)) 16px 12px; }
+  .ai-dialog-head h2 { font-size: 22px; }
+  .ai-dialog-body { padding: 16px 16px calc(24px + env(safe-area-inset-bottom)); flex: 1; }
+  .ai-card .btn-primary { width: 100%; }
+}

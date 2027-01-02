@@ -262,6 +262,19 @@ class TerminalTests(Base):
         self.assertEqual(script.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.logins(self.claude, ["auth", "login", "--claudeai"]), [], "the studio itself ran nothing")
 
+    def test_terminal_replaces_a_running_sign_in_and_is_watched(self):
+        self.claude.set("ok", auth={"loggedIn": False, "authMethod": "none"}, login={"mode": "hang"})
+        self.s.start("claude")
+        with mock.patch.object(ai_connect, "can_open_terminal", lambda: True):
+            st = self.s.open_terminal("claude", opener=lambda p: None)
+        self.assertEqual(st["signin"]["status"], "cancelled", "one sign-in per program")
+        self.assertTrue(st["terminal_watch"])
+        # The person signs in in Terminal: the card turns ready by itself, without a refresh.
+        self.claude.set("ok", auth={"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"})
+        self.s.poll = 0.0
+        st = wait_until(lambda: (lambda x: x if x["state"] == "ready" else None)(self.s.program_status("claude")))
+        self.assertFalse(st["terminal_watch"])
+
     def test_a_path_with_spaces_is_quoted(self):
         odd = Path(self.codex.dir, "my tools; echo")
         odd.mkdir()

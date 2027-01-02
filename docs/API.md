@@ -1,8 +1,8 @@
 # Video Studio API
 
 Base URL: `http://127.0.0.1:8000`. All bodies are JSON unless noted. Errors return
-`{"error": "human readable message"}` with status 400 (bad input), 404 (unknown id) or
-502 (director / ComfyUI failure). Show `error` to the user as-is; it's written for them.
+`{"error": "human readable message"}` with status 400 (bad input), 403 (a route that starts a program,
+not sent by the studio's own page: see "Connect your AI"), 404 (unknown id) or 502 (director / ComfyUI failure). Show `error` to the user as-is; it's written for them.
 404 means only that the project, shot, candidate or reference doesn't exist; any other fault inside the
 studio is a 500 ("Something went wrong inside the studio"), with its traceback in the server's log.
 Connections are kept alive (HTTP/1.1): the server reads every request's body before it answers, even
@@ -713,8 +713,8 @@ than `auto` in Settings (that wins for every video).
 ```
 The studio keeps only these fields from `claude auth status` and `codex login status`: never the account's
 email, organisation, the key hint an API-key login prints, or any part of the login, which it never reads,
-copies or stores. Signing in is Anthropic's or OpenAI's own flow: run `claude` in Terminal and sign in, or
-run `codex login` and choose Sign in with ChatGPT.
+copies or stores. Signing in is Anthropic's or OpenAI's own flow: from the studio's "Connect your AI" panel
+(below), or in Terminal (`claude auth login`, or `codex login` and choose Sign in with ChatGPT).
 
 ### The director through the Claude CLI
 `studio/cli_director.py`. Same methods, prompts, schemas and results as the API director. Each call runs
@@ -782,6 +782,58 @@ don't have them and get neither).
 **Money.** Covered by the ChatGPT plan: never counted against `monthly_budget_usd`, never stopped by it.
 Calls and tokens are counted (`director_plan_usage.by_provider.codex_cli`, `director_usage.plan_calls`);
 estimates say e.g. "6 ChatGPT calls through the Codex CLI on your ChatGPT plan (about 70,000 tokens)".
+
+### Connect your AI: sign in to Claude or ChatGPT from the app (task 06b)
+`studio/ai_connect.py`. The "Connect your AI" panel (UI brief §8) signs in with the official programs'
+own sign-in, unmodified: `claude auth login --claudeai` (Claude Code, the person's Claude subscription) or
+`codex login` (the Codex CLI, "Sign in with ChatGPT"). The program opens the company's sign-in page in the
+browser and finishes the sign-in itself; the studio only waits, asking the program's own local status
+(`claude auth status`, `codex login status`) every 3 s, so the card turns ready by itself (no restart).
+It runs with the cleaned environment of `cli_director.clean_env` (no API keys) in a new, empty folder;
+its output is never read, shown or kept (it can hold the sign-in link) and nothing is ever typed into it.
+One sign-in per program at a time (a second request gets the one running), stopped after 10 minutes
+(`timed_out`), on Cancel (`cancelled`) and when the app closes. The studio never shows, asks for, reads,
+stores or logs a password, sign-in code, token, sign-in link or email address. A program that wants a
+code pasted back is finished in Terminal (`POST /api/ai/terminal`), never in the app. Signing out
+stays in the programs: `claude auth logout`, `codex logout`. The studio never downloads or runs an installer.
+
+**Only from the studio's own page.** The three POST routes start programs, so they are refused with
+403 unless: `Content-Type` is `application/json` (a form or a "simple" request from another site
+can't be one; the studio never answers a CORS preflight, so the browser won't send one cross-site);
+`Host` is this studio (`localhost`, `127.0.0.1` or `[::1]`, or the address given with `--host`, and its
+port: a page reaching the studio through a name of its own, DNS rebinding, is refused); `Origin` is
+exactly `http://<Host>`; and `Sec-Fetch-Site`, when the browser sends it, is `same-origin`. The body
+only names the program (`{"program": "claude" | "chatgpt"}`; anything else is a 400): every command
+line is fixed in the studio, and the program's path comes from the settings and the usual search.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/ai?refresh=1` | The panel: `{programs: {claude: Program, chatgpt: Program}, order: ["claude", "chatgpt"], director: {setting, in_use, choices: ["auto", "claude_cli", "codex_cli"]}, own_plan: true, api_key_needed: false}`. `director.setting` is `director_provider`; `in_use` the director a new video gets now (`claude_cli`, `codex_cli`, `offline`, or `claude` when the API director is chosen in Settings). Cached like `/api/health`; a program that wasn't installed is looked for again on every call (nothing runs), so an install shows up by itself. `refresh=1` checks again now. |
+| POST | `/api/ai/sign-in` | `{program}` → 202 Program (`state: "signing_in"`). Starts the official sign-in (see above). Already signed in with a plan: nothing runs, the Program comes back ready. Not installed: 400. |
+| POST | `/api/ai/sign-in/cancel` | `{program}` → 200 Program. Stops the running sign-in (its whole process group); `signin.status: "cancelled"`. |
+| POST | `/api/ai/terminal` | `{program}` → 200 Program with `terminal_opened: true`. On a Mac, opens Terminal with the program's own sign-in command (a small script in `<data>/sign-in/`, with no secrets: it leaves API-key variables out of that window's environment, then runs e.g. `claude auth login --claudeai`). Stops a sign-in the studio itself was running (one at a time); the status is then checked every 3 s for 10 minutes (`terminal_watch: true`). Not a Mac: 400 saying what to run. |
+
+To change who plans the videos, the panel uses `PATCH /api/settings` `{director_provider: "auto" | "claude_cli" | "codex_cli"}`.
+
+```jsonc
+// Program (GET /api/ai → programs.claude)
+{"id": "claude", "name": "Claude", "program": "Claude Code", "provider": "claude_cli",
+ "state": "checking | not_installed | signed_out | signing_in | ready | wrong_login | unknown",
+ // wrong_login: signed in, but not with a plan (an API key, a token…): the studio won't use it
+ "installed": true, "ready": false, "plan": "Pro",        // the plan's name when ready and the program says it
+ "version": "2.1.281", "checking": false, "message": "…",  // the same message as /api/health
+ "install": {"command": "curl -fsSL https://claude.ai/install.sh | bash",   // from the official page
+             "url": "https://code.claude.com/docs/en/setup", "other": "Homebrew: brew install --cask claude-code"},
+ // chatgpt: "curl -fsSL https://chatgpt.com/codex/install.sh | sh", "https://learn.chatgpt.com/docs/cli",
+ //          "npm: npm install -g @openai/codex"
+ "sign_in": {"command": "claude auth login --claudeai", "terminal": true},   // terminal: Open Terminal works here
+ "sign_out": {"command": "claude auth logout"},
+ "signin": {"id": "claude-1798900000000", "program": "claude",               // the running or last sign-in, or null
+            "status": "running | done | cancelled | timed_out | failed",
+            "started_at": 1798900000, "ends_at": 1798900600, "ended_at": 1798900042,
+            "message": "Signed in to Claude with your plan."},
+ "terminal_watch": false}
+```
 
 ### Director cost: estimate before starting, and the monthly limit
 Show the estimate before a round or a whole video starts, and the budget next to it (tasks 09 and 10

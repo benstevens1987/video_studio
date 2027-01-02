@@ -124,6 +124,7 @@ class SignIns:
         self.poll = float(poll)
         self._lock = threading.Lock()
         self._runs: dict[str, dict] = {}    # program -> the running or last sign-in
+        self._terminal: dict[str, float] = {}   # program -> when Terminal was opened for its sign-in
         self._threads: list[threading.Thread] = []
 
     # -- status ----------------------------------------------------------------------------------
@@ -140,6 +141,13 @@ class SignIns:
             found, _ = cli.find_cli(configured, spec=spec)
             if bool(found) != bool(st.get("installed")):
                 st = cli.cli_status(configured, refresh=True, spec=spec)
+        watching = self._terminal_watch(name)
+        if watching and not refresh and not st.get("ready") and time.time() - (st.get("checked_at") or 0) >= self.poll:
+            # Signing in in Terminal: ask the program's own status again, so the card turns ready soon after.
+            st = cli.cli_status(configured, refresh=True, spec=spec)
+        if st.get("ready"):
+            self._terminal.pop(name, None)
+            watching = False
         run = self.current(name)
         signing = bool(run and run["status"] == "running")
         state = _state(st, signing)
@@ -153,7 +161,7 @@ class SignIns:
                         "other": info["install_other"]},
             "sign_in": {"command": info["sign_in_command"], "terminal": can_open_terminal()},
             "sign_out": {"command": info["sign_out_command"]},
-            "signin": run,
+            "signin": run, "terminal_watch": watching,
         }
 
     def status(self, settings: dict, refresh: bool = False) -> dict:
@@ -349,11 +357,17 @@ class SignIns:
         script.chmod(0o700)
         return script
 
+    def _terminal_watch(self, name: str) -> bool:
+        at = self._terminal.get(name)
+        return bool(at and time.time() - at < self.seconds)
+
     def open_terminal(self, name: str, opener=None) -> dict:
         info = program_info(name)
         if not can_open_terminal():
             raise ConnectError(f"Open a terminal on this computer and run {info['sign_in_command']}.")
         script = self.terminal_script(name)
+        self.cancel(name)          # one sign-in per program: the one in Terminal replaces the studio's
+        self._terminal[name] = time.time()
         run = opener or _open_in_terminal
         try:
             run(script)
