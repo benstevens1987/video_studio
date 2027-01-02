@@ -451,8 +451,10 @@ def _video_prompts_schema(ids: list[str]) -> dict:
     return _obj({"prompts": {"type": "array", "items": _obj(item)}})
 
 
-def _review_schema(ids: list[str], kind: str = "video") -> dict:
-    """``main_flaw`` (images): the biggest flaw, in one short line, shown when no picture is good enough."""
+def _review_schema(ids: list[str], kind: str = "video", thing_ids: list[str] | None = None) -> dict:
+    """``main_flaw`` (images): the biggest flaw, in one short line, shown when no picture is good enough.
+    ``thing_ids`` (scene pictures, task 06f): ``thing_checks``, one per scene and thing, whether the thing
+    still matches its approved picture (face, clothes, label, shape) and, when not, one plain line."""
     props = {
         "reviews": {"type": "array", "items": _obj({
             "candidate_id": {"type": "string", "enum": ids}, "score": {"type": "integer"},
@@ -461,6 +463,10 @@ def _review_schema(ids: list[str], kind: str = "video") -> dict:
     }
     if kind == "image":
         props["main_flaw"] = STR
+    if thing_ids:
+        props["thing_checks"] = {"type": "array", "items": _obj({
+            "candidate_id": {"type": "string", "enum": ids}, "thing_id": {"type": "string", "enum": thing_ids},
+            "matches": {"type": "boolean"}, "problem": STR})}
     return _obj(props)
 
 
@@ -629,11 +635,14 @@ class PromptDirector(BaseDirector):
             + plan + self._image_prompts_ask(brief, models) + fix_notes_text(shot))}]
         return self._call("plan_image_prompts", content, _plan_prompts_schema([m["id"] for m in models]))
 
-    def review(self, brief, references, concept, shot, items, kind="image"):
+    def review(self, brief, references, concept, shot, items, kind="image", things=None):
         """``items``: (candidate id, picture bytes, media type, model name) each; for clips the bytes may
         be a list of frames in order, ``[(bytes, media type, seconds), ...]``, and the model name may
-        carry the measured movement."""
+        carry the measured movement. ``things`` (scene pictures, task 06f): (thing id, name, description,
+        approved picture bytes, media type) each, so the review can say whether each thing still matches."""
         blocks = []
+        for tid, name, desc, data, mtype in things or []:
+            blocks += self._images([(f"Approved picture of thing {tid}: {name} ({desc})", data, mtype)])
         for cid, data, mtype, model_name in items:
             if isinstance(data, list):
                 n = len(data)
@@ -659,8 +668,13 @@ class PromptDirector(BaseDirector):
             f"{', food or drink touching the face wrongly, missing parts of the food' if kind == 'image' else ''})."
             + (" In main_flaw, name the biggest flaw the pictures share, in one short plain sentence a "
                "non-expert understands (e.g. 'The cheese runs from her lips to the bun like a tongue')."
-               if kind == "image" else ""))})
-        return self._call("review", blocks, _review_schema([i[0] for i in items], kind), effort="medium")
+               if kind == "image" else "")
+            + (" These are scene pictures made from the approved pictures shown first. In thing_checks, for "
+               "each candidate and each thing, say whether the thing still matches its approved picture "
+               "(face, clothes, label, shape); when it doesn't, say what differs in one short plain line "
+               "(e.g. 'The label on the bottle is green, not cream')." if things else ""))})
+        return self._call("review", blocks, _review_schema([i[0] for i in items], kind, [t[0] for t in things or []] or None),
+                          effort="medium")
 
     def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0, takes=None):
         """Motion prompts for each model, in one call. ``takes``: {model id: how many takes} (default 1
@@ -1219,7 +1233,7 @@ class OfflineDirector(BaseDirector):
             prompts.append({"model_id": m["id"], "prompt": " ".join(prompt.split()), "negative_prompt": neg})
         return {"prompts": prompts}
 
-    def review(self, brief, references, concept, shot, items, kind="image"):
+    def review(self, brief, references, concept, shot, items, kind="image", things=None):
         return {"reviews": [{"candidate_id": i[0], "score": 0, "strengths": "", "issues": ""} for i in items],
                 "pick_id": items[0][0] if items else "",
                 "summary": "Automatic review needs the Claude director: install Claude Code, run claude in Terminal "

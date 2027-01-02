@@ -532,3 +532,11 @@ test("06c review: the Images screen shows the hero shot, even after shots are mo
   assert.equal(L.heroShot(null), null);
   assert.equal(L.needsSetup({ hero_shot_id: "b", shots: [a, b] }), false, "the hero has images: no chooser again");
 });
+
+test("scene review: one plain line per thing that doesn't match (06f)", () => {
+  const lines = L.sceneCheckLines({ things: [
+    { name: "The drinker", matches: true, problem: null },
+    { name: "The bottle", matches: false, problem: "The label is green, not cream." }] });
+  assert.deepEqual(lines, ["The bottle: The label is green, not cream."]);
+  assert.deepEqual(L.sceneCheckLines(null), []);
+});

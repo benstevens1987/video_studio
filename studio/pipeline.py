@@ -1239,8 +1239,10 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                     items.append((c["id"], v[0], v[1], m["name"]))
             if len(items) < 2:
                 raise ProjectError(f"Need at least two finished {kind}s to compare.")
-            return d.review(p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s,
-                            items[:REVIEW_IMAGES if kind == "image" else REVIEW_CLIPS], kind)
+            args = (p["brief"], self._references(p["brief"]), self._shot_concept(p, sid), s,
+                    items[:REVIEW_IMAGES if kind == "image" else REVIEW_CLIPS], kind)
+            things = self._scene_things_for_vision(pid, p, s) if kind == "image" else []
+            return d.review(*args, things=things) if things else d.review(*args)
 
         def done(p, result):
             s = self._shot(p, sid)
@@ -1251,11 +1253,33 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                     c["review"] = {"score": r.get("score"), "strengths": r.get("strengths"), "issues": r.get("issues"),
                                    "pick": c["id"] == result.get("pick_id")}
             s[f"{kind}_review"] = {"pick_id": result.get("pick_id"), "summary": result.get("summary"), "at": now()}
+            names = {x["id"]: x["name"] for x in ((p.get("things") or {}).get("items") or [])}
+            for chk in (result or {}).get("thing_checks") or []:
+                _, c = find_candidate(p, chk.get("candidate_id") or "")
+                if c is None or chk.get("thing_id") not in names or "review" not in c:
+                    continue
+                # One plain line per thing that doesn't match its approved picture.
+                c["review"].setdefault("things", []).append({
+                    "thing_id": chk["thing_id"], "name": names[chk["thing_id"]], "matches": bool(chk.get("matches")),
+                    "problem": None if chk.get("matches") else (" ".join(str(chk.get("problem") or "").split())[:200]
+                                                                 or "It doesn't match the approved picture.")})
             if kind == "image" and result.get("main_flaw"):
                 s["image_review"]["main_flaw"] = str(result["main_flaw"])[:300]
             self.projects.log(p, f"Director reviewed the {kind}s.")
         self._run_director(pid, f"review_{kind}s", f"Reviewing the {kind}s", work, done)
         return self.projects.get(pid)
+
+    def _scene_things_for_vision(self, pid: str, p: dict, s: dict) -> list:
+        """The approved picture of each thing in the shot's scene pictures (task 06f), for the review."""
+        if not any(c.get("scene") for c in s["images"]):
+            return []
+        out = []
+        for x in ThingsMixin.approved_things(p):
+            _, c = find_candidate(p, x["approved_id"])
+            v = self._asset_for_vision(pid, c) if c else None
+            if v:
+                out.append((x["id"], x["name"], x["description"], v[0], v[1]))
+        return out
 
     # -- candidate actions -------------------------------------------------------
     def select(self, pid: str, cid: str) -> dict:

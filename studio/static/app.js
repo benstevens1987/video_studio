@@ -83,6 +83,11 @@
     //   none    it already has one          choose  several concepts, none chosen: ask, never guess
     //   wait    the director is busy        blocked a start failed: show it, retry only when asked
     //   start   start the image round now (a single concept is picked by itself)
+    // The scene review (task 06f): one plain line per thing that doesn't match its approved picture.
+    function sceneCheckLines(review) {
+      return ((review && review.things) || []).filter((x) => !x.matches)
+        .map((x) => `${x.name}: ${x.problem || "doesn’t match the approved picture."}`);
+    }
     function setupAction(p, { failure = null, force = false } = {}) {
       if (!p || !needsSetup(p)) return "none";
       if (!p.concept_id && (p.concepts || []).length > 1) return "choose";
@@ -479,7 +484,7 @@
     return {
       clipTakeNote, clipMotionFlag, onlyModelLine, moreMovementPending, fullQualityOffer, clipEta, clipNote, strongerTimes, strongerOffer, runningText,
       clipsMadeFrom, rejectImageWarning, sourceImageToSelect, pickFailure, pickBlocked, clipToReconcile,
-      needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
+      needsSetup, setupError, setupAction, sceneCheckLines, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
       errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
       notifyStep, shouldFetch, watchAfterCancel, imagesNeedingClips, bootstrapStep, runBootstrap,
       nameFrom, newProjectBody, plainError, chooserPlan, perImageText, imageOffer, strongerLine, mins, heroShot,
@@ -2474,7 +2479,8 @@
         update: (it) => {
           card.el.style.setProperty("--ar", ar);
           const c = it.c;
-          card.update(c, it.q, { title: modelName(c.model_id), by: c.upscale_of ? "2× upscale" : (c.parent_id ? "Variation" : ""), note: c.review && c.review.strengths ? `Director: ${c.review.strengths}` : "" });
+          card.update(c, it.q, { title: modelName(c.model_id), by: c.upscale_of ? "2× upscale" : (c.parent_id ? "Variation" : ""), note: [c.review && c.review.strengths ? `Director: ${c.review.strengths}` : "",
+            ...Logic.sceneCheckLines(c.review)].filter(Boolean).join("\n") });
         },
       };
     }

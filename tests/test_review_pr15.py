@@ -191,3 +191,45 @@ class SlotsAndPromptsTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SceneReviewTests(Base):
+    def test_review_sees_each_approved_picture_and_says_what_doesnt_match(self):
+        pid, p = self.planned()
+        self.s.start_thing_pictures(pid)
+        self.drain()
+        p = self.s.projects.get(pid)
+        for t in p["things"]["items"]:
+            c = next(c for c in p["things"]["images"] if c["thing_id"] == t["id"])
+            self.s.approve_thing(pid, t["id"], c["id"])
+        self.s.start_scenes(pid, {"count": 2})
+        self.drain()
+        p = self.s.projects.get(pid)
+        shot = p["shots"][0]
+        items = p["things"]["items"]
+        seen = {}
+
+        class Reviewer:
+            name = "claude_cli"
+
+            def review(self, brief, refs, concept, s, cands, kind="image", things=None):
+                seen["things"] = [(t[0], t[1]) for t in things or []]
+                ids = [c[0] for c in cands]
+                return {"reviews": [{"candidate_id": i, "score": 7, "strengths": "ok", "issues": ""} for i in ids],
+                        "pick_id": ids[0], "summary": "fine",
+                        "thing_checks": [{"candidate_id": ids[0], "thing_id": items[0]["id"], "matches": True, "problem": ""},
+                                         {"candidate_id": ids[0], "thing_id": items[1]["id"], "matches": False,
+                                          "problem": "The label is green, not cream."}]}
+        self.s.director = lambda *a, **k: Reviewer()
+        self.s.review(pid, shot["id"], "image")
+        wait_until(lambda: not self.s.projects.get(pid)["busy"])
+        self.assertEqual(sorted(x[0] for x in seen["things"]), sorted(x["id"] for x in items))
+        c = next(c for c in self.s.projects.get(pid)["shots"][0]["images"] if c.get("review", {}).get("things"))
+        bad = [x for x in c["review"]["things"] if not x["matches"]]
+        self.assertEqual(len(bad), 1)
+        self.assertEqual(bad[0]["problem"], "The label is green, not cream.")
+
+    def test_schema_asks_for_thing_checks_only_for_scenes(self):
+        from studio.director import _review_schema
+        self.assertNotIn("thing_checks", _review_schema(["a"], "image")["properties"])
+        self.assertIn("thing_checks", _review_schema(["a"], "image", ["t1"])["properties"])
