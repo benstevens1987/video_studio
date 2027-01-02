@@ -136,16 +136,36 @@ _STILL = re.compile(
     r"freeze[- ]frames?|cinemagraphs?|locked[- ]off|tableaux?)\b", re.I)
 
 
+# Movement that follows a still moment in the same sentence: "a fox standing still, then bolting away".
+# Then the scene isn't a still scene (the stillness is only its start), so "Barely moves" still shows.
+_MOVES_AFTER = re.compile(
+    r"\b(then|before|until|till|suddenly|abruptly|when|as soon as|only to|(?:starts?|begins?|breaks?) (?:to|into)|"
+    r"bolt(s|ing)?|run(s|ning)?|ran|dart(s|ing)?|dash(es|ing)?|leap(s|ing)?|jump(s|ing)?|spring(s|ing)?|"
+    r"sprint(s|ing)?|rush(es|ing)?|flee(s|ing)?|burst(s|ing)?|explode(s|ing)?|take(s)? off|walk(s|ing)?|"
+    r"turn(s|ing)?|spin(s|ning)?|fl(y|ies|ying)|charg(e|es|ing)|lunge(s|ing)?|pounce(s|ing)?)\b", re.I)
+_SENTENCE_END = re.compile(r"[.!?;\n]")
+
+
 def still_text(text: str) -> bool:
-    return bool(_STILL.search(text or ""))
+    """The words ask for a still scene: a still phrase that no movement follows in the same sentence."""
+    text = text or ""
+    for m in _STILL.finditer(text):
+        rest = text[m.end():]
+        end = _SENTENCE_END.search(rest)
+        if not _MOVES_AFTER.search(rest[:end.start()] if end else rest):
+            return True
+    return False
 
 
 def wants_still(brief: dict | None, shot: dict | None = None, references: list[dict] | None = None) -> bool:
-    """The person asked for a still scene: in the description or style notes, in this shot's
-    description, or in a 'motion' reference note. Then a still clip is what they want."""
+    """The person asked for a still scene: in the description or style notes, in a shot description
+    they wrote themselves (``description_by`` "person": their own concept, a shot they added or
+    edited), or in a 'motion' reference note. Then a still clip is what they want. A shot description
+    the director wrote never makes a scene still on its own: the person didn't ask for it."""
     b = brief or {}
     texts = [b.get("description"), b.get("style_notes")]
-    texts += [(shot or {}).get("description")]
+    if (shot or {}).get("description_by") == "person":
+        texts += [(shot or {}).get("description")]
     texts += [r.get("notes") for r in (references or []) if (r.get("role") or "") == "motion"]
     return any(still_text(str(t)) for t in texts if t)
 
@@ -153,10 +173,13 @@ def wants_still(brief: dict | None, shot: dict | None = None, references: list[d
 # -- negative prompts ----------------------------------------------------------------------------
 # Terms in a negative prompt that ban movement itself (not an artefact of it): dropped, unless the
 # person asked for a still scene. "motion smear", "motion artifacts", "jitter", "flicker" stay.
+# "shaky" and "handheld" count only as the whole term ("shaky camera", "handheld footage"), so artefact
+# terms such as "shaky hands" or "handheld device" stay.
 _BANS_MOTION = re.compile(
     r"^(?:(?:too much|excessive|fast|rapid|quick|sudden|big|large|strong|heavy|dynamic|any|a lot of|lots of)\s+)?"
     r"(?:motion|movements?|moving|action)$|"
-    r"camera (?:shake|shaking|movements?|motion|moves?)|shak(?:y|ing)(?: camera| cam)?|handheld|"
+    r"camera (?:shake|shaking|movements?|motion|moves?)|"
+    r"^(?:shaky|shaking)(?: camera| cam| footage| video| shot)?$|^handheld(?: camera| cam| footage| video| shot| look)?$|"
     r"(?:fast|rapid|quick|sudden|speedy) (?:camera|pan|pans|panning|zoom|zooms|cuts?)|"
     r"^(?:walking|running|moving subject|subject movement|body movement)$", re.I)
 

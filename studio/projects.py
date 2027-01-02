@@ -322,10 +322,15 @@ def apply_look(concept: dict, look: dict, stage: str = "start", source: str = "d
     return entry
 
 
-def new_shot(index: int, description: str = "", camera: str = "") -> dict:
-    return {"id": new_id(), "index": index, "description": description, "camera": camera,
-            "image_prompts": {}, "video_prompts": {}, "images": [], "videos": [],
-            "chosen_image_id": None, "chosen_video_id": None, "image_review": None, "video_review": None}
+def new_shot(index: int, description: str = "", camera: str = "", by: str | None = None) -> dict:
+    """``by``: "person" when the person wrote the description (their own concept, a shot they added or
+    edited); otherwise the director did. Only the person's words can make a scene still (motion.wants_still)."""
+    s = {"id": new_id(), "index": index, "description": description, "camera": camera,
+         "image_prompts": {}, "video_prompts": {}, "images": [], "videos": [],
+         "chosen_image_id": None, "chosen_video_id": None, "image_review": None, "video_review": None}
+    if by:
+        s["description_by"] = by
+    return s
 
 
 def shot_stage(shot: dict) -> str:

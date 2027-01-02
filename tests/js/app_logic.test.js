@@ -372,3 +372,84 @@ test("06a: says when every clip uses the only video model installed", () => {
   assert.equal(L.onlyModelLine(4, "LTX-Video 2B"), "All 4 clips use LTX-Video 2B, the only video model installed.");
   assert.equal(L.onlyModelLine(1, "LTX-Video 2B"), "");
 });
+
+// 06d (e) -----------------------------------------------------------------------------------------
+test("06d: 'more movement' shows as on its way while it waits or its new take runs", () => {
+  const c = clip("v1", "a", { motion_check: { movement: 1.5, still_below: 4, barely_moves: true, alike: [] } });
+  assert.equal(L.moreMovementPending(project({ videos: [c] }), c), false);
+  const waiting = project({ videos: [c] }, { pending: [{ id: "x", t: "changes", candidate_id: "v1", more_movement: true }] });
+  assert.equal(L.moreMovementPending(waiting, c), true);
+  const wordsOnly = project({ videos: [c] }, { pending: [{ id: "x", t: "changes", candidate_id: "v1" }] });
+  assert.equal(L.moreMovementPending(wordsOnly, c), false, "a change in words doesn't block it");
+  const queued = project({ videos: [c, clip("v2", "a", { parent_id: "v1", more_movement: true, status: "running" })] });
+  assert.equal(L.moreMovementPending(queued, c), true);
+  const finished = project({ videos: [c, clip("v2", "a", { parent_id: "v1", more_movement: true })] });
+  assert.equal(L.moreMovementPending(finished, c), false);
+});
+
+// 06d: the stronger model ------------------------------------------------------------------------
+const LTX25 = {
+  id: "ltx25_22b", name: "LTX 2.5 22B distilled", short_name: "LTX 2.5", clip_seconds: 3, example_quality: "preview",
+  qualities: { preview: { eta_seconds: 720, range_seconds: [360, 1500], timed: false },
+    full: { eta_seconds: 2400, range_seconds: [1200, 3600], timed: false } },
+};
+test("06d: the stronger model's times are shown before, honestly", () => {
+  const t = L.strongerTimes(LTX25);
+  assert.match(t, /a preview about 12 min \(6 min to 25 min\)/);
+  assert.match(t, /full quality about 40 min \(20 min to 1 h\)/);
+  assert.match(t, /Not timed on this Mac yet/);
+  const timed = { ...LTX25, qualities: { preview: { eta_seconds: 600, timed: true }, full: { eta_seconds: 3000, timed: true } } };
+  assert.match(L.strongerTimes(timed), /Measured on this Mac/);
+  assert.doesNotMatch(L.strongerTimes(timed), /\(/);
+});
+
+test("06d: 'Try the stronger model' comes after the quick clips and never by itself", () => {
+  assert.equal(L.strongerOffer(project(), LTX25).show, false, "no clips yet: LTX-Video 2B goes first");
+  const quick = project({ videos: [clip("v1", "a", { model_id: "ltxv_2b_distilled" })] });
+  assert.deepEqual(L.strongerOffer(quick, LTX25), { show: true, busy: false, made: 0 });
+  const running = project({ videos: [clip("v1", "a", { model_id: "ltxv_2b_distilled" }), clip("v2", "a", { model_id: "ltx25_22b", status: "running" })] });
+  assert.equal(L.strongerOffer(running, LTX25).busy, true);
+  const waiting = project({ videos: [clip("v1", "a", { model_id: "ltxv_2b_distilled" })] },
+    { clip_rounds: [{ id: "r1", model_ids: ["ltx25_22b"], status: "active" }], pending: [{ t: "clips", round_id: "r1", image_id: "a" }] });
+  assert.equal(L.strongerOffer(waiting, LTX25).busy, true, "waiting for the director counts as on its way");
+  assert.equal(L.strongerOffer(quick, null), null);
+});
+
+test("06d: a long job says its stage and when it runs past its estimate", () => {
+  assert.equal(L.runningText({ stage: "Decoding" }, { eta_seconds: 1200, over_estimate: false }), "Decoding · about 20 min left");
+  assert.equal(L.runningText({ stage: "Decoding" }, { eta_seconds: 0, over_estimate: true, elapsed_seconds: 3900 }),
+    "Decoding · Taking longer than expected (1 h 5 min so far)");
+  assert.equal(L.runningText({ stage: "sampling" }, { eta_seconds: 30 }), "Less than a minute left");
+  assert.equal(L.runningText({ stage: "sampling" }, null, 600), "About 10 min left");
+  assert.equal(L.clipNote(clip("v", "a", { quality: "preview", motion_summary: "Walks past the camera" })),
+    "Preview (first stage only) · Walks past the camera");
+});
+
+// Review of pull request 13 -------------------------------------------------------------------------
+test("PR13-3: 'Make it full quality' isn't offered once a finished full-quality version exists", () => {
+  const prev = clip("p1", "a", { quality: "preview", model_id: "ltx25_22b" });
+  const full = (extra) => clip("f1", "a", { quality: "full", quality_of: "p1", parent_id: "p1", model_id: "ltx25_22b", ...extra });
+  const withVids = (...v) => project({ images: [img("a")], videos: [prev, ...v] });
+  assert.deepEqual(L.fullQualityOffer(withVids(), prev), { pending: false });
+  assert.deepEqual(L.fullQualityOffer(withVids(full({ status: "running" })), prev), { pending: true });
+  assert.equal(L.fullQualityOffer(withVids(full()), prev), null, "a finished one exists");
+  assert.deepEqual(L.fullQualityOffer(withVids(full({ approval: "rejected" })), prev), { pending: false }, "unless it was rejected");
+  assert.deepEqual(L.fullQualityOffer(withVids(full({ status: "failed" })), prev), { pending: false });
+  assert.equal(L.fullQualityOffer(withVids(), clip("x", "a", { quality: "full" })), null, "only on a preview");
+});
+
+test("PR13-3: a full-quality version has its own note", () => {
+  const full = clip("f1", "a", { quality: "full", quality_of: "p1", parent_id: "p1" });
+  assert.equal(L.clipTakeNote(full), "Full quality");
+  assert.equal(L.clipNote(full), "Full quality");
+  assert.equal(L.clipTakeNote(clip("c2", "a", { parent_id: "p1" })), "New take from your change");
+});
+
+test("PR13-6: the time fallback uses the clip's quality", () => {
+  const m = { avg_seconds: 2400, quality_seconds: { full: 2400, preview: 720 } };
+  assert.equal(L.clipEta(m, "preview"), 720);
+  assert.equal(L.clipEta(m, "full"), 2400);
+  assert.equal(L.clipEta(m, null), 2400);
+  assert.equal(L.clipEta({ est_seconds: 90 }, "preview"), 90, "a model without qualities");
+  assert.equal(L.clipEta(null), 60);
+});

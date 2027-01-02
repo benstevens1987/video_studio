@@ -443,7 +443,7 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         @route("GET", rf"/api/projects/{ID}/clips/plan")
         def clip_plan(self, pid):
             q = self._query()
-            body = {k: q[k] for k in ("image_ids", "clips_per_image") if q.get(k)}
+            body = {k: q[k] for k in ("image_ids", "clips_per_image", "quality") if q.get(k)}
             if q.get("models"):
                 body["models"] = [m for m in q["models"].split(",") if m]
             self._json(200, self._need_studio().clip_plan(pid, body))

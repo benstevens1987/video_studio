@@ -51,10 +51,12 @@ FOLDER_ALIASES = {
     "clip": ["clip", "text_encoders"],
 }
 KNOWN_FOLDERS = ("checkpoints", "text_encoders", "clip", "vae", "unet", "diffusion_models", "clip_vision",
-                 "upscale_models", "loras")
+                 "upscale_models", "latent_upscale_models", "loras")
 
 # fp8 weights: Apple's Metal (MPS) backend can't run float8 diffusion models. They're only used
 # as a last resort for files marked ``allow_fp8`` (text encoders, which ComfyUI can cast).
+# int8 is a different thing: ComfyUI's "int8-convrot" files (LTX 2.5's transformer and Gemma text
+# encoder) have run on Ben's M1 Max, so they are used like any other file.
 FP8_WORDS = ("fp8", "e4m3", "e5m2")
 
 # Where a local ComfyUI listens: 8188 for a git checkout, 8000 for the ComfyUI desktop app.

@@ -171,11 +171,36 @@ VIDEO_GUIDE = ("Image-to-video model. The start frame is fixed (the chosen still
                "Realistic wildlife footage, natural speed.' Negative prompt: only visual artefacts to avoid "
                "(low quality, deformed, distorted, morphing, extra limbs, flicker, text, watermark); never ban "
                "movement: no 'fast motion', 'camera shake', 'movement' or anything like them.")
+# LTX 2.5 (22B) follows long prompts and moves much more than LTX-Video 2B, so the same motion rules apply
+# (the main action under way from the first second, never a negative that bans movement: the 2B real test
+# above), plus what its official guide and the Mac runs asked for: one continuous action (it can cut between
+# shots inside one clip when asked for several), what must stay the same, and a natural pace.
+LTX25_GUIDE = ("LTX 2.5 image-to-video (22B, follows long prompts closely). Start with 'Use the provided start "
+               "image as the first frame.' Then describe what happens next, not what is already visible: ONE "
+               "continuous action of the idea, already under way in the first second and carried through the "
+               "whole clip without a cut, a new shot, a jump in time or a second scene (this model can make "
+               "several shots in one clip; here it must make one). Say what must stay the same: the subject's "
+               "look, clothes and colours, the setting, the light and the framing the start image sets, and "
+               "any product or text exactly as it is. Give one camera move that follows the action (tracking, "
+               "following, a slow push-in) and the background motion that follows from it. Natural pace: "
+               "real-time speed, no slow motion, no speeding up, nothing sudden that isn't in the idea. The "
+               "movement must be clearly visible: never write that the subject stands, holds still, pauses or "
+               "only breathes, unless the person asked for a still scene. No dialogue or sounds: the clip is "
+               "silent. One flowing paragraph in present tense, 70-130 words, ending with the look and 'natural "
+               "pace'. Negative prompt: only visual artefacts (low quality, deformed, morphing, extra limbs, "
+               "flicker, cartoon, text, watermark); never ban movement.")
 SVD_GUIDE = ("Stable Video Diffusion ignores text. Return an empty prompt and empty negative; instead pick "
              "motion_intensity: 'medium' or 'high' for a shot with action, 'low' (subtle parallax) only for a "
              "still scene the person asked for.")
 STILL_SCENE = ("The person asked for a still scene: keep the subject still and let only the camera or the "
                "atmosphere move gently. That is what they want here.")
+
+
+def video_guide(model: dict) -> str:
+    """The motion prompt guide for one video model."""
+    style = model.get("prompt_style")
+    return SVD_GUIDE if style == "none" else LTX25_GUIDE if style == "ltx25" else VIDEO_GUIDE
+
 
 # What a director should aim for with each kind of video.
 TYPE_GUIDES = {
@@ -536,8 +561,7 @@ class PromptDirector(BaseDirector):
         """Motion prompts for each model, in one call. ``takes``: {model id: how many takes} (default 1
         each); several takes of one model get clearly different movements, each a complete prompt."""
         takes = {m["id"]: max(1, int((takes or {}).get(m["id"], 1))) for m in models}
-        guide = "\n".join(f"- {m['id']} ({m['name']}): {SVD_GUIDE if m.get('prompt_style') == 'none' else VIDEO_GUIDE}"
-                          for m in models)
+        guide = "\n".join(f"- {m['id']} ({m['name']}): {video_guide(m)}" for m in models)
         counts = "; ".join(f"{m['id']}: {takes[m['id']]} take{'s' if takes[m['id']] > 1 else ''}" for m in models)
         several = any(n > 1 for n in takes.values())
         ask = (f"Write image-to-video prompts to animate the start frame into a ~{clip_seconds:g} second shot of "
@@ -558,7 +582,7 @@ class PromptDirector(BaseDirector):
         return self._call("video_prompts", content, _video_prompts_schema([m["id"] for m in models]))
 
     def refine(self, brief, model, kind, prompt, negative, feedback, image=None, concept=None):
-        guide = (SVD_GUIDE if model.get("prompt_style") == "none" else VIDEO_GUIDE) if kind == "video" else \
+        guide = video_guide(model) if kind == "video" else \
             STYLE_GUIDES.get(model.get("prompt_style"), STYLE_GUIDES["natural"])
         content = (self._images([("The current result:", image[0], image[1])]) if image else []) + [
             {"type": "text", "text": (
@@ -1057,12 +1081,16 @@ class OfflineDirector(BaseDirector):
                 mid = (first.lower() + " " + rest) if first in ("A", "An", "The") and rest else subj
                 lead = "" if action.rstrip(".").lower() == subj.lower() else action.rstrip(".") + ". "
                 text = mv["text"].format(s=s, subj=mid, lead=lead, secs=secs)
+                ltx25 = m.get("prompt_style") == "ltx25"   # LTX25_GUIDE: one action, what stays, natural pace
                 prompts.append({"model_id": m["id"], "take": t, "summary": mv["summary"], "prompt": (
-                    text
+                    ("Use the provided start image as the first frame. " if ltx25 else "")
+                    + text
                     + (f" {light.rstrip('.')}." if light else "")
                     + (f" Camera style: {style.rstrip('.')}." if style else "")
                     + (f" Keep {rec.rstrip('.')} unchanged." if rec else "")
-                    + f" {look[:1].upper() + look[1:]}, natural speed."),
+                    + (" One continuous shot with no cuts; the look, colours, setting and light of the start "
+                       "image stay the same." if ltx25 else "")
+                    + f" {look[:1].upper() + look[1:]}, natural {'pace' if ltx25 else 'speed'}."),
                     "negative_prompt": "" if still_scene else OFFLINE_VIDEO_NEGATIVE,
                     "motion_intensity": "low" if still_scene else "high" if t % 2 else "medium"})
         return {"prompts": prompts}
@@ -1296,7 +1324,9 @@ def normalise_video_prompts(result: dict, models: list[dict], takes: dict | None
                            if not textless else "",
                            "motion_intensity": intensity,
                            "summary": " ".join(str(p.get("summary") or "").split())[:60]})
-        if textless and n > 1:
+        if textless and n > 1 and not still:
+            # Different intensities for different takes, but not for a still scene: there every take stays
+            # "low" (subtle parallax), which is what the person asked for.
             used: set = set()
             for c in chosen:
                 if c["motion_intensity"] in used:

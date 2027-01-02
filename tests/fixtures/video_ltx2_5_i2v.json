@@ -1,0 +1,898 @@
+{
+ "source": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/video_ltx2_5_i2v.json",
+ "note": "The 'Image to Video (LTX-2.5)' subgraph of ComfyUI's template video_ltx2_5_i2v (the one ComfyUI 0.42.5 ships), read on 2 January 2027: every node with its widget values and where each linked input comes from. Layout, sizes and the Markdown notes are left out. tests/test_ltx25_06d.py checks the studio's graph against it.",
+ "outer_nodes": [
+  {
+   "id": 395,
+   "type": "LoadImage",
+   "widgets_values": [
+    "neon_cyborg_portrait.png",
+    "image"
+   ]
+  },
+  {
+   "id": 75,
+   "type": "SaveVideo",
+   "widgets_values": [
+    "video/LTX-2.5_i2v",
+    "auto",
+    "auto"
+   ]
+  },
+  {
+   "id": 403,
+   "type": "ResolutionSelector",
+   "widgets_values": [
+    "16:9 (Widescreen)",
+    0.9,
+    32
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "id": 393,
+   "type": "CLIPLoader",
+   "title": "",
+   "widgets_values": [
+    "gemma4_e2b_it_int8_convrot.safetensors",
+    "ltxv",
+    "default"
+   ],
+   "inputs": {
+    "clip_name": {
+     "from": "subgraph input",
+     "slot": 13
+    }
+   }
+  },
+  {
+   "id": 380,
+   "type": "TextGenerateLTX2Prompt",
+   "title": "",
+   "widgets_values": [
+    "",
+    600,
+    "on",
+    0.7,
+    64,
+    0.95,
+    0.05,
+    1.15,
+    0,
+    0,
+    false,
+    true
+   ],
+   "inputs": {
+    "clip": {
+     "from": 393,
+     "type": "CLIPLoader",
+     "output": "CLIP"
+    },
+    "image": {
+     "from": 350,
+     "type": "LTXVPreprocess",
+     "output": "output_image"
+    },
+    "prompt": {
+     "from": 376,
+     "type": "PrimitiveStringMultiline",
+     "output": "STRING"
+    }
+   }
+  },
+  {
+   "id": 383,
+   "type": "PrimitiveBoolean",
+   "title": "Boolean (Enable Prompt Enhance)",
+   "widgets_values": [
+    true
+   ],
+   "inputs": {
+    "value": {
+     "from": "subgraph input",
+     "slot": 2
+    }
+   }
+  },
+  {
+   "id": 364,
+   "type": "CLIPTextEncode",
+   "title": "",
+   "widgets_values": [
+    ""
+   ],
+   "inputs": {
+    "clip": {
+     "from": 387,
+     "type": "CLIPLoader",
+     "output": "CLIP"
+    },
+    "text": {
+     "from": 382,
+     "type": "ComfySwitchNode",
+     "output": "output"
+    }
+   }
+  },
+  {
+   "id": 376,
+   "type": "PrimitiveStringMultiline",
+   "title": "Prompt",
+   "widgets_values": [
+    "Egyptian royal in blue-and-gold headdress and high collar, white dress with golden embroidery and armbands, desert, robot soldiers in formation left and right. She walks steadily forward, head held level and gaze fixed ahead—no dipping or lowering of the head. The camera performs a single, smooth push-in only: starting in a wider shot of her, the robots, and the desert, it moves steadily forward until she is in a medium or medium-close frame, then holds. She stops, posture and head still upright, and says: “The old gods are silent. I am not.” Robot soldiers shift or march in place; sand and fabric move with the wind. No pull-back; the only camera move is the continuous push-in."
+   ],
+   "inputs": {
+    "value": {
+     "from": "subgraph input",
+     "slot": 1
+    }
+   }
+  },
+  {
+   "id": 382,
+   "type": "ComfySwitchNode",
+   "title": "",
+   "widgets_values": [
+    false
+   ],
+   "inputs": {
+    "on_false": {
+     "from": 376,
+     "type": "PrimitiveStringMultiline",
+     "output": "STRING"
+    },
+    "on_true": {
+     "from": 380,
+     "type": "TextGenerateLTX2Prompt",
+     "output": "generated_text"
+    },
+    "switch": {
+     "from": 383,
+     "type": "PrimitiveBoolean",
+     "output": "BOOLEAN"
+    }
+   }
+  },
+  {
+   "id": 384,
+   "type": "UNETLoader",
+   "title": "",
+   "widgets_values": [
+    "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+    "default"
+   ],
+   "inputs": {
+    "unet_name": {
+     "from": "subgraph input",
+     "slot": 8
+    }
+   }
+  },
+  {
+   "id": 381,
+   "type": "PreviewAny",
+   "title": "",
+   "widgets_values": [],
+   "inputs": {
+    "source": {
+     "from": 382,
+     "type": "ComfySwitchNode",
+     "output": "output"
+    }
+   }
+  },
+  {
+   "id": 362,
+   "type": "PrimitiveInt",
+   "title": "Duration",
+   "widgets_values": [
+    5,
+    "fixed"
+   ],
+   "inputs": {
+    "value": {
+     "from": "subgraph input",
+     "slot": 3
+    }
+   }
+  },
+  {
+   "id": 363,
+   "type": "PrimitiveBoolean",
+   "title": "Switch to Text to Video?",
+   "widgets_values": [
+    false
+   ],
+   "inputs": {}
+  },
+  {
+   "id": 365,
+   "type": "LTXVConditioning",
+   "title": "",
+   "widgets_values": [
+    24
+   ],
+   "inputs": {
+    "positive": {
+     "from": 364,
+     "type": "CLIPTextEncode",
+     "output": "CONDITIONING"
+    },
+    "negative": {
+     "from": 373,
+     "type": "CLIPTextEncode",
+     "output": "CONDITIONING"
+    },
+    "frame_rate": {
+     "from": 359,
+     "type": "ComfyMathExpression",
+     "output": "FLOAT"
+    }
+   }
+  },
+  {
+   "id": 385,
+   "type": "VAELoader",
+   "title": "",
+   "widgets_values": [
+    "ltx-2.5-video-vae-bf16.safetensors"
+   ],
+   "inputs": {
+    "vae_name": {
+     "from": "subgraph input",
+     "slot": 9
+    }
+   }
+  },
+  {
+   "id": 386,
+   "type": "VAELoader",
+   "title": "",
+   "widgets_values": [
+    "ltx-2.5-audio-vae-bf16.safetensors"
+   ],
+   "inputs": {
+    "vae_name": {
+     "from": "subgraph input",
+     "slot": 10
+    }
+   }
+  },
+  {
+   "id": 372,
+   "type": "PrimitiveInt",
+   "title": "Width",
+   "widgets_values": [
+    1280,
+    "fixed"
+   ],
+   "inputs": {
+    "value": {
+     "from": "subgraph input",
+     "slot": 4
+    }
+   }
+  },
+  {
+   "id": 373,
+   "type": "CLIPTextEncode",
+   "title": "",
+   "widgets_values": [
+    "pc game, console game, video game, cartoon, childish, ugly"
+   ],
+   "inputs": {
+    "clip": {
+     "from": 387,
+     "type": "CLIPLoader",
+     "output": "CLIP"
+    }
+   }
+  },
+  {
+   "id": 387,
+   "type": "CLIPLoader",
+   "title": "",
+   "widgets_values": [
+    "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+    "ltxv",
+    "default"
+   ],
+   "inputs": {
+    "clip_name": {
+     "from": "subgraph input",
+     "slot": 11
+    }
+   }
+  },
+  {
+   "id": 360,
+   "type": "PrimitiveInt",
+   "title": "Height",
+   "widgets_values": [
+    720,
+    "fixed"
+   ],
+   "inputs": {
+    "value": {
+     "from": "subgraph input",
+     "slot": 5
+    }
+   }
+  },
+  {
+   "id": 352,
+   "type": "KSamplerSelect",
+   "title": "",
+   "widgets_values": [
+    "euler_ancestral"
+   ],
+   "inputs": {}
+  },
+  {
+   "id": 339,
+   "type": "RandomNoise",
+   "title": "",
+   "widgets_values": [
+    900359092894726,
+    "randomize"
+   ],
+   "inputs": {
+    "noise_seed": {
+     "from": "subgraph input",
+     "slot": 6
+    }
+   }
+  },
+  {
+   "id": 397,
+   "type": "ManualSigmas",
+   "title": "",
+   "widgets_values": [
+    "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+   ],
+   "inputs": {}
+  },
+  {
+   "id": 361,
+   "type": "PrimitiveInt",
+   "title": "Frame Rate",
+   "widgets_values": [
+    24,
+    "fixed"
+   ],
+   "inputs": {
+    "value": {
+     "from": "subgraph input",
+     "slot": 7
+    }
+   }
+  },
+  {
+   "id": 371,
+   "type": "LatentUpscaleModelLoader",
+   "title": "",
+   "widgets_values": [
+    "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+   ],
+   "inputs": {
+    "model_name": {
+     "from": "subgraph input",
+     "slot": 12
+    }
+   }
+  },
+  {
+   "id": 388,
+   "type": "LTXVDualCFGGuider",
+   "title": "",
+   "widgets_values": [
+    1,
+    1
+   ],
+   "inputs": {
+    "model": {
+     "from": 384,
+     "type": "UNETLoader",
+     "output": "MODEL"
+    },
+    "positive": {
+     "from": 365,
+     "type": "LTXVConditioning",
+     "output": "positive"
+    },
+    "negative": {
+     "from": 365,
+     "type": "LTXVConditioning",
+     "output": "negative"
+    }
+   }
+  },
+  {
+   "id": 344,
+   "type": "SamplerCustomAdvanced",
+   "title": "",
+   "widgets_values": [],
+   "inputs": {
+    "noise": {
+     "from": 339,
+     "type": "RandomNoise",
+     "output": "NOISE"
+    },
+    "guider": {
+     "from": 388,
+     "type": "LTXVDualCFGGuider",
+     "output": "GUIDER"
+    },
+    "sampler": {
+     "from": 352,
+     "type": "KSamplerSelect",
+     "output": "SAMPLER"
+    },
+    "sigmas": {
+     "from": 397,
+     "type": "ManualSigmas",
+     "output": "SIGMAS"
+    },
+    "latent_image": {
+     "from": 377,
+     "type": "LTXVConcatAVLatent",
+     "output": "latent"
+    }
+   }
+  },
+  {
+   "id": 357,
+   "type": "LTXVImgToVideoInplace",
+   "title": "",
+   "widgets_values": [
+    0.7,
+    false
+   ],
+   "inputs": {
+    "vae": {
+     "from": 385,
+     "type": "VAELoader",
+     "output": "VAE"
+    },
+    "image": {
+     "from": 350,
+     "type": "LTXVPreprocess",
+     "output": "output_image"
+    },
+    "latent": {
+     "from": 356,
+     "type": "EmptyLTXVLatentVideo",
+     "output": "LATENT"
+    },
+    "bypass": {
+     "from": 363,
+     "type": "PrimitiveBoolean",
+     "output": "BOOLEAN"
+    }
+   }
+  },
+  {
+   "id": 366,
+   "type": "LTXVEmptyLatentAudio",
+   "title": "",
+   "widgets_values": [
+    97,
+    25,
+    1
+   ],
+   "inputs": {
+    "audio_vae": {
+     "from": 386,
+     "type": "VAELoader",
+     "output": "VAE"
+    },
+    "frames_number": {
+     "from": 378,
+     "type": "ComfyMathExpression",
+     "output": "INT"
+    },
+    "frame_rate": {
+     "from": 359,
+     "type": "ComfyMathExpression",
+     "output": "INT"
+    }
+   }
+  },
+  {
+   "id": 367,
+   "type": "LTXVSeparateAVLatent",
+   "title": "",
+   "widgets_values": [],
+   "inputs": {
+    "av_latent": {
+     "from": 344,
+     "type": "SamplerCustomAdvanced",
+     "output": "output"
+    }
+   }
+  },
+  {
+   "id": 377,
+   "type": "LTXVConcatAVLatent",
+   "title": "",
+   "widgets_values": [],
+   "inputs": {
+    "video_latent": {
+     "from": 357,
+     "type": "LTXVImgToVideoInplace",
+     "output": "latent"
+    },
+    "audio_latent": {
+     "from": 366,
+     "type": "LTXVEmptyLatentAudio",
+     "output": "Latent"
+    }
+   }
+  },
+  {
+   "id": 351,
+   "type": "ResizeImageMaskNode",
+   "title": "",
+   "widgets_values": [
+    "scale longer dimension",
+    1536,
+    "lanczos"
+   ],
+   "inputs": {
+    "input": {
+     "from": "subgraph input",
+     "slot": 0
+    }
+   }
+  },
+  {
+   "id": 353,
+   "type": "ComfyMathExpression",
+   "title": "",
+   "widgets_values": [
+    "a/2"
+   ],
+   "inputs": {
+    "values.a": {
+     "from": 372,
+     "type": "PrimitiveInt",
+     "output": "INT"
+    }
+   }
+  },
+  {
+   "id": 355,
+   "type": "ComfyMathExpression",
+   "title": "",
+   "widgets_values": [
+    "a/2"
+   ],
+   "inputs": {
+    "values.a": {
+     "from": 360,
+     "type": "PrimitiveInt",
+     "output": "INT"
+    }
+   }
+  },
+  {
+   "id": 350,
+   "type": "LTXVPreprocess",
+   "title": "",
+   "widgets_values": [
+    18
+   ],
+   "inputs": {
+    "image": {
+     "from": 351,
+     "type": "ResizeImageMaskNode",
+     "output": "resized"
+    }
+   }
+  },
+  {
+   "id": 356,
+   "type": "EmptyLTXVLatentVideo",
+   "title": "",
+   "widgets_values": [
+    768,
+    512,
+    97,
+    1
+   ],
+   "inputs": {
+    "width": {
+     "from": 353,
+     "type": "ComfyMathExpression",
+     "output": "INT"
+    },
+    "height": {
+     "from": 355,
+     "type": "ComfyMathExpression",
+     "output": "INT"
+    },
+    "length": {
+     "from": 378,
+     "type": "ComfyMathExpression",
+     "output": "INT"
+    }
+   }
+  },
+  {
+   "id": 348,
+   "type": "LTXVLatentUpsampler",
+   "title": "",
+   "widgets_values": [],
+   "inputs": {
+    "samples": {
+     "from": 367,
+     "type": "LTXVSeparateAVLatent",
+     "output": "video_latent"
+    },
+    "upscale_model": {
+     "from": 371,
+     "type": "LatentUpscaleModelLoader",
+     "output": "LATENT_UPSCALE_MODEL"
+    },
+    "vae": {
+     "from": 385,
+     "type": "VAELoader",
+     "output": "VAE"
+    }
+   }
+  },
+  {
+   "id": 349,
+   "type": "LTXVImgToVideoInplace",
+   "title": "",
+   "widgets_values": [
+    1,
+    false
+   ],
+   "inputs": {
+    "vae": {
+     "from": 385,
+     "type": "VAELoader",
+     "output": "VAE"
+    },
+    "image": {
+     "from": 350,
+     "type": "LTXVPreprocess",
+     "output": "output_image"
+    },
+    "latent": {
+     "from": 348,
+     "type": "LTXVLatentUpsampler",
+     "output": "LATENT"
+    },
+    "bypass": {
+     "from": 363,
+     "type": "PrimitiveBoolean",
+     "output": "BOOLEAN"
+    }
+   }
+  },
+  {
+   "id": 359,
+   "type": "ComfyMathExpression",
+   "title": "Math Expression (fps)",
+   "widgets_values": [
+    "a"
+   ],
+   "inputs": {
+    "values.a": {
+     "from": 361,
+     "type": "PrimitiveInt",
+     "output": "INT"
+    }
+   }
+  },
+  {
+   "id": 378,
+   "type": "ComfyMathExpression",
+   "title": "Math Expression (length)",
+   "widgets_values": [
+    "a * b + 1"
+   ],
+   "inputs": {
+    "values.a": {
+     "from": 362,
+     "type": "PrimitiveInt",
+     "output": "INT"
+    },
+    "values.b": {
+     "from": 361,
+     "type": "PrimitiveInt",
+     "output": "INT"
+    }
+   }
+  },
+  {
+   "id": 338,
+   "type": "RandomNoise",
+   "title": "",
+   "widgets_values": [
+    42,
+    "fixed"
+   ],
+   "inputs": {}
+  },
+  {
+   "id": 340,
+   "type": "LTXVConcatAVLatent",
+   "title": "",
+   "widgets_values": [],
+   "inputs": {
+    "video_latent": {
+     "from": 349,
+     "type": "LTXVImgToVideoInplace",
+     "output": "latent"
+    },
+    "audio_latent": {
+     "from": 367,
+     "type": "LTXVSeparateAVLatent",
+     "output": "audio_latent"
+    }
+   }
+  },
+  {
+   "id": 396,
+   "type": "ManualSigmas",
+   "title": "",
+   "widgets_values": [
+    "0.85, 0.7250, 0.4219, 0.0"
+   ],
+   "inputs": {}
+  },
+  {
+   "id": 391,
+   "type": "LTXVDualCFGGuider",
+   "title": "",
+   "widgets_values": [
+    1,
+    1
+   ],
+   "inputs": {
+    "model": {
+     "from": 384,
+     "type": "UNETLoader",
+     "output": "MODEL"
+    },
+    "positive": {
+     "from": 365,
+     "type": "LTXVConditioning",
+     "output": "positive"
+    },
+    "negative": {
+     "from": 365,
+     "type": "LTXVConditioning",
+     "output": "negative"
+    }
+   }
+  },
+  {
+   "id": 341,
+   "type": "KSamplerSelect",
+   "title": "",
+   "widgets_values": [
+    "euler_ancestral"
+   ],
+   "inputs": {}
+  },
+  {
+   "id": 368,
+   "type": "SamplerCustomAdvanced",
+   "title": "",
+   "widgets_values": [],
+   "inputs": {
+    "noise": {
+     "from": 338,
+     "type": "RandomNoise",
+     "output": "NOISE"
+    },
+    "guider": {
+     "from": 391,
+     "type": "LTXVDualCFGGuider",
+     "output": "GUIDER"
+    },
+    "sampler": {
+     "from": 341,
+     "type": "KSamplerSelect",
+     "output": "SAMPLER"
+    },
+    "sigmas": {
+     "from": 396,
+     "type": "ManualSigmas",
+     "output": "SIGMAS"
+    },
+    "latent_image": {
+     "from": 340,
+     "type": "LTXVConcatAVLatent",
+     "output": "latent"
+    }
+   }
+  },
+  {
+   "id": 369,
+   "type": "LTXVSeparateAVLatent",
+   "title": "",
+   "widgets_values": [],
+   "inputs": {
+    "av_latent": {
+     "from": 368,
+     "type": "SamplerCustomAdvanced",
+     "output": "output"
+    }
+   }
+  },
+  {
+   "id": 374,
+   "type": "VAEDecodeTiled",
+   "title": "",
+   "widgets_values": [
+    512,
+    64,
+    64,
+    16
+   ],
+   "inputs": {
+    "samples": {
+     "from": 369,
+     "type": "LTXVSeparateAVLatent",
+     "output": "video_latent"
+    },
+    "vae": {
+     "from": 385,
+     "type": "VAELoader",
+     "output": "VAE"
+    }
+   }
+  },
+  {
+   "id": 358,
+   "type": "LTXVAudioVAEDecode",
+   "title": "",
+   "widgets_values": [],
+   "inputs": {
+    "samples": {
+     "from": 369,
+     "type": "LTXVSeparateAVLatent",
+     "output": "audio_latent"
+    },
+    "audio_vae": {
+     "from": 386,
+     "type": "VAELoader",
+     "output": "VAE"
+    }
+   }
+  },
+  {
+   "id": 370,
+   "type": "CreateVideo",
+   "title": "",
+   "widgets_values": [
+    24,
+    8
+   ],
+   "inputs": {
+    "images": {
+     "from": 374,
+     "type": "VAEDecodeTiled",
+     "output": "IMAGE"
+    },
+    "audio": {
+     "from": 358,
+     "type": "LTXVAudioVAEDecode",
+     "output": "Audio"
+    },
+    "fps": {
+     "from": 359,
+     "type": "ComfyMathExpression",
+     "output": "FLOAT"
+    }
+   }
+  }
+ ]
+}

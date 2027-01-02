@@ -32,6 +32,16 @@ measured about 1.5, a walking fox about 48). Only what you start runs, one clip 
 Each item is strength:compression (compression 0 = off; it is used only when your ComfyUI has the
 LTXVPreprocess node). Put the best values into Settings as model_params, e.g.
 {"ltxv_2b": {"strength": 1.0, "img_compression": 0}}.
+
+The stronger model, LTX 2.5 (heavy: 25 to 80 minutes for a 5 s clip on an M1 Max), runs only when you
+name it. One real 3-second clip from your photo, at full quality (--quality preview stops after the
+first stage, at half size, in about a third of the time):
+
+    .venv/bin/python scripts/real_test.py --use-photo --photo "/path/to/photo.jpg" --video-model ltx25_22b --quality full
+
+Before it starts, the studio asks ComfyUI to free its memory and checks the free memory ComfyUI reports
+(about 32 GB is needed); with too little it stops with a plain message and never restarts ComfyUI. The
+clip step's own limit is then the model's time limit (3 hours) plus 10 minutes, unless --timeout says.
 """
 from __future__ import annotations
 
@@ -67,6 +77,8 @@ HINTS = [  # (text in the error, what it means in plain words)
     ("MPS", "The Mac's GPU backend (Metal/MPS) couldn't run part of this model. Starting ComfyUI with "
             "PYTORCH_ENABLE_MPS_FALLBACK=1 usually fixes it (scripts/start.sh does this)."),
     ("Float8", "This model file is fp8, which the Mac's GPU can't run. Use an fp16/bf16 or GGUF copy."),
+    ("Not enough free memory", "ComfyUI is holding memory from an earlier job, or other apps use it. Quit ComfyUI "
+                               "and start it again yourself, then run this again."),
     ("out of memory", "The Mac ran out of memory. Close other apps, or try a smaller model."),
     ("does not exist", "ComfyUI doesn't have a node or file this workflow needs (an add-on may be missing, or ComfyUI is older than expected)."),
     ("rejected the request", "ComfyUI refused the workflow before running it; the details above name the node."),
@@ -104,7 +116,7 @@ def load_main_settings(data_dir: Path) -> dict:
 
 
 def add_clip(studio: Studio, pid: str, sid: str, image_id: str, model_id: str, prompt: str, negative: str,
-             seed: int | None, params: dict | None) -> None:
+             seed: int | None, params: dict | None, quality: str | None = None) -> None:
     """Queue one clip of the test with this prompt, seed and (for --sweep) LTX-Video values."""
     from studio.projects import new_candidate
     ids = []
@@ -112,6 +124,8 @@ def add_clip(studio: Studio, pid: str, sid: str, image_id: str, model_id: str, p
     def fn(p):
         s = next(x for x in p["shots"] if x["id"] == sid)
         extra = {"params": workflows.clean_params(params)} if params else {}
+        if quality:
+            extra["quality"] = quality
         c = new_candidate("video", model_id, prompt, negative, seed, source_image_id=image_id, motion_intensity="medium",
                           **extra)
         s["videos"].append(c)
@@ -229,7 +243,10 @@ def main(argv=None) -> int:
     ap.add_argument("--comfy-dir")
     ap.add_argument("--models-dir")
     ap.add_argument("--director", action="store_true", help="use your director (Claude or ChatGPT) instead of the free offline one")
-    ap.add_argument("--timeout", type=float, default=45 * 60, help="per step, in seconds (default 45 min)")
+    ap.add_argument("--quality", choices=list(workflows.QUALITIES),
+                    help="for LTX 2.5: full (both stages, the default) or preview (first stage only, half size)")
+    ap.add_argument("--timeout", type=float, default=None,
+                    help="per step, in seconds (default 45 min; for a heavy model its own limit plus 10 min)")
     ap.add_argument("--data-dir", default=str(REPO / "data"), help="where your studio settings are (default ./data)")
     args = ap.parse_args(argv)
     try:
@@ -306,7 +323,7 @@ def main(argv=None) -> int:
                     print(f"  - {f['folder']}/{f['name']} (~{f.get('size_gb', '?')} GB)")
                 raise SystemExit(2)
             return m
-        ok = [m for m in models[kind] if m["installed"]]
+        ok = [m for m in models[kind] if m["installed"] and m.get("tier") != "heavy"]   # heavy: only when named
         return min(ok, key=lambda m: m.get("avg_seconds") or m.get("est_seconds") or 1e9) if ok else None
 
     if args.use_photo and not args.photo:
@@ -317,6 +334,27 @@ def main(argv=None) -> int:
     if video_model is None:
         print("\n" + studio.no_models_message("video"))
         return 2
+    quality = workflows.clip_quality(video_model, args.quality) if video_model.get("qualities") else None
+    if args.quality and not quality:
+        print(f"Note: {video_model['name']} has no qualities; --quality is ignored.")
+    clip_timeout = args.timeout or (float(video_model.get("time_limit_seconds") or 0) + 600
+                                    if video_model.get("time_limit_seconds") else 45 * 60)
+    args.timeout = args.timeout or 45 * 60
+    if video_model.get("tier") == "heavy":
+        q = studio.quality_info(video_model).get(quality) if quality else None
+        secs = workflows.clip_seconds_for(video_model, args.seconds)
+        when = (f"about {fmt(q['eta_seconds'])}" + (f" (rough, not timed on this Mac yet: {fmt(q['range_seconds'][0])} "
+                f"to {fmt(q['range_seconds'][1])})" if q.get("range_seconds") else " (measured on this Mac)")) if q else \
+            f"about {fmt(video_model.get('avg_seconds'))}"
+        print(f"\n{video_model['name']} is a heavy model: one {secs:g}-second "
+              f"{'preview' if quality == 'preview' else 'full-quality'} clip takes {when}.")
+        if secs < args.seconds:
+            print(f"  It makes at most {video_model['max_seconds']:g} seconds (6 seconds ran out of memory), so the "
+                  f"clip is {secs:g} seconds.")
+        if video_model.get("min_free_gb"):
+            print(f"  It needs about {video_model['min_free_gb']:g} GB free: ComfyUI is asked to free memory first.")
+        if video_model.get("license"):
+            print(f"  Licence: {video_model['license']}.")
     if image_model is None and photo is None:
         print("\n" + studio.no_models_message("image"))
         print('\nRun again with a photo to animate instead:  python3 scripts/real_test.py --photo "/path/to/photo.jpg"')
@@ -391,7 +429,7 @@ def main(argv=None) -> int:
         studio.select(pid, image["id"])
 
         # 3. clip(s) -----------------------------------------------------------------------
-        if sweep and video_model.get("family") != "ltxv":
+        if sweep and video_model.get("family") not in ("ltxv", "ltx25"):
             print(f"\nNote: strength and compression are LTX-Video settings; {video_model['name']} ignores them.")
         runs = sweep or [None]
         for i, params in enumerate(runs, 1):
@@ -399,13 +437,15 @@ def main(argv=None) -> int:
             head = f"[2/2] {args.seconds:g}-second clip" if not sweep else \
                 f"[clip {i}/{len(runs)}] strength {params['strength']:g}, compression " + \
                 (f"{params['img_compression']}" if params["img_compression"] else "off")
-            print(f"\n{head}: {uses(video_model)}  (usually ~{fmt(video_model.get('avg_seconds'))})" + notes(video_model))
+            print(f"\n{head}: {uses(video_model)}" + (f", {quality}" if quality else "")
+                  + f"  (usually ~{fmt(studio.eta_seconds(video_model['id'], quality))})" + notes(video_model))
             try:
-                add_clip(studio, pid, sid, image["id"], video_model["id"], args.motion, args.negative, args.seed, params)
-                clip = run_queue(studio, pid, "video", args.timeout, "clip")
+                add_clip(studio, pid, sid, image["id"], video_model["id"], args.motion, args.negative, args.seed, params,
+                         quality)
+                clip = run_queue(studio, pid, "video", clip_timeout, "clip")
             except RuntimeError as e:
                 clip = {"status": "failed", "error": str(e)}
-            step = {"step": "clip", "model": video_model["id"], "status": clip["status"],
+            step = {"step": "clip", "model": video_model["id"], "status": clip["status"], "quality": quality,
                     "seconds": clip.get("elapsed_seconds") or round(time.time() - t, 1), "error": clip.get("error"),
                     "seed": clip.get("seed"), "params": clip.get("params_used") or params}
             report["steps"].append(step)

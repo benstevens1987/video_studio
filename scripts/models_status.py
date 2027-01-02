@@ -58,6 +58,9 @@ def report(studio: Studio, refresh: bool = True) -> str:
             size = sum(f.get("size_gb", 0) for f in x["files"])
             if x["installed"]:
                 lines.append(f"  [installed] {x['name']}  ({x['id']})")
+                if x.get("tier") == "heavy":
+                    lines.append("              heavy: used only when you choose it (\"Try the stronger model\"); "
+                                 f"licence: {x.get('license', '?')}")
                 for sub in x["substitutes"]:
                     lines.append(f"              using your {sub['using']} for {sub['wanted']}")
                     if sub.get("warning"):
@@ -70,7 +73,8 @@ def report(studio: Studio, refresh: bool = True) -> str:
                     why = "needs the ComfyUI-GGUF custom node"
                 lines.append(f"  [{why}] {x['name']}  ({x['id']})  ~{x['download_gb']:.1f} GB to download"
                              f" (model total ~{size:.1f} GB){'  [off by default]' if not x.get('default') else ''}")
-                lines.append(f"              licence: {x.get('license', '?')}")
+                lines.append(f"              licence: {x.get('license', '?')}"
+                             + ("; heavy: used only when you choose it" if x.get("tier") == "heavy" else ""))
                 for f in x["missing_files"]:
                     extra = ""
                     if f.get("on_disk"):
