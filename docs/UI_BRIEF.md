@@ -386,7 +386,7 @@ toast when a round finishes.
 
 ### 5. Queue (`#/queue`)
 The running job on top with large progress, then pending jobs in order, each with project,
-shot, model, kind, ETA and "finishes in". Cancel per job, "Cancel all" (confirm), link to the
+shot (or, for a picture of one thing the video needs, that thing's name: task 06f), model, kind, ETA and "finishes in". Cancel per job, "Cancel all" (confirm), link to the
 candidate. An overall ETA. An empty state ("The GPU is idle").
 
 ### 6. Models (`#/models`)
@@ -460,7 +460,9 @@ to images". Uploads, links and style or motion references stay on the form as be
 Page two (Images, still step 1 of the bar). The idea is read once, straight after "Continue to images";
 opening the page never calls the director. If reading failed or the director was busy, a notice offers "Try
 again" (and "Make images of the whole idea"). While reading: "<ChatGPT|Claude|The director> is reading your
-idea…".
+idea…" (Claude for the Claude CLI and the Claude API director, ChatGPT for the Codex CLI). The bottom bar
+then says "Reading your idea…" or "We couldn’t read your idea yet." with no button; it says "Every thing
+has a picture." only when the list has things and each one is approved.
 
 Plan (states 03–06): "Check what’s in the video before you make any pictures." A table at 1440 px (icon,
 Name, Description, "Your photo · Optional", bin), stacked rows at 1023 px and under. Rows keep their inputs
@@ -468,13 +470,15 @@ across live updates, so typing and focus survive; every edit sends the whole lis
 second edit never undoes the first. The bin removes with Undo in a toast. "Add another" adds a blank row, up
 to 6 ("The list is full: up to 6 things. Remove one to add another."). The image model chooser sits in
 "Image models for these pictures" under the list; the bottom bar has the one "Make pictures" button with
-"N pictures · about X min on this Mac" and "Upload a photo and we’ll use it instead." The old "Make images"
+"N pictures · about X min on this Mac" and "Upload a photo and we’ll use it instead." The count and time
+come from the server for the ticked models (`GET things/pictures?models=`), which makes at most two per
+thing, quick ones first; until it answers the bar says "Working out the time…". The old "Make images"
 chooser and its button are hidden while the list is shown.
 
 Choose (07–11): summary cards link to each group ("Choose one", "Approved", "Your photo"), "N of M chosen".
 Each group: title, description, state, then picture cards (model name, "Reject" with Undo, "Approve" /
 "Approved", "Ask for a change" opening a field with "Send": a new picture with the change, the original
-kept) and an "Upload your own" drop tile (wrong type: "That file type can’t be used. Choose a JPG, PNG, GIF,
+kept; the words go to the director as feedback, the prompt isn't lengthened by them) and an "Upload your own" drop tile (wrong type: "That file type can’t be used. Choose a JPG, PNG, GIF,
 WebP, HEIC or AVIF photo."; over 25 MB: "Choose a photo up to 25 MB."; any earlier approval stays). A failed
 picture says "Picture failed" with "Try again" for that picture alone. A thing whose words changed after
 approval says "You changed the words after approving this picture, so it may no longer match." with "Make
@@ -489,3 +493,9 @@ thing (the red fox): no list and no scenes.
 
 Page one still has uploads, links and style or motion references on the form, so nothing that exists today
 became unreachable; moving the upload box to page two as the design shows is not done yet.
+
+Light theme: yellow is kept for fills (the primary button, chips, the progress fill in dark) and for text
+only in the dark theme. In the light theme every yellow text, link ("Add another", "Choose one", "Ask for a
+change"), selection border and the step bar's current step use `--primary-text`, a dark amber (#7A5C00,
+5.8:1 on the canvas, 6.3:1 on white: WCAG AA). The things panel uses the theme's own tokens, so the thing
+icons are dark on a light square in the light theme and light on a dark square in the dark one.
