@@ -583,6 +583,14 @@
   const fmtSize = (n) => n == null ? "" : n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`;
   const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
   const arCss = (ar) => (ar || "16:9").replace(":", " / ");
+  // Who reads the idea, in the words the design uses: ChatGPT when Codex is linked, Claude for Claude.
+  const directorName = () => {
+    const d = (state.health && state.health.director) || {};
+    const prov = d.provider || "";
+    if (prov === "codex_cli") return "ChatGPT";
+    if (prov === "claude_cli" || prov === "anthropic" || prov === "api") return "Claude";
+    return "The director";
+  };
   const ACTIVE = new Set(["queued", "running"]);
   // Server-side queue of director work (clip rounds, change requests) for a project.
   const pendingOf = (p, t) => ((p && p.pending) || []).filter((x) => x.t === t);
@@ -1189,7 +1197,7 @@
     const form = h("form", { class: "composer", novalidate: true },
       h("h1", { text: "What’s the video?" }),
       h("div", { class: "field" }, h("label", { class: "label", for: "desc", text: "Your idea" }), desc,
-        h("p", { class: "muted small", text: "Just the idea is enough. The director will fill in the gaps." })),
+        h("p", { class: "muted small idea-hint", text: "Just the idea is enough. The director will fill in the gaps." })),
       mustShow.el, setting.el, moreDetails,
       h("div", { class: "field" },
         h("label", { class: "label", for: "kind" }, "Kind of video", h("span", { class: "muted", text: "Optional" })),
@@ -1348,6 +1356,8 @@
         Object.assign(body.brief || body, briefExtras());
         let p = await api("POST", "/api/projects", body);
         if (!wantedKind) store.set(`vs.typeguess.${p.id}`, true); // the kind shown is the app's guess
+        // Read the idea into the things it needs, once, here (the images page never asks by itself).
+        try { p = await api("POST", `/api/projects/${p.id}/things/plan`); } catch (_) { /* the images page offers Try again */ }
         state.project = p;
         go(`/v/${p.id}/images`);
         Runner.bootstrap(p);
@@ -1880,85 +1890,231 @@
     const thingsBox = h("div");
     const make = h("button", { type: "button", class: "btn btn-primary", text: "Make images", hidden: true });
     bar.appendChild(make);
+    const thingBtn = h("button", { type: "button", class: "btn btn-primary", hidden: true });
+    bar.appendChild(thingBtn);
     const el = h("div", null, head.el,
       h("div", { class: "screen-head" }, h("div", null, h("h1", { text: "Choose your images" }), sub), kindPick.el),
       status, thingsBox, offerBox, emptyBox, grid, ask, bar);
 
-    // Page two (task 06f): what the video needs, a picture of each thing, then scenes.
-    let planAsked = false;
+    // Page two (task 06f): what the video needs, a picture of each thing, then scenes. The idea is read once,
+    // straight after "Continue to images" (the idea page asks); this page never calls the director by itself.
+    const THING_ICON = { person: "person", object: "bottle", place: "pin" };
+    const PHOTO_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp", "image/heic", "image/heif", "image/avif"];
+    const thingRows = new Map();       // thing id -> {el, name, descr, update}: kept, so typing and focus survive updates
+    const groupErr = new Map();        // thing id -> a photo error shown in its group
+    const changeOpen = new Set();      // picture ids whose "Ask for a change" field is open
+    const changeFields = new Map();    // picture id -> its field, kept so typing survives updates
+    const modelsBox = h("details", { class: "thing-models" });
+    let saveChain = Promise.resolve();
+    let planWanted = false;
+    const thingsActive = (p) => !!(p && p.things && ["planning", "unread", "planned", "pictures"].includes(p.things.status));
+    const tpost = (path, body) => api("POST", path, body || {}).then((out) => { state.project = out; update(); return out; }).catch(toastError);
+    // The list as the rows show it now (typed text included), so a second edit never undoes the first.
+    const rowItems = (t) => t.items.map((y) => {
+      const r = thingRows.get(y.id);
+      return { id: y.id, name: r ? r.name.value : y.name, description: r ? r.descr.value : y.description };
+    });
+    const saveList = (items) => {
+      saveChain = saveChain.then(() => api("PATCH", `/api/projects/${pid}/things`, { things: items }))
+        .then((out) => { state.project = out; update(); }).catch(toastError);
+      return saveChain;
+    };
+    function readIdea() {
+      planWanted = true;
+      tpost(`/api/projects/${pid}/things/plan`).finally(() => { planWanted = false; });
+    }
+    function uploadThingPhoto(x, f) {
+      groupErr.delete(x.id);
+      if (!PHOTO_TYPES.includes((f.type || "").toLowerCase()) && !/\.(jpe?g|png|gif|webp|heic|heif|avif)$/i.test(f.name)) {
+        groupErr.set(x.id, "That file type can’t be used. Choose a JPG, PNG, GIF, WebP, HEIC or AVIF photo."); update(); return;
+      }
+      if (f.size > 25 * 1024 * 1024) { groupErr.set(x.id, "Choose a photo up to 25 MB."); update(); return; }
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/references/upload?${new URLSearchParams({ filename: f.name })}`);
+      xhr.setRequestHeader("Content-Type", f.type || "application/octet-stream");
+      xhr.onload = () => {
+        const body = safeJson(xhr.responseText) || {};
+        if (xhr.status === 201) tpost(`/api/projects/${pid}/things/${x.id}/photo`, { reference_id: body.id });
+        else { groupErr.set(x.id, body.error || "Choose a JPG, PNG, GIF, WebP, HEIC or AVIF photo."); update(); }
+      };
+      xhr.onerror = () => { groupErr.set(x.id, "The upload didn’t reach the studio. Try again."); update(); };
+      xhr.send(f);
+    }
+    function uploadButton(x, cls, label) {
+      const file = h("input", { type: "file", accept: "image/jpeg,image/png,image/gif,image/webp,image/heic,image/avif", hidden: true,
+        "aria-label": `Upload your own photo of ${x.name}` });
+      file.onchange = () => { if (file.files[0]) uploadThingPhoto(x, file.files[0]); file.value = ""; };
+      return h("span", { class: "thing-upload" }, h("button", { type: "button", class: cls, onclick: () => file.click() }, icon("upload"), label), file);
+    }
+    function planRow(t, x) {
+      let r = thingRows.get(x.id);
+      if (!r) {
+        const name = h("input", { class: "input thing-name", type: "text", maxlength: 80, "aria-label": "Name" });
+        const descr = h("input", { class: "input", type: "text", maxlength: 300, "aria-label": "Description" });
+        const ic = h("span", { class: "thing-icon" });
+        const tail = h("div", { class: "thing-photo" });
+        const note = h("p", { class: "muted small thing-note" });
+        const remove = h("button", { type: "button", class: "btn btn-quiet btn-icon" }, icon("trash"));
+        const el = h("div", { class: "thing-row", "data-thing": x.id }, ic, name, descr, tail, remove, note);
+        name.value = x.name; descr.value = x.description;
+        r = { el, name, descr, ic, tail, note, remove, shown: { name: x.name, description: x.description } };
+        const save = () => { const cur = state.project && state.project.things; if (cur) saveList(rowItems(cur)); };
+        name.onchange = save; descr.onchange = save;
+        thingRows.set(x.id, r);
+      }
+      // Live updates change a field only when nobody is typing in it and it still shows what it showed.
+      for (const [inp, key] of [[r.name, "name"], [r.descr, "description"]]) {
+        if (document.activeElement !== inp && inp.value === r.shown[key]) inp.value = x[key];
+        r.shown[key] = x[key];
+      }
+      r.ic.replaceChildren(icon(THING_ICON[x.kind] || "image"));
+      r.remove.setAttribute("aria-label", `Remove ${x.name}`);
+      r.remove.onclick = () => {
+        const cur = state.project.things, before = rowItems(cur);
+        if (cur.items.length <= 1) { toast("Keep at least one thing."); return; }
+        saveList(before.filter((y) => y.id !== x.id)).then(() =>
+          toast(`Removed ${x.name}.`, { action: "Undo", timeout: 8000, onAction: () => saveList(before) }));
+      };
+      const own = x.approved_id && (t.images || []).some((c) => c.id === x.approved_id && c.source === "upload");
+      r.tail.replaceChildren(own ? h("span", { class: "chip", "data-tone": "ok" }, icon("check"), "Your photo") : uploadButton(x, "btn", "Upload your own"));
+      r.note.textContent = groupErr.get(x.id) || (x.kind === "person" ? "Only use a photo of someone who has agreed to it." : "");
+      r.note.className = groupErr.get(x.id) ? "error-text small thing-note" : "muted small thing-note";
+      return r.el;
+    }
+    function thingCard(p, t, x, c) {
+      const chosen = x.approved_id === c.id;
+      const ar = arCss(p.brief.aspect_ratio);
+      let media;
+      if (c.status === "done" && c.file_url) media = h("img", { src: c.file_url, alt: `${x.name}, ${modelName(c.model_id)}`, loading: "lazy" });
+      else if (c.status === "failed") media = h("div", { class: "thing-failed", role: "alert" }, icon("alert"), h("strong", { text: "Picture failed" }),
+        h("span", { class: "muted small", text: Logic.plainError(c.error, "Something went wrong making this picture.") }));
+      else media = h("div", { class: "thing-making" }, h("span", { class: "spinner", "aria-hidden": "true" }),
+        h("span", { class: "muted small", text: c.status === "running" ? `Making… ${Math.round((c.progress || 0) * 100)}%` : "Waiting its turn" }));
+      const kids = [h("div", { class: "thing-media", style: `aspect-ratio:${ar}` }, media),
+        h("strong", { class: "thing-model", text: c.source === "upload" ? "Your photo" : modelName(c.model_id) })];
+      if (c.status === "failed") {
+        kids.push(h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-selected", onclick: () => retryCandidate(p, c) }, icon("retry"), "Try again")));
+      } else if (c.status === "done") {
+        kids.push(h("div", { class: "thing-buttons" },
+          c.source === "upload" ? uploadButton(x, "btn", "Replace")
+            : h("button", { type: "button", class: "btn", onclick: () => rejectCandidate(p, c, `The ${x.name} picture`) }, icon("x"), "Reject"),
+          h("button", { type: "button", class: chosen ? "btn btn-chosen" : "btn", "aria-pressed": String(chosen),
+            onclick: () => tpost(`/api/projects/${pid}/things/${x.id}/approve`, { candidate_id: chosen ? null : c.id }) },
+          icon(chosen ? "check" : "plus"), chosen ? (c.source === "upload" ? "Your photo" : "Approved") : "Approve")));
+        if (c.source !== "upload") {
+          if (changeOpen.has(c.id)) {
+            if (!changeFields.has(c.id)) changeFields.set(c.id, h("input", { class: "input", type: "text", maxlength: 500, placeholder: "e.g. make the label green", "aria-label": `Change to ${x.name}` }));
+            const field = changeFields.get(c.id);
+            const send = () => {
+              const words = field.value.trim();
+              if (!words) { field.focus(); return; }
+              changeOpen.delete(c.id); changeFields.delete(c.id);
+              // A new picture with the change; the original is kept.
+              tpost(`/api/projects/${pid}/candidates/${c.id}/regenerate`, { prompt: `${c.prompt}. Change: ${words}` });
+            };
+            field.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); send(); } };
+            kids.push(h("div", { class: "ask-row" }, field, h("button", { type: "button", class: "btn btn-primary", text: "Send", onclick: send })));
+          } else {
+            kids.push(h("button", { type: "button", class: "link-btn", text: "Ask for a change", onclick: () => { changeOpen.add(c.id); update(); const fl = changeFields.get(c.id); if (fl) fl.focus(); } }));
+          }
+        }
+      }
+      return h("div", { class: `thing-card${chosen ? " chosen" : ""}`, "data-candidate": c.id }, kids);
+    }
+    function uploadTile(x) {
+      const file = h("input", { type: "file", accept: "image/jpeg,image/png,image/gif,image/webp,image/heic,image/avif", hidden: true });
+      file.onchange = () => { if (file.files[0]) uploadThingPhoto(x, file.files[0]); file.value = ""; };
+      const tile = h("div", { class: "dropzone thing-drop", tabindex: "0", role: "button", "aria-label": `Upload your own photo of ${x.name}` },
+        icon("upload"), h("strong", { text: "Upload your own" }), h("span", { class: "small" }, "Drop a photo here or ", h("span", { class: "browse", text: "browse" })));
+      tile.onclick = () => file.click();
+      tile.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); file.click(); } };
+      tile.ondragover = (e) => { e.preventDefault(); tile.classList.add("over"); };
+      tile.ondragleave = () => tile.classList.remove("over");
+      tile.ondrop = (e) => { e.preventDefault(); tile.classList.remove("over"); if (e.dataTransfer.files[0]) uploadThingPhoto(x, e.dataTransfer.files[0]); };
+      const err = groupErr.get(x.id);
+      return h("div", { class: "thing-card" }, tile, file,
+        h("p", { class: err ? "error-text small" : "muted small", role: err ? "alert" : null,
+          text: err || (x.kind === "person" ? "Only use a photo of someone who has agreed to it." : "Photos up to 25 MB · Approved straight away") }));
+    }
+    const groupState = (t, x) => {
+      const c = (t.images || []).find((y) => y.id === x.approved_id);
+      return c ? (c.source === "upload" ? "Your photo" : "Approved") : "Choose one";
+    };
     function thingPanel(p) {
       const t = p.things;
       if (!t) {
-        if (!planAsked && !p.busy && !(Logic.heroShot(p) || { images: [] }).images.length) {
-          planAsked = true;
-          api("POST", `/api/projects/${pid}/things/plan`).then((out) => { state.project = out; update(); }).catch(toastError);
-        }
-        return null;
+        // Only for a video that hasn't started its images: reading the idea is asked for, never by itself.
+        const shot = Logic.heroShot(p);
+        if ((shot && shot.images.length) || planWanted) return null;
+        if (p.busy) return h("p", { class: "status-line muted" }, `The director is busy (${p.busy.message}). You can read your idea when it’s done.`);
+        return h("div", { class: "notice" }, icon("spark"), h("div", null, h("strong", { text: "Work out what the video needs" }),
+          h("p", { text: "We read your idea and list each person, product and place that needs its own picture." }),
+          h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-selected", onclick: readIdea }, icon("retry"), "Read my idea"))));
       }
-      if (t.status === "planning") return h("p", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), "Reading your idea…");
+      if (t.status === "planning") return h("div", { class: "things-panel" }, h("p", { class: "status-line" }, h("span", { class: "spinner", "aria-hidden": "true" }), `${directorName()} is reading your idea…`));
+      if (t.status === "unread") return h("div", { class: "notice", role: "alert" }, icon("alert"), h("div", null,
+        h("strong", { text: "We couldn’t read your idea this time." }),
+        h("p", { text: p.busy ? `The director is busy (${p.busy.message}). Try again when it’s done.` : "Try again, or make images of the whole idea." }),
+        h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-selected", disabled: !!p.busy, onclick: readIdea }, icon("retry"), "Try again"),
+          h("button", { type: "button", class: "btn btn-quiet", text: "Make images of the whole idea", onclick: () => tpost(`/api/projects/${pid}/things/skip`) }))));
       if (t.status === "single" || t.status === "whole_scene") return null;
-      const post = (path, body) => api("POST", path, body || {})
-        .then((out) => { state.project = out; update(); }).catch(toastError);
-      const rows = t.items.map((x) => {
-        const name = h("input", { class: "input", type: "text", value: x.name, "aria-label": "Name" });
-        const descr = h("input", { class: "input", type: "text", value: x.description, "aria-label": "How it looks" });
-        const save = () => api("PATCH", `/api/projects/${pid}/things`, { things: t.items.map((y) => y.id === x.id
-          ? { id: y.id, name: name.value, description: descr.value } : { id: y.id, name: y.name, description: y.description }) })
-          .then((out) => { state.project = out; }).catch(toastError);
-        name.onchange = save; descr.onchange = save;
-        const remove = h("button", { type: "button", class: "btn btn-quiet", "aria-label": `Remove ${x.name}`, onclick: () =>
-          api("PATCH", `/api/projects/${pid}/things`, { things: t.items.filter((y) => y.id !== x.id).map((y) => ({ id: y.id, name: y.name, description: y.description })) })
-            .then((out) => { state.project = out; update(); }).catch(toastError) }, icon("trash"));
-        const file = h("input", { type: "file", accept: "image/jpeg,image/png,image/gif,image/webp,image/heic,image/avif", hidden: true });
-        file.onchange = () => {
-          const f = file.files[0];
-          if (!f) return;
-          if (f.size > 25 * 1024 * 1024) { toast("Choose a photo up to 25 MB.", { tone: "error" }); return; }
-          const xhr = new XMLHttpRequest();
-          xhr.open("POST", `/api/references/upload?${new URLSearchParams({ filename: f.name })}`);
-          xhr.setRequestHeader("Content-Type", f.type || "application/octet-stream");
-          xhr.onload = () => {
-            const body = safeJson(xhr.responseText) || {};
-            if (xhr.status === 201) post(`/api/projects/${pid}/things/${x.id}/photo`, { reference_id: body.id });
-            else toast(body.error || "Use a JPG, PNG, GIF, WebP, HEIC or AVIF photo.", { tone: "error" });
-          };
-          xhr.send(f);
-        };
-        const pics = (t.images || []).filter((c) => c.thing_id === x.id && c.status !== "cancelled");
-        const picRow = h("div", { class: "thing-pics" }, pics.map((c) => {
-          const chosen = x.approved_id === c.id;
-          const img = c.status === "done" && c.file_url ? h("img", { src: c.file_url, alt: `${x.name}`, loading: "lazy" })
-            : h("span", { class: "muted small", text: c.status === "failed" ? "Picture failed" : "Making…" });
-          return h("div", { class: `thing-pic${chosen ? " chosen" : ""}` }, img,
-            c.status === "done" ? h("button", { type: "button", class: chosen ? "btn" : "btn btn-primary", text: chosen ? (c.source === "upload" ? "Your photo" : "Approved") : "Approve",
-              onclick: () => post(`/api/projects/${pid}/things/${x.id}/approve`, { candidate_id: chosen ? null : c.id }) }) : null);
-        }));
-        return h("div", { class: "thing-row", "data-thing": x.id },
-          h("div", { class: "thing-fields" }, name, descr, x.why ? h("p", { class: "muted small", text: x.why }) : null,
-            x.kind === "person" ? h("p", { class: "muted small", text: "Only use a photo of someone who has agreed to it." }) : null),
-          h("div", { class: "actions" },
-            h("button", { type: "button", class: "btn", onclick: () => file.click() }, icon("upload"), x.approved_id ? "Replace" : "Upload your own"), file,
-            t.status !== "planned" && !x.approved_id ? h("button", { type: "button", class: "btn btn-quiet", text: "Try again", onclick: () => post(`/api/projects/${pid}/things/pictures`, { thing_id: x.id }) }) : null,
-            remove), picRow);
-      });
-      const add = h("button", { type: "button", class: "btn btn-quiet", onclick: () =>
-        api("PATCH", `/api/projects/${pid}/things`, { things: [...t.items.map((y) => ({ id: y.id, name: y.name, description: y.description })), { name: "New thing", description: "" }] })
-          .then((out) => { state.project = out; update(); }).catch(toastError) }, icon("plus"), "Add another");
-      const kids = [h("h2", { text: t.status === "planned" ? "Check what’s in the video before you make any pictures." : "Choose one picture of each thing" }), ...rows, add];
-      const allChosen = t.items.every((x) => x.approved_id);
+      if (t.status === "scenes") return scenesSummary(p, t);
       const combine = thingInfo && thingInfo.combine;
-      if (combine && !combine.available) {
-        kids.push(h("div", { class: "notice", "data-tone": "warn" }, icon("alert"), h("div", null,
-          h("strong", { text: "No combining model is installed" }), h("p", { text: combine.message }),
-          h("div", { class: "actions" }, h("button", { type: "button", class: "btn", text: "Check again", onclick: () => { thingKey = null; update(); } }),
-            h("button", { type: "button", class: "btn btn-primary", text: "Carry on with one picture of the whole scene", onclick: () => post(`/api/projects/${pid}/things/whole-scene`) })))));
-      } else if (t.status === "planned" || !allChosen) {
-        const n = thingInfo ? thingInfo.picture_count : 0;
-        kids.push(h("div", { class: "actions" }, thingInfo ? h("span", { class: "muted small", text: `${plural(n, "picture")} · about ${Logic.mins(thingInfo.estimate_seconds)}` }) : null,
-          t.status === "planned" ? h("button", { type: "button", class: "btn btn-primary", text: "Make pictures", onclick: () => post(`/api/projects/${pid}/things/pictures`) }) : null));
+      const kids = [];
+      if (t.status === "planned") {
+        kids.push(h("div", { class: "thing-head", "aria-hidden": "true" }, h("span"), h("span", { text: "Name" }), h("span", { text: "Description" }), h("span", { text: "Your photo · Optional" })));
+        kids.push(h("div", { class: "thing-rows" }, t.items.map((x) => planRow(t, x))));
+        const full = t.items.length >= 6;
+        kids.push(h("div", { class: "thing-add" }, h("button", { type: "button", class: "link-btn", disabled: full,
+          onclick: () => saveList([...rowItems(t), { name: "New thing", description: "" }]) }, icon("plus"), "Add another"),
+          full ? h("span", { class: "muted small", text: "The list is full: up to 6 things. Remove one to add another." }) : null));
+        if (combine && !combine.available) kids.push(missingNotice(combine));
+        else if (choices) { modelsBox.replaceChildren(h("summary", { text: "Image models for these pictures" }), chooserPanel()); kids.push(modelsBox); }
+      } else {
+        // Choosing: the summary links to each group.
+        const done = t.items.filter((x) => x.approved_id).length;
+        kids.push(h("nav", { class: "thing-summary", "aria-label": "Things in the video" }, t.items.map((x) =>
+          h("a", { class: "thing-sum", href: `#thing-${x.id}`, onclick: (e) => { e.preventDefault(); const g = document.getElementById(`thing-${x.id}`); if (g) g.scrollIntoView({ behavior: "smooth", block: "start" }); } },
+            h("span", { class: "thing-icon" }, icon(THING_ICON[x.kind] || "image")),
+            h("span", null, h("strong", { text: x.name }), h("span", { class: `thing-state${x.approved_id ? " ok" : ""}`, text: groupState(t, x) })),
+            icon("down", "i chev")))));
+        kids.push(h("div", { class: "thing-sumline" }, h("span", null, h("strong", { text: `${done} of ${t.items.length} chosen` }), h("span", { class: "muted small", text: " Your own photos are approved straight away." }))));
+        t.items.forEach((x) => {
+          const pics = (t.images || []).filter((c) => c.thing_id === x.id && c.status !== "cancelled" && !hidden.has(c.id) && c.approval !== "rejected");
+          const stale = x.stale ? h("div", { class: "notice", "data-tone": "warn" }, icon("alert"), h("div", null,
+            h("p", { text: "You changed the words after approving this picture, so it may no longer match." }),
+            h("div", { class: "actions" }, h("button", { type: "button", class: "btn", onclick: () => tpost(`/api/projects/${pid}/things/pictures`, { thing_id: x.id }) }, icon("retry"), "Make new pictures")))) : null;
+          const again = !pics.some((c) => ACTIVE.has(c.status)) && !x.approved_id
+            ? h("button", { type: "button", class: "link-btn", onclick: () => tpost(`/api/projects/${pid}/things/pictures`, { thing_id: x.id }) }, icon("retry"), "Make more") : null;
+          kids.push(h("section", { class: "thing-group", id: `thing-${x.id}`, "aria-labelledby": `thing-h-${x.id}` },
+            h("div", { class: "thing-group-head" }, h("div", null, h("h2", { id: `thing-h-${x.id}`, text: x.name }), h("p", { class: "muted small", text: x.description })),
+              h("span", { class: `thing-state${x.approved_id ? " ok" : ""}`, text: groupState(t, x) })),
+            stale, h("div", { class: "thing-cards" }, pics.map((c) => thingCard(p, t, x, c)), uploadTile(x)), again));
+        });
       }
-      if (allChosen && t.status !== "scenes") kids.push(h("div", { class: "actions" }, h("button", { type: "button", class: "btn btn-primary", text: "Make scenes", onclick: () => post(`/api/projects/${pid}/things/scenes`) })));
       return h("section", { class: "things-panel", "aria-label": "What the video needs" }, kids);
+    }
+    function missingNotice(combine) {
+      const m = combine.models && combine.models[0];
+      return h("div", { class: "notice", "data-tone": "warn" }, icon("alert"), h("div", null,
+        h("strong", { text: "The model that combines your pictures isn’t installed" }), h("p", { text: combine.message }),
+        m && m.command ? commandBlock(m.command) : null,
+        h("div", { class: "actions" },
+          m && m.url ? h("a", { class: "btn", href: m.url, target: "_blank", rel: "noopener", text: "View download" }) : null,
+          h("button", { type: "button", class: "btn", text: "Check again", onclick: () => { thingKey = null; update(); } }),
+          h("button", { type: "button", class: "btn btn-primary", text: "Carry on with one picture of the whole scene", onclick: () => tpost(`/api/projects/${pid}/things/whole-scene`) })),
+        h("p", { class: "muted small", text: "We’ll use your words alone. The picture may look different." })));
+    }
+    // After "Make scenes": the approved pictures, each a link back to its group, and what the review said.
+    function scenesSummary(p, t) {
+      const back = (x) => tpost(`/api/projects/${pid}/things/back`, { thing_id: x.id });
+      return h("section", { class: "things-panel", "aria-label": "Your approved pictures" },
+        h("div", { class: "thing-chosen" }, t.items.map((x) => {
+          const c = (t.images || []).find((y) => y.id === x.approved_id);
+          return h("button", { type: "button", class: "thing-chip", title: `Go back to ${x.name}`, onclick: () => back(x) },
+            c && c.file_url ? h("img", { src: c.file_url, alt: "" }) : h("span", { class: "thing-icon" }, icon(THING_ICON[x.kind] || "image")),
+            h("span", null, h("strong", { text: x.name }), h("span", { class: "muted small", text: "Change" })));
+        })));
     }
     let thingInfo = null, thingKey = null;
     function refreshThingInfo(p) {
@@ -1969,7 +2125,19 @@
       thingKey = key;
       api("GET", `/api/projects/${pid}/things/pictures`).then((out) => { if (thingKey === key) { thingInfo = out; update(); } }).catch(() => {});
     }
-
+    // The one "Make pictures" of the plan: the models ticked in the chooser, quick ones first.
+    function thingFooter(p) {
+      const t = p.things;
+      const todo = t.items.filter((x) => !x.approved_id).length;
+      const cp = choices && ticked ? Logic.chooserPlan(choices, [...ticked]) : null;
+      const per = cp && cp.model_ids.length ? Math.min(2, cp.model_ids.length) : (thingInfo ? (thingInfo.model_ids || []).length : 0);
+      const n = todo * per;
+      const secs = cp && cp.image_count ? Math.round(cp.estimate_seconds / cp.image_count * n) : (thingInfo ? thingInfo.estimate_seconds : 0);
+      const combine = thingInfo && thingInfo.combine;
+      return { text: n ? `${plural(n, "picture")} · about ${Logic.mins(secs)} on this Mac` : todo ? "Tick at least one image model." : "Every thing has your photo.",
+        note: "Upload a photo and we’ll use it instead.", disabled: (!n && todo > 0) || (combine && !combine.available) || !!p.busy,
+        models: cp ? cp.model_ids : null, allPhotos: !todo };
+    }
     // The model chooser (before the first images) and the offers after a round, from the server.
     let choices = null, choicesKey = null, ticked = null, starting = false;
     let imgPlan = null, imgPlanKey = null, offerComment = "";
@@ -2155,8 +2323,43 @@
       }
       if (p.name) document.title = `${p.name} · Images · Video Studio`;
       refreshThingInfo(p);
+      // Rows and fields are reused, so typing survives; moving them would drop the focus, so it is put back.
+      const ae = document.activeElement;
+      const keep = ae && thingsBox.contains(ae) && ae.tagName === "INPUT" ? { el: ae, a: ae.selectionStart, b: ae.selectionEnd } : null;
       const tp = thingPanel(p);
       thingsBox.replaceChildren(...(tp ? [tp] : []));
+      if (keep && keep.el.isConnected && document.activeElement !== keep.el) {
+        keep.el.focus({ preventScroll: true });
+        try { keep.el.setSelectionRange(keep.a, keep.b); } catch (_) { /* not a text field */ }
+      }
+      if (thingsActive(p)) {
+        // Page two's list and groups: the chooser belongs to the things' pictures, and the bar has one action.
+        refreshChoices(p);
+        grid.hidden = true; emptyBox.replaceChildren(); offerBox.replaceChildren(); ask.hidden = true;
+        make.hidden = true; next.hidden = true;
+        const t = p.things;
+        thingBtn.hidden = !["planned", "pictures"].includes(t.status);
+        sub.textContent = t.status === "planned" ? "Check what’s in the video before you make any pictures."
+          : t.status === "pictures" ? "Approve one picture for each, or upload your own." : "";
+        const combine = thingInfo && thingInfo.combine;
+        const allChosen = t.items.every((x) => x.approved_id);
+        if (t.status === "planned" && !allChosen) {
+          const f = thingFooter(p);
+          setKids(summary, h("span", null, icon("clock"), " ", f.text), h("small", { class: "eta", text: f.note }));
+          thingBtn.replaceChildren("Make pictures", icon("arrow"));
+          thingBtn.disabled = f.disabled || starting;
+          thingBtn.onclick = () => { starting = true; tpost(`/api/projects/${pid}/things/pictures`, f.models ? { models: f.models } : {}).finally(() => { starting = false; update(); }); };
+        } else {
+          const done = t.items.filter((x) => x.approved_id).length;
+          setKids(summary, allChosen ? "Every thing has a picture." : `${done} of ${t.items.length} chosen`,
+            h("small", { class: "eta", text: allChosen ? "Next we combine them into scene pictures." : "Approve one picture for each, or upload your own." }));
+          thingBtn.replaceChildren("Make scenes", icon("arrow"));
+          thingBtn.disabled = !allChosen || (combine && !combine.available) || !!p.busy || starting;
+          thingBtn.onclick = () => { starting = true; tpost(`/api/projects/${pid}/things/scenes`).finally(() => { starting = false; update(); }); };
+        }
+        return;
+      }
+      grid.hidden = false; thingBtn.hidden = true;
       // New or half-started project: finish setting it up (by itself only if nothing failed yet).
       const shot = Logic.heroShot(p);
       const bootFail = BootFail.get(pid);

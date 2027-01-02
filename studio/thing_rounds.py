@@ -99,9 +99,13 @@ class ThingsMixin:
             if t.get("status") == "planning":
                 raise ProjectError("Wait until the idea has been read.")
             if "things" in data:
-                items = T.clean_items(data["things"], t["items"])
+                # Removed things are kept a while, so Undo brings one back with its pictures and approval.
+                items = T.clean_items(data["things"], t["items"] + t.get("removed", []))
                 if not items:
                     raise ProjectError("Keep at least one thing, or carry on with one picture of the whole scene.")
+                kept = {x["id"] for x in items}
+                gone = [x for x in t["items"] if x["id"] not in kept]
+                t["removed"] = (gone + [x for x in t.get("removed", []) if x["id"] not in kept])[:T.MAX_THINGS]
                 t["items"] = items
                 if t.get("status") in ("planned", "single", "unread"):
                     t["status"] = "single" if len(items) < 2 else "planned"
@@ -292,6 +296,17 @@ class ThingsMixin:
                 s["description"] = T.whole_scene_prompt(t, p["brief"])[:1000]
                 s["description_by"] = "person"
             t["status"] = "whole_scene"
+        self.projects.mutate(pid, fn)
+        return self.projects.get(pid)
+
+    def back_to_thing(self, pid: str, tid: str | None = None) -> dict:
+        """From the scenes, go back to the things' groups (to change one picture). Approvals and scenes stay."""
+        def fn(p):
+            t = self._things(p)
+            if tid:
+                self._thing(p, tid)
+            if t.get("status") == "scenes":
+                t["status"] = "pictures"
         self.projects.mutate(pid, fn)
         return self.projects.get(pid)
 

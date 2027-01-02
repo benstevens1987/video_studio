@@ -495,6 +495,10 @@ def make_handler(refs: ReferenceStore, jobs: JobStore, studio: Studio | None = N
         def whole_scene(self, pid):
             self._json(200, self._need_studio().whole_scene(pid))
 
+        @route("POST", rf"/api/projects/{ID}/things/back")
+        def back_to_thing(self, pid):
+            self._json(200, self._need_studio().back_to_thing(pid, self._json_body().get("thing_id")))
+
         @route("POST", rf"/api/projects/{ID}/things/skip")
         def skip_things(self, pid):
             self._json(200, self._need_studio().skip_things(pid))
