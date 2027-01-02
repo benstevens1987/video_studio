@@ -37,8 +37,7 @@ The stronger model, LTX 2.5 (heavy: 25 to 80 minutes for a 5 s clip on an M1 Max
 name it. One real 3-second clip from your photo, at full quality (--quality preview stops after the
 first stage, at half size, in about a third of the time):
 
-    .venv/bin/python scripts/real_test.py --use-photo --photo "/path/to/photo.jpg" \
-        --video-model ltx25_22b --quality full
+    .venv/bin/python scripts/real_test.py --use-photo --photo "/path/to/photo.jpg" --video-model ltx25_22b --quality full
 
 Before it starts, the studio asks ComfyUI to free its memory and checks the free memory ComfyUI reports
 (about 32 GB is needed); with too little it stops with a plain message and never restarts ComfyUI. The
