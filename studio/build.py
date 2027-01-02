@@ -664,7 +664,7 @@ class BuildMixin:
                 _, base_c = find_candidate(p2, base or "")
                 extra = {"init_image_id": base, "denoise": b2["denoise"]} if base and _usable(base_c) else {}
                 # The same person and the same bottle in every shot that shows them (task 06f).
-                thing_refs = self.shot_thing_refs(p2, s2, model)
+                thing_refs = self.shot_thing_refs(p2, s2, model, has_base=bool(extra.get("init_image_id")))
                 if thing_refs:
                     extra["reference_image_ids"] = thing_refs
                 c = new_candidate("image", model["id"], pr.get("prompt", ""), pr.get("negative_prompt", ""),

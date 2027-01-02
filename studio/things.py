@@ -65,9 +65,20 @@ COMBINERS = [
 ]
 
 # Objects worth a picture of their own: "a bottle of beer", "a can of cola", "the red trainers".
-_CONTAINER = re.compile(r"\b(?:an?|the|one|his|her|their|some)?\s*((?:\w+\s)?(?:bottle|can|glass|cup|mug|pint|jar|box|"
-                        r"bag|pack|packet|tin|tub|bar|slice|bowl|plate)s?\s+of\s+(?:\w+\s)?\w+)", re.I)
-_OBJECT = re.compile(r"\b(?:an?|the|one|his|her|their)\s+((?:[a-z]+\s)?(?:burger|pizza|car|bike|bicycle|phone|watch|"
+_STOP = r"(?:at|in|on|with|by|from|to|into|onto|near|under|over|inside|outside|while|and|as|for|during|behind)"
+_CONTAINER = re.compile(rf"\b(?:an?|the|one|his|her|their|some)?\s*((?:(?!{_STOP}\b)\w+\s)?(?:bottle|can|glass|cup|mug|pint|"
+                        rf"jar|box|bag|pack|packet|tin|tub|bar|slice|bowl|plate)s?\s+of\s+(?:(?!{_STOP}\b)\w+\s)?"
+                        rf"(?!{_STOP}\b)\w+)", re.I)
+_TRAIL = re.compile(rf"\s+{_STOP}$", re.I)
+# People the general word list doesn't know: "a bartender pours a pint".
+_MORE_PEOPLE = re.compile(r"\b(bartenders?|barman|barmen|barmaid|barmaids|barkeeps?|bar staff|publican|landlord|landlady|"
+                          r"drinkers?|shopper|shoppers|driver|drivers|rider|riders|player|players|host|hostess)\b", re.I)
+# "bar" as a place, not a chocolate bar or a bar of soap.
+_PLACE = re.compile(r"\b(?<!chocolate )(?<!candy )(?<!snack )(?<!cereal )(?<!granola )(?<!protein )(?<!energy )"
+                    r"(?<!soap )(?<!gold )(?<!sweet )(?<!nut )(?<!toolbar )bar(?! of)\b|\b(pub|kitchen|street|town|city|beach|room|"
+                    r"office|park|forest|shop|cafe|café|studio|garden|stadium|field|mountain|restaurant|house|home|club|"
+                    r"market)\b", re.I)
+_OBJECT = re.compile(r"\b(?:an?|the|one|his|her|their)\s+((?:[a-z]+\s)?(?:chocolate bar|burger|pizza|car|bike|bicycle|phone|watch|"
                      r"trainers|sneakers|shoes|handbag|bag|perfume|lipstick|laptop|headphones|guitar|camera|"
                      r"sandwich|cake|ice cream|coffee|tea|beer|wine|drink|bottle|umbrella|hat|jacket|dress))\b", re.I)
 _BRANDY = re.compile(r"\b(alcohol|beer|lager|ale|wine|whisky|whiskey|vodka|gin|rum|cider|cocktail|champagne|"
@@ -88,10 +99,9 @@ def must_show_list(brief: dict) -> list[str]:
 
 def guess_kind(name: str) -> str:
     text = name or ""
-    if ideas._PEOPLE.search(text):
+    if ideas._PEOPLE.search(text) or _MORE_PEOPLE.search(text):
         return "person"
-    if re.search(r"\b(bar|pub|kitchen|street|town|city|beach|room|office|park|forest|shop|cafe|café|studio|"
-                 r"garden|stadium|field|mountain|restaurant|house|home|club|market)\b", text, re.I):
+    if _PLACE.search(text) and not _CONTAINER.search(text):
         return "place"
     return "object"
 
@@ -141,8 +151,11 @@ def offline_plan(brief: dict) -> dict:
     for n in must_show_list(b):
         add(n, n, "You asked for it to be shown.", by="person")
     action = ideas.person_action(desc)
-    if ideas._PEOPLE.search(desc) or action:
+    if ideas._PEOPLE.search(desc) or _MORE_PEOPLE.search(desc) or action:
+        named = _MORE_PEOPLE.search(desc)
         who = {"drink": "The drinker", "eat": "The eater"}.get(action or "", "The person")
+        if named and not named.group(1).lower().endswith("s"):
+            who = "The " + named.group(1).lower()
         add(who, "an adult in their late twenties, casual clothes, natural look",
             "They appear in most shots, so they must look the same.", "person")
     product = _clean(b.get("product"), 120)
@@ -151,8 +164,8 @@ def offline_plan(brief: dict) -> dict:
             "The product must look right in every shot.", "object")
     for rx in (_CONTAINER, _OBJECT):
         for m in rx.finditer(desc):
-            name = _clean(m.group(1))
-            if name and not ideas._PEOPLE.search(name) and guess_kind(name) != "place":
+            name = re.sub(r"^(?:an?|the|one|some)\s+", "", _TRAIL.sub("", _clean(m.group(1))), flags=re.I)
+            if name and guess_kind(name) != "person" and guess_kind(name) != "place":
                 add(name[:1].upper() + name[1:], name + f", {PLAIN_LABEL}" if not _brand_words(b) else name,
                     "It is what the video is about.", "object")
                 break
@@ -215,6 +228,25 @@ def thing_prompt(t: dict, brief: dict) -> str:
 THING_NEGATIVE = "cropped, cut off, busy background, several objects, text, watermark, logo, child, teenager"
 
 
+def logo_allowed(brief: dict, t: dict | None = None) -> bool:
+    """A real label or logo is kept only when the person named the brand or uploaded its logo."""
+    b = brief or {}
+    brand = b.get("brand") or {}
+    if brand.get("logo_reference_id") or _clean(brand.get("name")):
+        return True
+    words = " ".join([*(must_show_list(b)), _clean(b.get("product"))] + ([t["name"], t["description"]] if t else []))
+    return bool(re.search(r"\b(logo|brand|branded)\b", words, re.I))
+
+
+def negative_for(brief: dict, t: dict | None = None, scene: bool = False) -> str:
+    neg = THING_NEGATIVE
+    if scene:
+        neg = neg.replace(", several objects", "")
+    if logo_allowed(brief, t):
+        neg = neg.replace(", logo", "")
+    return neg
+
+
 def combine_split(items: list[dict], limit: int) -> tuple[list[dict], list[dict]]:
     """Which things go in as pictures and which are left to the words: places first, then the rest."""
     ordered = [t for t in items if t["kind"] != "place"] + [t for t in items if t["kind"] == "place"]
@@ -254,6 +286,8 @@ def clean_items(data, old: list[dict]) -> list[dict]:
     if not isinstance(data, list):
         raise ProjectError("things must be a list.")
     by_id = {t["id"]: t for t in old}
+    if len([x for x in data if isinstance(x, dict) and _clean(x.get("name"))]) > MAX_THINGS:
+        raise ProjectError(f"The list is full: a video can have up to {MAX_THINGS} things. Remove one to add another.")
     out = []
     for x in data[:MAX_THINGS]:
         if not isinstance(x, dict):
@@ -270,9 +304,13 @@ def clean_items(data, old: list[dict]) -> list[dict]:
             t["kind"] = x["kind"]
         if changed:
             t["by"] = "person"
+            # The approved picture is kept, but it may no longer match the new words (an own photo is
+            # the real thing, so it stays as it is).
+            if t.get("approved_id") and not t.get("approved_upload"):
+                t["stale"] = True
         out.append(t)
     return out
 
 
 def new_thing_candidate(t: dict, model_id: str, brief: dict) -> dict:
-    return new_candidate("image", model_id, thing_prompt(t, brief), THING_NEGATIVE, thing_id=t["id"])
+    return new_candidate("image", model_id, thing_prompt(t, brief), negative_for(brief, t), thing_id=t["id"])

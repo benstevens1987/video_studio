@@ -241,14 +241,17 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                 changed = False
                 if p.get("busy"):
                     p["busy"], changed = None, True
+                if ThingsMixin.reset_planning(p):   # the plan call was cut off (task 06f)
+                    changed = True
                 for item in p.get("pending", []):
                     if item.get("running"):  # its director call was cut off: run it again
                         item["running"], changed = False, True
                 b = p.get("build") or {}
                 if b.get("status") == "joining":   # the join was cut off: join again
                     b["status"], changed = "running", True
-                for s in p["shots"]:
-                    for c in s["images"] + s["videos"]:
+                groups = list(p["shots"]) + ([p["things"]] if isinstance(p.get("things"), dict) else [])
+                for s in groups:
+                    for c in s.get("images", []) + s.get("videos", []):
                         if c["status"] in ACTIVE:
                             c.update(status="queued", progress=0.0, stage="queued")
                             # Work of a paused whole-video build waits for Resume (see build.py).
@@ -796,12 +799,14 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
         director.last_usage = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
 
     def _run_director(self, pid: str, action: str, message: str, work, done, pending_id: str | None = None,
-                      error_extra: dict | None = None, on_error=None) -> None:
+                      error_extra: dict | None = None, on_error=None, always=None) -> None:
         """Run ``work(director, project_snapshot)`` in a thread, then ``done(project, result)`` under lock.
 
         ``pending_id``: the ``p["pending"]`` item this call runs; it is removed when the call ends,
         and the next waiting item starts (see ``_advance``). ``on_error(project, message)`` runs under
-        lock when the call fails, to record the failure somewhere that outlives ``last_error``."""
+        lock when the call fails, to record the failure somewhere that outlives ``last_error``.
+        ``always(project)`` runs under lock however the call ended (done, failed, cancelled); it is not
+        run when the director was busy and the call never started (that raises ProjectError)."""
         def start(p):
             if p.get("busy"):
                 raise ProjectError(f"The director is busy ({p['busy']['message']}). Try again in a moment.")
@@ -880,6 +885,11 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             try:
                 run()
             finally:
+                if always is not None and not (self._stop and stop.is_set()):
+                    try:
+                        self.projects.mutate(pid, always, persist=False)
+                    except Exception:  # noqa: BLE001 - the project may be gone
+                        pass
                 if (self._director_live.get(pid) or {}).get("event") is stop:
                     self._director_live.pop(pid, None)
                 self._advance(pid)  # the director is free again: start the next waiting item
@@ -1340,12 +1350,16 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
             if not rejected:
                 if c.get("approval") == "rejected":
                     c["approval"] = None
+                    if c.get("thing_id"):
+                        self._thing_rejected(p, c, False)   # Undo gives the approval back
                 return
             if c["status"] in ACTIVE:
                 self._cancel_candidate(p, c)
             c["approval"], c["favorite"] = "rejected", False
             if reason:
                 c["reject_reason"] = reason
+            if c.get("thing_id"):
+                self._thing_rejected(p, c, True)
             if c["kind"] == "image":
                 if s.get("chosen_image_id") == cid:
                     s["chosen_image_id"] = None
@@ -1398,7 +1412,7 @@ class Studio(BuildMixin, ImageRoundsMixin, ThingsMixin):
                 seed = c["seed"] if keep_seed and i == 0 else (
                     int(payload["seed"]) if isinstance(payload.get("seed"), int) and i == 0 else None)
                 keep = ("init_reference_id", "init_image_id", "denoise", "motion_intensity", "source_image_id",
-                        "quality", "thing_id", "reference_image_ids", "scene")
+                        "quality", "thing_id", "thing_ids", "reference_image_ids", "scene")
                 if not payload.get("feedback"):
                     keep += ("motion_summary", "take", "params")   # the same take again (e.g. after a failure)
                 extra = {k: c.get(k) for k in keep if c.get(k) is not None}

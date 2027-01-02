@@ -58,8 +58,9 @@ class ThingsMixin:
             self.projects.log(p, f"Read the idea: it needs {len(plan['things'])} thing(s): {names}.")
 
         def start(p):
-            p["things"] = {**(p.get("things") or {}), "status": "planning", "items": (p.get("things") or {}).get("items", []),
-                           "images": (p.get("things") or {}).get("images", []), "videos": []}
+            old = p.get("things") if isinstance(p.get("things"), dict) else {}
+            p["things"] = {**old, "status": "planning", "before": old.get("status") or "unread",
+                           "items": old.get("items", []), "images": old.get("images", []), "videos": []}
         self.projects.mutate(pid, start, persist=False)
 
         def failed(p, message):
@@ -67,8 +68,29 @@ class ThingsMixin:
                 plan = T.offline_plan(p["brief"])   # the studio never stops here: simple rules instead
                 p["things"].update(status="single" if plan["single"] else "planned", items=plan["things"],
                                    scene=plan["scene"], source="offline")
-        self._run_director(pid, "things_plan", "Reading your idea", work, done, on_error=failed)
+
+        def always(p):
+            # Busy, cancelled, or any other way the call ended without an answer: never leave "planning".
+            self.reset_planning(p)
+        try:
+            self._run_director(pid, "things_plan", "Reading your idea", work, done, on_error=failed, always=always)
+        except Exception:
+            self.projects.mutate(pid, always, persist=False)
+            raise
         return self.projects.get(pid)
+
+    @staticmethod
+    def reset_planning(p: dict) -> bool:
+        """``status`` "planning" only while the plan call runs: back to what it was (or "unread", with a
+        button to read the idea again). Also run at startup."""
+        t = p.get("things")
+        if not isinstance(t, dict) or t.get("status") != "planning":
+            return False
+        before = t.pop("before", None)
+        if before in (None, "planning"):
+            before = ("single" if len(t["items"]) < 2 else "planned") if t.get("items") else "unread"
+        t["status"] = before
+        return True
 
     def update_things(self, pid: str, data: dict) -> dict:
         """Rename, edit, remove or add things, or change the scene. Pictures of a removed thing stay on disk."""
@@ -81,7 +103,7 @@ class ThingsMixin:
                 if not items:
                     raise ProjectError("Keep at least one thing, or carry on with one picture of the whole scene.")
                 t["items"] = items
-                if t.get("status") in ("planned", "single"):
+                if t.get("status") in ("planned", "single", "unread"):
                     t["status"] = "single" if len(items) < 2 else "planned"
             if "scene" in data:
                 t["scene"] = T._clean(data["scene"], 600)
@@ -104,7 +126,7 @@ class ThingsMixin:
             data = src.read_bytes()
             (self.projects.assets_dir(pid) / name).write_bytes(data)
             size = media.image_size(data[:65536]) or (None, None)
-            c.update(status="done", progress=1.0, stage="done", file=name, media_type=ref.media_type,
+            c.update(status="done", progress=1.0, stage="done", file=name, media_type=ref.media_type, reference_id=ref.id,
                      width=size[0], height=size[1], finished_at=now(), title=ref.title, approval="approved")
             for x in t["images"]:
                 if x.get("thing_id") == tid and x["status"] in ("queued",):
@@ -121,8 +143,25 @@ class ThingsMixin:
             if x.get("thing_id") == thing["id"] and x is not c and x.get("approval") == "approved":
                 x["approval"] = None
         thing["approved_id"] = c["id"] if c else None
+        thing["approved_upload"] = bool(c and c.get("source") == "upload")
+        thing.pop("stale", None)   # a new choice matches the words it was chosen for
         if c:
             c["approval"] = "approved"
+            c.pop("unapproved_by_reject", None)
+
+    def _thing_rejected(self, p: dict, c: dict, rejected: bool) -> None:
+        """Rejecting the approved picture of a thing clears the approval (scenes and the build never use a
+        rejected picture); Undo gives it back when nothing else was chosen meanwhile."""
+        t = p.get("things") if isinstance(p.get("things"), dict) else None
+        thing = next((x for x in (t or {}).get("items", []) if x["id"] == c.get("thing_id")), None)
+        if thing is None:
+            return
+        if rejected and thing.get("approved_id") == c["id"]:
+            thing["approved_id"], thing["approved_upload"] = None, False
+            thing.pop("stale", None)
+            c["unapproved_by_reject"] = True
+        elif not rejected and c.pop("unapproved_by_reject", None) and not thing.get("approved_id"):
+            self._set_thing_choice(t, thing, c)
 
     def approve_thing(self, pid: str, tid: str, cid: str | None) -> dict:
         """Approve one picture per thing (replaces the earlier choice); ``cid`` None un-approves."""
@@ -229,7 +268,7 @@ class ThingsMixin:
             r = self._new_round(s, "first", [model], [], "scenes")
             new = []
             for _ in range(count):
-                c = new_candidate("image", model["id"], prompt, T.THING_NEGATIVE.replace(", several objects", ""),
+                c = new_candidate("image", model["id"], prompt, T.negative_for(p["brief"], scene=True),
                                   reference_image_ids=[x["approved_id"] for x in pictured], scene=True,
                                   thing_ids=[x["id"] for x in t["items"]], round_id=r["id"])
                 s["images"].append(c)
@@ -267,11 +306,13 @@ class ThingsMixin:
     @staticmethod
     def approved_things(p: dict) -> list[dict]:
         t = p.get("things") if isinstance(p.get("things"), dict) else None
-        if not t or t.get("status") not in ("pictures", "scenes"):
+        if not t or t.get("status") in (None, "single", "whole_scene", "unread", "planning"):
             return []
-        return [x for x in t["items"] if x.get("approved_id")]
+        # Approved with pictures made here or only with own photos; never a rejected or unfinished one.
+        ok = {c["id"] for c in t.get("images", []) if c.get("status") == "done" and not is_rejected(c)}
+        return [x for x in t["items"] if x.get("approved_id") in ok]
 
-    def shot_thing_refs(self, p: dict, s: dict, model: dict) -> list[str]:
+    def shot_thing_refs(self, p: dict, s: dict, model: dict, has_base: bool = False) -> list[str]:
         """The approved pictures of the things a later shot shows (its ``things``), for a model that takes
         reference pictures; nothing for one that doesn't."""
         if not model.get("references"):
@@ -280,5 +321,6 @@ class ThingsMixin:
         ids = s.get("things")
         if ids is None:
             ids = T.shot_things(s.get("description") or "", list(items.values()))
-        limit = int(model.get("max_references") or 4) - 1   # one place is kept for the approved base image
+        # Every slot the model has; one is kept for the approved base image when the shot starts from one.
+        limit = int(model.get("max_references") or 4) - (1 if has_base else 0)
         return [items[i]["approved_id"] for i in ids if i in items][:max(1, limit)]
