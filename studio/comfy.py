@@ -120,6 +120,18 @@ class ComfyClient:
             return None
         return found
 
+    def has_node(self, class_type: str) -> bool:
+        """Whether the running ComfyUI has this node type (``/object_info/<name>`` is empty when it
+        doesn't). Remembered per run; False when ComfyUI can't be asked."""
+        cache = self.__dict__.setdefault("_nodes_seen", {})
+        if class_type not in cache:
+            try:
+                info = self._req("GET", f"/object_info/{class_type}", timeout=5)
+                cache[class_type] = isinstance(info, dict) and class_type in info
+            except ComfyError:
+                return False
+        return cache[class_type]
+
     def upload_image(self, path: Path) -> str:
         boundary = uuid.uuid4().hex
         name = f"vs_{uuid.uuid4().hex[:8]}_{Path(path).name}"
@@ -308,6 +320,9 @@ class MockComfy:
 
     def upload_image(self, path: Path) -> str:
         return Path(path).name
+
+    def has_node(self, class_type: str) -> bool:
+        return True   # demo mode: every node "exists" (nothing runs)
 
     def run(self, graph: dict, on_progress=None, cancelled=None) -> list[tuple[bytes, str]]:
         nodes = graph.values()

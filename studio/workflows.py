@@ -22,6 +22,21 @@ VIDEO_SIZES = {
     "svd": {"16:9": (1024, 576), "9:16": (576, 1024), "1:1": (768, 768), "4:5": (640, 768)},
 }
 VIDEO_PREFIX = "video_studio/clip"
+# Used when a motion prompt comes without a negative prompt. Only artefacts: nothing here bans movement
+# (a negative with "fast motion" or "camera shake" kept real LTX-Video clips nearly still).
+DEFAULT_VIDEO_NEGATIVE = ("low quality, worst quality, deformed, distorted, disfigured, motion smear, motion artifacts, "
+                          "morphing, extra legs, extra limbs, extra tail, flicker, cartoon, text, watermark, logo")
+# Per-model values that can be tuned without code (the setting ``model_params``, or a clip's own
+# ``params``): name -> (lowest, highest, type). For LTX-Video:
+#   strength         how strongly the start image is kept (LTXVImgToVideo). 1.0 (the default) keeps the
+#                    clip on the picture the person approved; ComfyUI's own example uses 0.15, which
+#                    moved a little more smoothly on a real test but changed the fox's coat and the
+#                    background, so it isn't the default.
+#   img_compression  LTXVPreprocess compression of the start image (0 = off, the default). ComfyUI's LTX
+#                    2.x examples use 18-35; on LTX-Video 2B 0.9.5 35 gave no clear gain in a real test.
+#                    Used only when the running ComfyUI has the LTXVPreprocess node.
+TUNABLE = {"strength": (0.0, 1.0, float), "img_compression": (0, 100, int)}
+PREPROCESS_NODE = "LTXVPreprocess"
 IMAGE_PREFIX = "video_studio/image"
 
 
@@ -127,9 +142,25 @@ def build_upscale(model: dict, image: str, overrides: dict | None = None) -> dic
 
 # -- video ----------------------------------------------------------------
 
+def clean_params(values: dict | None) -> dict:
+    """Only the ``TUNABLE`` values, each in range (out-of-range numbers are clamped; others dropped)."""
+    out = {}
+    for k, v in (values or {}).items():
+        if k not in TUNABLE or isinstance(v, bool):
+            continue
+        lo, hi, kind = TUNABLE[k]
+        try:
+            out[k] = max(lo, min(hi, kind(v)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def build_video(model: dict, prompt: str, negative: str, seed: int, aspect: str,
                 start_image: str, seconds: float = 3.0, overrides: dict | None = None,
-                legacy_save: bool = False) -> dict:
+                legacy_save: bool = False, nodes: set | None = None) -> dict:
+    """``nodes``: node types the running ComfyUI has, when known. Optional nodes (LTXVPreprocess) are
+    only used when it is known to have them."""
     p = {**model.get("params", {}), **(overrides or {})}
     fam = model["family"]
     fps = int(model.get("fps", 24))
@@ -138,15 +169,20 @@ def build_video(model: dict, prompt: str, negative: str, seed: int, aspect: str,
     files = {f["folder"]: f["name"] for f in model["files"]}
     g = Graph()
     img = g.add("LoadImage", image=start_image)
-    negative = negative or "worst quality, blurry, jittery, distorted, watermark, text artifacts"
+    negative = negative or DEFAULT_VIDEO_NEGATIVE
 
     if fam == "ltxv":
         ckpt = g.add("CheckpointLoaderSimple", ckpt_name=files["checkpoints"])
         clip = g.add("CLIPLoader", clip_name=files["text_encoders"], type="ltxv")
         pos = g.add("CLIPTextEncode", text=prompt, clip=out(clip))
         neg = g.add("CLIPTextEncode", text=negative, clip=out(clip))
-        i2v = g.add("LTXVImgToVideo", positive=out(pos), negative=out(neg), vae=out(ckpt, 2), image=out(img),
-                    width=w, height=h, length=length, batch_size=1, strength=1.0)
+        tuned = clean_params(p)
+        start = out(img)
+        compression = tuned.get("img_compression", 0)
+        if compression and PREPROCESS_NODE in (nodes or ()):
+            start = out(g.add(PREPROCESS_NODE, image=start, img_compression=int(compression)))
+        i2v = g.add("LTXVImgToVideo", positive=out(pos), negative=out(neg), vae=out(ckpt, 2), image=start,
+                    width=w, height=h, length=length, batch_size=1, strength=float(tuned.get("strength", 1.0)))
         cond = g.add("LTXVConditioning", positive=out(i2v, 0), negative=out(i2v, 1), frame_rate=float(fps))
         sched = g.add("LTXVScheduler", steps=int(p["steps"]), max_shift=2.05, base_shift=0.95,
                       stretch=True, terminal=0.1, latent=out(i2v, 2))

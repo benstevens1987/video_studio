@@ -134,7 +134,8 @@ VIDEO_MODELS = [
         "memory_gb": 16,
         "license": "LTX-Video Open Weights License",
         "fps": 24, "frame_step": 8,
-        "params": {"steps": 8, "cfg": 1.0, "sampler": "euler"},
+        # strength / img_compression: see workflows.TUNABLE (tuned per model with the setting model_params).
+        "params": {"steps": 8, "cfg": 1.0, "sampler": "euler", "strength": 1.0, "img_compression": 0},
         "files": [{"folder": "checkpoints", "name": "ltxv-2b-0.9.8-distilled.safetensors", "size_gb": 6.3,
                    "url": f"{HF}/Lightricks/LTX-Video/resolve/main/ltxv-2b-0.9.8-distilled.safetensors"},
                   T5XXL],
@@ -151,7 +152,7 @@ VIDEO_MODELS = [
         "memory_gb": 16,
         "license": "LTX-Video Open Weights License",
         "fps": 24, "frame_step": 8,
-        "params": {"steps": 30, "cfg": 3.0, "sampler": "euler"},
+        "params": {"steps": 30, "cfg": 3.0, "sampler": "euler", "strength": 1.0, "img_compression": 0},
         "files": [{"folder": "checkpoints", "name": "ltx-video-2b-v0.9.5.safetensors", "size_gb": 6.3,
                    "url": f"{HF}/Lightricks/LTX-Video/resolve/main/ltx-video-2b-v0.9.5.safetensors"},
                   T5XXL],
@@ -296,7 +297,10 @@ class ModelRegistry:
                 for m in json.loads(extra.read_text() or "[]"):
                     if not isinstance(m, dict) or not m.get("id"):
                         continue
-                    merged = {**self._models.get(m["id"], {}), **m}  # partial override of a built-in is fine
+                    base = self._models.get(m["id"], {})
+                    merged = {**base, **m}  # partial override of a built-in is fine
+                    if isinstance(m.get("params"), dict) and isinstance(base.get("params"), dict):
+                        merged["params"] = {**base["params"], **m["params"]}   # e.g. {"params": {"strength": 0.6}}
                     if merged.get("family") not in FAMILIES or not merged.get("files"):
                         continue
                     merged["kind"] = FAMILIES[merged["family"]]

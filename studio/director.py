@@ -32,6 +32,7 @@ import base64
 import json
 from typing import Any
 
+from . import motion
 from .projects import LOOK_FIELDS, is_advert, video_type_of
 
 # USD per million tokens: (input, output, cache-read multiplier of the input price).
@@ -149,14 +150,32 @@ STYLE_GUIDES = {
                 "render short text: put any exact on-image words in double quotes, otherwise say 'no text'. "
                 "Negative prompt is ignored: return an empty string."),
 }
+# Real LTX-Video clips barely left the start image when the prompt said the subject "stands", "holds
+# still" or "slowly turns its head" and the negative banned "fast motion" and "camera shake"; with a
+# walking prompt and a negative of artefacts only, the same picture and seed clearly moved.
 VIDEO_GUIDE = ("Image-to-video model. The start frame is fixed (the chosen still), so do NOT re-describe "
-               "everything: briefly name the subject, then describe in present tense ONE clear motion for "
-               "a short shot (length given below): subject action, camera move (slow push-in, orbit, dolly, rack focus...), "
-               "and any light/atmosphere change (steam, reflections, particles). Keep it physically plausible "
-               "and consistent with the image. 40-80 words. Negative prompt: artefacts to avoid (morphing, "
-               "jitter, warped text, extra limbs, flicker).")
+               "everything: name the subject briefly, then describe in present tense the MAIN ACTION of the idea "
+               "(what the description says is happening: 'a fox exploring' walks, sniffs and looks around), "
+               "already visibly under way within the first second and carried on through the whole shot, in "
+               "the order it happens, with a camera move that fits the action (tracking alongside, following "
+               "behind, pushing in as it comes closer...) and the background motion that follows from it "
+               "(scenery sliding past, snow, steam, reflections). The movement must be clearly visible: never "
+               "write that the subject stands, holds still, pauses or only breathes or blinks, and never ask "
+               "for slow, subtle or minimal motion, unless the person asked for a still scene. Keep it physically "
+               "plausible and consistent with the image, and end with the look and 'natural speed'. 60-110 "
+               "words. Example of the kind of prompt that works: 'A red fox walks steadily forward through fresh "
+               "snow on a quiet old-town street at night, lifting each paw high and placing it down, its shoulders "
+               "rolling and its bushy tail swaying behind it. It keeps walking past the camera, its head turning "
+               "to follow a sound as it goes. The camera tracks sideways alongside the fox at eye level, and the "
+               "stone walls slide past in the blurred background. Snowflakes fall through the cold blue light. "
+               "Realistic wildlife footage, natural speed.' Negative prompt: only visual artefacts to avoid "
+               "(low quality, deformed, distorted, morphing, extra limbs, flicker, text, watermark); never ban "
+               "movement: no 'fast motion', 'camera shake', 'movement' or anything like them.")
 SVD_GUIDE = ("Stable Video Diffusion ignores text. Return an empty prompt and empty negative; instead pick "
-             "motion_intensity: 'low' (subtle parallax, calm or premium shots), 'medium', or 'high'.")
+             "motion_intensity: 'medium' or 'high' for a shot with action, 'low' (subtle parallax) only for a "
+             "still scene the person asked for.")
+STILL_SCENE = ("The person asked for a still scene: keep the subject still and let only the camera or the "
+               "atmosphere move gently. That is what they want here.")
 
 # What a director should aim for with each kind of video.
 TYPE_GUIDES = {
@@ -339,6 +358,15 @@ def _prompts_schema(ids: list[str], with_motion: bool = False) -> dict:
     return _obj({"prompts": {"type": "array", "items": _obj(item)}})
 
 
+def _video_prompts_schema(ids: list[str]) -> dict:
+    """Motion prompts: one item per take of each model. ``take`` numbers a model's takes from 0;
+    ``summary`` says in a few words what the take does (shown on the clip)."""
+    item = {"model_id": {"type": "string", "enum": ids}, "take": {"type": "integer"}, "summary": STR,
+            "prompt": STR, "negative_prompt": STR,
+            "motion_intensity": {"type": "string", "enum": ["low", "medium", "high"]}}
+    return _obj({"prompts": {"type": "array", "items": _obj(item)}})
+
+
 def _review_schema(ids: list[str]) -> dict:
     return _obj({
         "reviews": {"type": "array", "items": _obj({
@@ -476,30 +504,58 @@ class PromptDirector(BaseDirector):
         return self._call("plan_image_prompts", content, _plan_prompts_schema([m["id"] for m in models]))
 
     def review(self, brief, references, concept, shot, items, kind="image"):
+        """``items``: (candidate id, picture bytes, media type, model name) each; for clips the bytes may
+        be a list of frames in order, ``[(bytes, media type, seconds), ...]``, and the model name may
+        carry the measured movement."""
         blocks = []
         for cid, data, mtype, model_name in items:
-            blocks += self._images([(f"Candidate {cid} (model: {model_name})", data, mtype)])
-        what = "still images" if kind == "image" else "video clips (shown as a middle frame)"
+            if isinstance(data, list):
+                n = len(data)
+                blocks.append({"type": "text", "text": f"Candidate {cid} (model: {model_name}): {n} frames in "
+                                                       f"order, from the start of the clip to the end."})
+                blocks += self._images([(f"Candidate {cid}, frame {i} of {n}" + (f" (at {t:.1f} s)" if t is not None else ""),
+                                         fd, fm) for i, (fd, fm, t) in enumerate(data, 1)])
+            else:
+                blocks += self._images([(f"Candidate {cid} (model: {model_name})", data, mtype)])
+        what = "still images" if kind == "image" else \
+            "video clips (each shown as frames in order from start to end, so you can judge the movement)"
+        judge = "how well it will animate" if kind == "image" else \
+            ("the movement (is the main action clearly happening from the start and carried through, smooth "
+             "and natural, with bodies, faces and objects staying intact? a clip that barely moves is a flaw)")
         blocks.append({"type": "text", "text": (
             f"Brief:\n{brief_text(brief, references)}\n\n{_concept_text(concept, shot)}\n\n"
             f"Review these candidate {what} as a creative director choosing the best one for this shot of "
             f"the {_noun(brief)}. Score each 1-10 on brief fit, composition, realism/craft, "
-            f"{'brand fit' if is_advert(brief) else 'fit with the concept and mood'} and how well it will animate. Name the "
+            f"{'brand fit' if is_advert(brief) else 'fit with the concept and mood'} and {judge}. Name the "
             f"best one (pick_id) and give a one-paragraph summary. Be concrete and honest about flaws "
             f"(warped hands, garbled text, plastic skin"
             f"{', wrong product details' if is_advert(brief) else ', inconsistent characters'}).")})
         return self._call("review", blocks, _review_schema([i[0] for i in items]), effort="medium")
 
-    def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0):
+    def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0, takes=None):
+        """Motion prompts for each model, in one call. ``takes``: {model id: how many takes} (default 1
+        each); several takes of one model get clearly different movements, each a complete prompt."""
+        takes = {m["id"]: max(1, int((takes or {}).get(m["id"], 1))) for m in models}
         guide = "\n".join(f"- {m['id']} ({m['name']}): {SVD_GUIDE if m.get('prompt_style') == 'none' else VIDEO_GUIDE}"
                           for m in models)
+        counts = "; ".join(f"{m['id']}: {takes[m['id']]} take{'s' if takes[m['id']] > 1 else ''}" for m in models)
+        several = any(n > 1 for n in takes.values())
+        ask = (f"Write image-to-video prompts to animate the start frame into a ~{clip_seconds:g} second shot of "
+               f"the {_noun(brief)}. Follow any 'motion' reference notes in the brief.\n{guide}\n\n"
+               f"Takes per model: {counts}. Return one item per take: model_id, take (0, 1, ... for each model), "
+               f"summary (3-6 plain words on what the take does, e.g. 'Walks past the camera'), prompt, "
+               f"negative_prompt and motion_intensity (your best guess for models that use text too).")
+        if several:
+            ask += (" Several takes of one model must show clearly different movements of the same main action, "
+                    "each a complete prompt written from scratch, not the same prompt with a sentence added "
+                    "(for example: take 0 walks past the camera as it tracks alongside; take 1 turns and trots "
+                    "away as the camera follows behind). For Stable Video Diffusion, give each take a different "
+                    "motion_intensity.")
+        if motion.wants_still(brief, shot, references):
+            ask += " " + STILL_SCENE
         content = (self._images([("The chosen start frame:", still[0], still[1])]) if still else []) + [
-            {"type": "text", "text": (
-                f"Brief:\n{brief_text(brief, references)}\n\n{_concept_text(concept, shot)}\n\n"
-                f"Write an image-to-video prompt per model to animate the start frame into a "
-                f"~{clip_seconds:g} second shot of the {_noun(brief)}. Follow any 'motion' reference notes in the brief.\n{guide}\n"
-                f"For models that use text, set motion_intensity to your best guess as well.")}]
-        return self._call("video_prompts", content, _prompts_schema([m["id"] for m in models], with_motion=True))
+            {"type": "text", "text": f"Brief:\n{brief_text(brief, references)}\n\n{_concept_text(concept, shot)}\n\n{ask}"}]
+        return self._call("video_prompts", content, _video_prompts_schema([m["id"] for m in models]))
 
     def refine(self, brief, model, kind, prompt, negative, feedback, image=None, concept=None):
         guide = (SVD_GUIDE if model.get("prompt_style") == "none" else VIDEO_GUIDE) if kind == "video" else \
@@ -823,6 +879,46 @@ def _spread(descs: list[str], cams: list[str], n: int) -> list[dict]:
     return out
 
 
+# The offline director's movements, one per take: the main action already under way, carried through,
+# with a camera move that follows it. {s}/{subj}: the subject; {action}: the shot's description.
+OFFLINE_MOVES = (
+    {"summary": "Moves past the camera", "svd": "medium", "text": (
+        "{lead}{s} is already moving as the shot begins and keeps going for all {secs} seconds, travelling "
+        "steadily forward through the scene and past the camera, every step and movement clearly visible. The "
+        "camera tracks sideways alongside at eye level and the background slides past.")},
+    {"summary": "Turns and heads away", "svd": "high", "text": (
+        "{lead}From the first moment {subj} turns and heads away into the scene, moving briskly and "
+        "keeping going to the end of the shot. The camera follows behind, moving with it, and the scenery "
+        "opens up ahead.")},
+    {"summary": "Crosses the frame", "svd": "medium", "text": (
+        "{lead}{s} crosses the frame from one side to the other in one continuous movement, already in "
+        "motion as the shot starts. The camera pans smoothly to keep it in frame as the setting moves "
+        "behind it.")},
+)
+OFFLINE_PRODUCT_MOVES = (
+    {"summary": "Turns as the camera orbits", "svd": "medium", "text": (
+        "{lead}{s} turns steadily on its axis from the first frame, catching the light on every surface, "
+        "while the camera orbits around it for all {secs} seconds and the reflections sweep across it.")},
+    {"summary": "Push-in as light sweeps", "svd": "high", "text": (
+        "{lead}The camera pushes in from a wide view to a close-up of {subj} in one continuous move, "
+        "starting at once, as a band of light sweeps across it and the background drifts past.")},
+    {"summary": "Rises into frame", "svd": "medium", "text": (
+        "{lead}{s} rises smoothly into the frame from below and settles at the centre while the camera "
+        "tilts up with it, the light sliding across its surfaces as it moves.")},
+)
+OFFLINE_STILL_MOVES = (
+    {"summary": "Still, gentle push-in", "svd": "low", "text": (
+        "{lead}{s} stays still, as asked, while the camera pushes in gently and the light and atmosphere "
+        "drift softly through the scene.")},
+    {"summary": "Still, slow drift", "svd": "low", "text": (
+        "{lead}{s} stays still, as asked; the camera drifts slowly sideways and the air moves softly "
+        "around it.")},
+)
+SVD_SUMMARIES = {"low": "Subtle movement", "medium": "Medium movement", "high": "Strong movement"}
+OFFLINE_VIDEO_NEGATIVE = ("low quality, worst quality, deformed, distorted, disfigured, morphing, motion artifacts, "
+                          "extra limbs, flicker, text, watermark, logo")
+
+
 class OfflineDirector(BaseDirector):
     """Template-based director: no API, no cost, decent starting prompts."""
     name = "offline"
@@ -923,33 +1019,52 @@ class OfflineDirector(BaseDirector):
                 "summary": "Automatic review needs the Claude director: install Claude Code, run claude in Terminal "
                            "and sign in with your Claude plan."}
 
-    def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0):
-        cam = (shot or {}).get("camera") or "slow push-in"
+    def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0, takes=None):
+        """A complete motion prompt per take: the main action under way from the first moment and carried
+        through, a camera move that follows it, and a different movement for each take of a model."""
         ad = is_advert(brief)
         subj = (brief.get("product") or "the product") if ad else (_subject(brief) or "the subject")
+        # "Opening image: the fox steps out" -> "The fox steps out" (the offline beats start with a label).
+        action = _clean((shot or {}).get("description"))
+        head, sep, tail = action.partition(": ")
+        if sep and tail and len(head.split()) <= 4:
+            action = tail[:1].upper() + tail[1:]
+        action = action or subj
         look = "high-end commercial look" if ad else f"cinematic {kind_label(brief)} look"
         c = concept or {}
         mood = _clean(c.get("mood"))
         if mood:
             look = f"{mood} mood, {look}"
         # From the approved theme, on shots after the first.
-        light = _clean(c.get("lighting")) or "soft light glides across the surfaces"
+        light = _clean(c.get("lighting"))
         style = _clean(c.get("camera_style"))
         rec = _recurring_text(c.get("recurring"))
+        still_scene = motion.wants_still(brief, shot, references)
+        moves = OFFLINE_STILL_MOVES if still_scene else (OFFLINE_PRODUCT_MOVES if ad else OFFLINE_MOVES)
+        secs = f"{clip_seconds:g}"
         prompts = []
         for m in models:
-            if m.get("prompt_style") == "none":
-                prompts.append({"model_id": m["id"], "prompt": "", "negative_prompt": "", "motion_intensity": "low"})
-            else:
-                prompts.append({"model_id": m["id"], "prompt": (
-                    f"{subj} stays the focus of the frame. Over about {clip_seconds:g} seconds the camera "
-                    f"performs a smooth {cam} while {light.rstrip('.')} and subtle atmosphere "
-                    f"drifts through the scene."
+            n = max(1, int((takes or {}).get(m["id"], 1)))
+            for t in range(n):
+                mv = moves[t % len(moves)]
+                if m.get("prompt_style") == "none":
+                    prompts.append({"model_id": m["id"], "take": t, "summary": SVD_SUMMARIES[mv["svd"]],
+                                    "prompt": "", "negative_prompt": "",
+                                    "motion_intensity": "low" if still_scene else mv["svd"]})
+                    continue
+                s = subj[:1].upper() + subj[1:]
+                first, _, rest = subj.partition(" ")
+                mid = (first.lower() + " " + rest) if first in ("A", "An", "The") and rest else subj
+                lead = "" if action.rstrip(".").lower() == subj.lower() else action.rstrip(".") + ". "
+                text = mv["text"].format(s=s, subj=mid, lead=lead, secs=secs)
+                prompts.append({"model_id": m["id"], "take": t, "summary": mv["summary"], "prompt": (
+                    text
+                    + (f" {light.rstrip('.')}." if light else "")
                     + (f" Camera style: {style.rstrip('.')}." if style else "")
                     + (f" Keep {rec.rstrip('.')} unchanged." if rec else "")
-                    + f" Cinematic, steady, {look}."),
-                    "negative_prompt": "morphing, warping, jitter, flicker, distorted text, extra limbs, low quality",
-                    "motion_intensity": "medium"})
+                    + f" {look[:1].upper() + look[1:]}, natural speed."),
+                    "negative_prompt": "" if still_scene else OFFLINE_VIDEO_NEGATIVE,
+                    "motion_intensity": "low" if still_scene else "high" if t % 2 else "medium"})
         return {"prompts": prompts}
 
     def refine(self, brief, model, kind, prompt, negative, feedback, image=None, concept=None):
@@ -1126,3 +1241,73 @@ def normalise_prompts(result: dict, models: list[dict]) -> dict[str, dict[str, A
         p = by_id.get(m["id"]) or fallback
         out[m["id"]] = {k: v for k, v in p.items() if k != "model_id"}
     return out
+
+
+INTENSITIES = ("low", "medium", "high")
+
+
+def _same_words(a: str, b: str) -> bool:
+    norm = lambda t: " ".join(str(t or "").lower().split()).strip(" .")  # noqa: E731
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def normalise_video_prompts(result: dict, models: list[dict], takes: dict | None = None, still: bool = False,
+                            fallback: dict | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Map the director's motion prompts to ``{model_id: [take 0, take 1, ...]}``, each take
+    ``{prompt, negative_prompt, motion_intensity, summary}``.
+
+    Every take is a complete prompt of its own: a take that is missing, empty or word for word the same
+    as an earlier take of that model is filled from ``fallback`` (the offline director's answer for the
+    same takes) when given. Negative prompts lose any words that ban movement (``motion.clean_negative``)
+    unless the person asked for a still scene. Stable Video Diffusion takes get different intensities."""
+    items = [p for p in (result or {}).get("prompts", []) if isinstance(p, dict)]
+    spare = normalise_video_prompts(fallback, models, takes, still) if fallback else {}
+    first_any = next((p for p in items if p.get("prompt")), None)
+    out: dict[str, list[dict]] = {}
+    for m in models:
+        n = max(1, int((takes or {}).get(m["id"], 1)))
+        textless = m.get("prompt_style") == "none"
+        mine = [p for p in items if p.get("model_id") == m["id"]]
+        by_take: dict[int, dict] = {}
+        loose = []
+        for p in mine:
+            t = p.get("take")
+            if isinstance(t, int) and not isinstance(t, bool) and 0 <= t < n and t not in by_take:
+                by_take[t] = p
+            else:
+                loose.append(p)
+        for t in range(n):              # answers without a usable take number fill the gaps in order
+            if t not in by_take and loose:
+                by_take[t] = loose.pop(0)
+        chosen: list[dict] = []
+        for t in range(n):
+            p = by_take.get(t)
+            usable = p is not None and (textless or p.get("prompt"))
+            if usable and not textless and any(_same_words(p.get("prompt"), c["prompt"]) for c in chosen):
+                usable = False          # the same prompt again is not a different take
+            if not usable:
+                p = (spare.get(m["id"]) or [None] * n)[t] if spare else None
+                if p is None:
+                    p = (chosen[0] if chosen else None) or (first_any if t == 0 else None) or \
+                        {"prompt": "", "negative_prompt": ""}
+            intensity = p.get("motion_intensity") if p.get("motion_intensity") in INTENSITIES else "medium"
+            chosen.append({"prompt": str(p.get("prompt") or "") if not textless else "",
+                           "negative_prompt": motion.clean_negative(str(p.get("negative_prompt") or ""), still)
+                           if not textless else "",
+                           "motion_intensity": intensity,
+                           "summary": " ".join(str(p.get("summary") or "").split())[:60]})
+        if textless and n > 1:
+            used: set = set()
+            for c in chosen:
+                if c["motion_intensity"] in used:
+                    c["motion_intensity"] = next((x for x in ("medium", "high", "low") if x not in used),
+                                                 c["motion_intensity"])
+                    c["summary"] = SVD_SUMMARIES[c["motion_intensity"]]
+                used.add(c["motion_intensity"])
+        out[m["id"]] = chosen
+    return out
+
+
+def first_takes(prompts: dict[str, list[dict]]) -> dict[str, dict]:
+    """``{model_id: take 0}``, the shape ``shot["video_prompts"]`` keeps."""
+    return {mid: dict(v[0]) for mid, v in prompts.items() if v}

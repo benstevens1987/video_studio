@@ -385,9 +385,9 @@ class ReviewFixTests(Base):
                 seen.append(("image", shot["id"], concept))
                 return super().image_prompts(brief, references, concept, shot, models, ref_images)
 
-            def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0):
+            def video_prompts(self, brief, references, concept, shot, models, still, clip_seconds=3.0, takes=None):
                 seen.append(("video", shot["id"], concept))
-                return super().video_prompts(brief, references, concept, shot, models, still, clip_seconds)
+                return super().video_prompts(brief, references, concept, shot, models, still, clip_seconds, takes)
         s._director_override = Recording()
         pid = self.approved()
         second = s.projects.get(pid)["shots"][1]["id"]

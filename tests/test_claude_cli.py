@@ -117,7 +117,7 @@ class MethodTests(CliBase):
         self.check_call(D._plan_prompts_schema(["juggernaut_xl"]))
         r = d.video_prompts(BRIEF, [], None, {"description": "Dawn"}, VID, (PNG, "image/png"), clip_seconds=3)
         self.assertEqual(r["prompts"][0]["motion_intensity"], "low")
-        self.check_call(D._prompts_schema(["ltxv_2b"], with_motion=True))
+        self.check_call(D._video_prompts_schema(["ltxv_2b"]))
         r = d.review(BRIEF, [], None, {"description": "Dawn"}, [("c1", PNG, "image/png", "SDXL"),
                                                                   ("c2", PNG, "image/png", "FLUX")])
         self.assertEqual(r["pick_id"], "c1")

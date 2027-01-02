@@ -154,7 +154,8 @@ class PipelineTests(unittest.TestCase):
         p = self.idle(pid)
         vids = p["shots"][0]["videos"]
         self.assertEqual([v["model_id"] for v in vids], ["ltxv_2b_distilled", "svd_xt"])
-        self.assertEqual(vids[1]["motion_intensity"], "low")
+        # SVD ignores text; with no still scene asked for it gets visible movement, not "low".
+        self.assertEqual(vids[1]["motion_intensity"], "medium")
         self.drain()
         p = s.projects.get(pid)
         self.assertEqual(p["stage"], "pick_video")

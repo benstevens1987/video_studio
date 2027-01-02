@@ -32,7 +32,7 @@ or because the theme is no longer approved) | joining (the MP4 is being made) | 
 """
 from __future__ import annotations
 
-from .director import OfflineDirector, needs_look, normalise_prompts
+from .director import OfflineDirector, first_takes, needs_look, normalise_prompts
 from .projects import (ACTIVE, END_CARD_SECONDS, ProjectError, end_card_choice, find_candidate, hero_shot, is_rejected,
                        new_candidate, new_id, now, theme_status, wants_end_card)
 
@@ -663,9 +663,8 @@ class BuildMixin:
                 shot = self._shot(snap, sid)
                 _, still_c = find_candidate(snap, image_id)
                 still = self._asset_for_vision(pid, still_c) if still_c else None
-                res = d.video_prompts(snap["brief"], self._references(snap["brief"]), self._shot_concept(snap, sid),
-                                      shot, [model], still, clip_seconds=self.clip_seconds())
-                return normalise_prompts(res, [model])
+                # The same motion rules as the example clips: the main action under way from the start.
+                return first_takes(self._motion_prompts(d, snap, sid, [model], still, {model["id"]: 1}))
 
             def done(p2, prompts):
                 b2, st2, s2 = self._build_live(p2, bid, sid, want, gen)
@@ -676,7 +675,7 @@ class BuildMixin:
                 s2["video_prompts"].update(prompts)
                 c = new_candidate("video", model["id"], pr.get("prompt", ""), pr.get("negative_prompt", ""),
                                   source_image_id=image_id, motion_intensity=pr.get("motion_intensity") or "medium",
-                                  build_id=bid)
+                                  motion_summary=pr.get("summary") or "", build_id=bid)
                 s2["videos"].append(c)
                 st2.update(state="clip", video_id=c["id"])
                 if b2["status"] == "running":

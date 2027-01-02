@@ -50,6 +50,14 @@ Everything is planned around a **MacBook Pro M1 Max** (Apple silicon, Metal/MPS,
   result), prompt editing, favourites, 2× upscale, and automatic director scoring plus a pick.
 - **Video round**: 3-second image-to-video clips from LTX-Video (distilled + full),
   Wan 2.2 5B and Stable Video Diffusion (Wan 2.1 14B optional), each with its own motion prompt.
+  Motion prompts describe the idea's main action, already moving in the first second, with a camera
+  move that fits; several takes from one image get clearly different movements ("Walks past the
+  camera", "Turns and heads away"). After each clip the studio measures how much it moves (ffmpeg): a
+  nearly still clip is marked "Barely moves" with a "Try again with more movement" button, and two
+  takes that look alike are marked (labels only; nothing is redone by itself). The review sees four
+  frames of each clip in order. LTX-Video's start-image strength and LTXVPreprocess compression can be
+  tuned per model (`model_params`); `scripts/real_test.py --sweep` compares settings on your Mac. See
+  [docs/WORKFLOWS.md](docs/WORKFLOWS.md) for how each workflow compares with ComfyUI's official examples.
 - **The rest of the video in one action**: once the theme is approved, one button makes every remaining
   shot (image, then clip) and joins them into one MP4 of the requested length, with optional music.
   Pause, resume, cancel, retry a failed shot, redo any single shot; it carries on after a restart
@@ -412,7 +420,8 @@ ComfyUI. No GPU, API key, Claude or ChatGPT sign-in is needed: the tests never r
 | `studio/workflows.py` | ComfyUI graph builders per model family |
 | `studio/models.py` | Model registry (files, URLs, settings, timings, other names files are saved under) |
 | `studio/local_comfy.py` | Finds the ComfyUI on this Mac, its model folders (incl. `extra_model_paths.yaml`), file-name matching |
-| `scripts/real_test.py` | One image + one 3 s clip through the real pipeline, with timings and plain-words errors |
+| `scripts/real_test.py` | One image + one 3 s clip through the real pipeline, with timings and plain-words errors; `--sweep` compares LTX-Video settings (same image, seed, prompt) with the time and measured movement of each |
+| `studio/motion.py` | How much a clip moves (ffmpeg), takes that look alike, still scenes, negative prompts without motion bans |
 | `scripts/models_status.py` | Installed / missing models with size and licence (read-only) |
 | `studio/projects.py` | Project/shot/candidate storage and stages |
 | `studio/references.py` | Reference uploads & links |
