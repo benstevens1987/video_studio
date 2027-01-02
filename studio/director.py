@@ -623,7 +623,7 @@ class ClaudeDirector(PromptDirector):
             # Refusal fallbacks route a declined request to another model server-side. These options
             # (fallbacks "default" with the server-side-fallback-2026-07-01 beta, adaptive thinking,
             # output_config effort + json_schema format) were checked against Anthropic's current
-            # documentation on 2027-01-02.
+            # documentation.
             newer = {"fallbacks": "default",
                      "output_config": {"effort": effort or self.effort,
                                        "format": {"type": "json_schema", "schema": schema}}}

@@ -76,7 +76,7 @@ A 30 s short film at 3 s clips → 10 shots; a 30 s advert → 9 shots + end car
   "last_error": {"action": "image_prompts", "message": "…", "at": "…",
                  "image_id": "… (video_prompts of a clip round: the image it was for)",
                  "round_id": "…", "candidate_id": "… (refine: the image or clip the change was for)",
-                 "reason": "budget | plan_limit | not_signed_in | not_installed | offline | timeout | bad_answer | busy | too_old | model_unsupported | cli_error",
+                 "reason": "budget | plan_limit | not_signed_in | not_installed | checking | offline | timeout | bad_answer | busy | too_old | model_unsupported | cli_error",
                  // budget: the monthly budget stopped the call before it was sent (API director only);
                  // the others come from the CLI directors (see "The director through the Claude CLI" and
                  // "ChatGPT as the director through the Codex CLI"); busy / timeout / offline also from the API director
@@ -331,7 +331,8 @@ Resume once the limit resets. (… it resets at 15:00 …)"). No shot fails and 
 With ChatGPT the message names the ChatGPT plan. The same happens when the CLI is signed out, missing, too
 old, can't reach Claude or ChatGPT, their servers are busy (429, overloaded), a call takes longer than the
 time limit, or the chosen ChatGPT model isn't available to the account (`pause_reason: "not_signed_in" |
-"not_installed" | "too_old" | "offline" | "busy" | "timeout" | "model_unsupported"`): every shot would likely
+"not_installed" | "checking" | "too_old" | "offline" | "busy" | "timeout" | "model_unsupported"`; `checking`: a
+status check of the CLI was still running, so the message says to try again in a moment): every shot would likely
 fail the same way, so the build waits for Resume instead of failing every shot in turn. A shot whose call
 times out twice in a row fails on its own (retry it later; an answer in between starts the count again), and
 an answer that doesn't fit fails only that shot. `plan.director` says how many Claude or ChatGPT calls the build makes.
@@ -355,7 +356,7 @@ with a message saying so; Resume joins again).
 ```jsonc
 // Build (GET /api/projects/<id> → build)
 {"id": "…", "status": "running | paused | joining | done | needs_retry | failed | cancelled",
- "pause_reason": "you | budget | plan_limit | not_signed_in | not_installed | too_old | offline | busy | timeout | model_unsupported | theme | null",
+ "pause_reason": "you | budget | plan_limit | not_signed_in | not_installed | checking | too_old | offline | busy | timeout | model_unsupported | theme | null",
  "message": "… | null",   // plain words for the person
  "created_at": "…", "finished_at": "… | null",
  "theme_version": 3, "image_model": "juggernaut_xl", "video_model": "ltxv_2b_distilled",
@@ -711,8 +712,11 @@ the setting (to use the default) or pick a model `codex` lists under `/model`.
 Errors (`last_error.reason`, `last_error.provider: "codex_cli"`): `not_installed`, `not_signed_in` ("run
 codex login and choose Sign in with ChatGPT"; also a pay-per-use login), `plan_limit` (the message says
 when to try again when the CLI does), `busy` (429, high demand, a server error), `offline`, `timeout`,
-`model_unsupported`, `too_old` (update the Codex CLI), `bad_answer`, `cli_error`. A build pauses on them as
-for the Claude CLI (the plan-limit message names the ChatGPT plan).
+`model_unsupported`, `too_old` (update the Codex CLI), `checking` (a check of the CLI was still running:
+"Try again in a moment"; never reported as not installed), `bad_answer`, `cli_error` (also a reference picture
+that can't be read). A build pauses on them as for the Claude CLI (the plan-limit message names the ChatGPT
+plan). `--no-subagents` and `--no-read-memories` are passed when `codex exec --help` lists them (older CLIs
+don't have them and get neither).
 
 **Money.** Covered by the ChatGPT plan: never counted against `monthly_budget_usd`, never stopped by it.
 Calls and tokens are counted (`director_plan_usage.by_provider.codex_cli`, `director_usage.plan_calls`);

@@ -11,7 +11,8 @@ It speaks the real CLI's formats (checked with codex-cli 0.180.0): ``codex login
 turn.started, item.completed with an agent_message, turn.completed with usage; or error and
 turn.failed), and ``-o`` writes the final message to a file.
 
-scenario.json: {"mode": ..., "answer": {...}, "login": "chatgpt", "ok_calls": 0, "login_delay": 0}
+scenario.json: {"mode": ..., "answer": {...}, "login": "chatgpt", "ok_calls": 0, "login_delay": 0, "help": "new"}
+help: new (``codex exec --help`` lists --no-subagents and --no-read-memories) | old (it doesn't)
 modes: ok | no_answer_file | bad_answer | not_json | model_unsupported | plan_limit | not_signed_in |
        busy | server_error | offline | sleep | silent | too_old | runs_command | ok_then_limit
 logins: chatgpt | api_key | none | other | garbage
@@ -80,6 +81,15 @@ def main() -> int:
                 "garbage": "???"}[login]
         sys.stderr.write(text + "\n")
         return 1 if login == "none" else 0
+    if args == ["exec", "--help"]:
+        # codex-cli 0.180.0 lists --no-subagents and --no-read-memories; "help": "old" is a CLI without them.
+        lines = ["Run Codex non-interactively", "", "Usage: codex exec [OPTIONS] [PROMPT]", "",
+                 "      --ephemeral", "          Run without persisting session files to disk"]
+        if sc.get("help") != "old":
+            lines += ["      --no-read-memories", "          Skip reading saved memories for a new local prompt",
+                      "      --no-subagents", "          Disable subagent tools by default for a new local thread."]
+        print("\n".join(lines))
+        return 0
     if args[:1] != ["exec"]:
         sys.stderr.write("error: unrecognized subcommand\n")
         return 2

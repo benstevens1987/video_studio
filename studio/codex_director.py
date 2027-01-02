@@ -47,6 +47,7 @@ never stopped by it. Their calls and tokens are counted (``Settings.record_plan_
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import os
 import re
@@ -68,6 +69,8 @@ USUAL_PLACES = ("~/.local/bin/codex", "/opt/homebrew/bin/codex", "/usr/local/bin
 INSTALL_HINT = ("Install the Codex CLI (brew install codex, or npm install -g @openai/codex), run codex login in "
                 "Terminal and choose Sign in with ChatGPT.")
 PICTURE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp"}
+# Used when the installed CLI has them (``codex exec --help`` lists them; checked with codex-cli 0.180.0).
+OPTIONAL_FLAGS = ("--no-subagents", "--no-read-memories")
 # Items that mean Codex started to do something instead of answering: stopped at once.
 ACTING = re.compile(r"command|tool|search|file_change|patch|browser|computer|image_gen", re.I)
 
@@ -88,6 +91,10 @@ def _check_codex(path: str, st: dict) -> None:
     code, out = _quick(path, ["--version"], 15, spec=CODEX)
     m = re.search(r"\d+\.\d+\.\d+", out or "")
     st["version"] = m.group(0) if m else None
+    # Options newer CLIs have that keep a call to a plain answer (no helper agents, no saved memories
+    # from the person's other sessions). Used only when this CLI lists them (older ones would refuse them).
+    code, out = _quick(path, ["exec", "--help"], 15, spec=CODEX, both=True)
+    st["exec_flags"] = [f for f in OPTIONAL_FLAGS if re.search(re.escape(f) + r"(?![\w-])", out or "")]
     code, out = _quick(path, ["login", "status"], 20, spec=CODEX, both=True)
     text = out or ""
     if _LOGIN_CHATGPT.search(text):
@@ -160,6 +167,7 @@ class CodexCliDirector(CliDirector):
             raise DirectorError(f"'{model}' isn't a model name the Codex CLI accepts. Leave it empty to use the "
                                 f"CLI's own default, or use a plain name such as one codex lists under /model.")
         self.effort = effort if effort in CODEX_EFFORTS else ""
+        self.extra_flags: list[str] = []     # OPTIONAL_FLAGS this CLI has (from its status check)
 
     @property
     def stats_model(self) -> str:
@@ -174,10 +182,15 @@ class CodexCliDirector(CliDirector):
         eff = FIXED_EFFORT.get(action, effort or self.effort)
         return eff if eff in CODEX_EFFORTS else ""
 
+    def stats_effort(self, action: str, effort: str | None = None) -> str:
+        """The effort the measured tokens are kept under: the same word ``_usage`` records."""
+        return self._effort(action, effort) or "default"
+
     def command(self, program: str, schema_file: str, answer_file: str, pictures: list[str], effort: str) -> list[str]:
         args = [program, "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
                 "--skip-git-repo-check", "--sandbox", "read-only", "--web-search", "disabled",
                 "--output-schema", schema_file, "--output-last-message", answer_file]
+        args += [f for f in self.extra_flags if f in OPTIONAL_FLAGS]
         if self.model:
             args += ["--model", self.model]
         if effort:
@@ -197,13 +210,23 @@ class CodexCliDirector(CliDirector):
                 parts.append(b.get("text", ""))
             elif b.get("type") == "image":
                 src = b.get("source") or {}
-                pictures.append((base64.b64decode(src.get("data") or ""), src.get("media_type") or "image/jpeg"))
+                try:
+                    data = base64.b64decode(src.get("data") or "", validate=True)
+                except (binascii.Error, ValueError, TypeError):
+                    raise CliError("A picture for the director couldn't be read (it may be damaged). Remove that "
+                                   "reference picture or add it again, then try again.", "cli_error") from None
+                pictures.append((data, src.get("media_type") or "image/jpeg"))
                 parts.append(f"[Picture {len(pictures)} of {total} is attached here]")
         return "\n\n".join(parts), pictures
 
     def _ensure_chatgpt_login(self) -> None:
         """Checked again before every call (local, uses none of the plan): never an API-key login."""
         st = cli.cli_status(self.cli_path, refresh=True, spec=CODEX, wait=True)
+        if st.get("checking"):
+            # Another check of the CLI is still running (it didn't finish in time): that says nothing
+            # about whether it is installed, so don't report it as missing.
+            raise CliError("The studio is still checking whether the Codex CLI is ready. Try again in a moment.",
+                           "checking")
         if st.get("installed") is False:
             raise CliError(st["message"], "not_installed")
         if st.get("login") == "api_key":
@@ -213,6 +236,7 @@ class CodexCliDirector(CliDirector):
         if not st.get("ready"):
             raise CliError(self._signed_out() if st.get("signed_in") is False else st.get("message") or
                            self._signed_out(), "not_signed_in" if st.get("installed") else "not_installed")
+        self.extra_flags = [f for f in (st.get("exec_flags") or []) if f in OPTIONAL_FLAGS]
 
     def _call(self, action: str, content: list, schema: dict, effort: str | None = None,
               max_tokens: int = DIRECTOR_MAX_TOKENS) -> dict:

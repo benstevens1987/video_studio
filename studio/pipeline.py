@@ -626,8 +626,11 @@ class Studio(BuildMixin):
                     p["busy"] = None
                     self._record_usage(p, director)
                     name = getattr(director, "name", None)
-                    if name in CLI_PROVIDERS and p.get("director_provider") != name:
-                        # The video now uses this CLI director: "auto" keeps it (see make_director).
+                    if name in CLI_PROVIDERS and p.get("director_provider") != name and \
+                            self.settings.get("director_provider", "auto") == "auto":
+                        # Only while the setting is "auto": the video now uses this CLI director and
+                        # "auto" keeps it (see make_director). A setting that names a provider already
+                        # says which one to use, and the video's own choice is left as it is.
                         p["director_provider"] = name
                     drop_pending(p)
                     done(p, result)
@@ -2042,7 +2045,11 @@ class Studio(BuildMixin):
         max_gap = 0.0   # the most the last call can cost above its typical cost
         for (action, images), count in merged.items():
             eff = FIXED_EFFORT.get(action, effort)
-            measured = self.settings.director_stat(model, action, eff) if claude else None
+            # Measured tokens are kept under the name and effort the director records them with
+            # (ChatGPT's default model and effort are "codex-default" and "default").
+            stats_model = getattr(d, "stats_model", None) or model
+            stats_eff = d.stats_effort(action) if hasattr(d, "stats_effort") else eff
+            measured = self.settings.director_stat(stats_model, action, stats_eff) if claude else None
             inp, out, basis = estimate_tokens(action, eff, images, measured=measured)
             one = (call_cost(model, inp, out) if paid else 0.0)
             cost = None if one is None else round(one * count, 4)

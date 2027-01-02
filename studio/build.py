@@ -41,7 +41,7 @@ IN_PROGRESS = ("image_prompts", "image", "clip_prompts", "clip")
 DIRECTOR_CALL_SECONDS = 25      # one director call (Claude or ChatGPT); the offline director takes about no time
 JOIN_SECONDS = 20               # ffmpeg joining the shots
 # Director failures that pause the build instead of failing the shot (the build carries on after Resume).
-PAUSE_ON = ("not_signed_in", "not_installed", "offline", "too_old", "busy", "timeout", "model_unsupported")
+PAUSE_ON = ("not_signed_in", "not_installed", "checking", "offline", "too_old", "busy", "timeout", "model_unsupported")
 TIMEOUTS_TO_FAIL = 2            # a shot whose director call timed out this many times in a row fails
 BASE_PICTURES = 4               # approved images the director sees when it writes a shot's prompt
 DEFAULT_DENOISE = 0.7
@@ -720,7 +720,7 @@ class BuildMixin:
                 # answer): every shot would likely fail the same way, so pause instead and let the person
                 # sort it out (or just wait a minute) and press Resume.
                 if b2["status"] == "running":
-                    hint = "Press Resume in a minute." if reason in ("busy", "timeout") else \
+                    hint = "Press Resume in a minute." if reason in ("busy", "timeout", "checking") else \
                         "Press Resume when that's sorted."
                     self._build_pause(p2, b2, reason, f"Paused at shot {n} of {total}: {message} Finished shots are "
                                                       f"kept. {hint}")
