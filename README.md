@@ -198,6 +198,8 @@ claude                                      # once: sign in to Claude Code with 
 ./scripts/start.sh                          # the studio against your ComfyUI, opens http://127.0.0.1:8000
 ./scripts/start.sh --mock                   # demo mode, no ComfyUI needed
 .venv/bin/python scripts/download_models.py --preset starter   # only when you decide to (~30 GB)
+.venv/bin/python scripts/download_models.py --preset recommended   # the default models (~130 GB; leaves out
+                                            # Qwen-Image 2512, 40 GB and untested on a Mac: --models qwen_image_2512)
 ```
 
 ### Why these models (Apple-silicon planning)
@@ -225,16 +227,23 @@ from them and still rough. As soon as a model has run on your Mac, its own avera
 
 - **Image models: quick ones first (task 06c).** An image model is *quick* when one picture takes under
   `heavy_image_seconds` (Settings, default 180 s = 3 min), measured on this Mac once it has run
-  (`data/model_stats.json`), else from its starting estimate (shown as "not timed on this Mac yet"). Before a
+  (`data/model_stats.json`), else from its starting estimate (shown as "not timed on this Mac yet"). A model's
+  first picture after the studio starts, after another model or after memory is freed also loads it from disk,
+  so that time is kept apart: it never makes a quick model heavy (only pictures with the model already loaded
+  decide), and the screens say how much longer a first picture takes. FLUX.1 dev (~11 min a picture) is heavy
+  by this rule, so it is kept out of first rounds and offered as the stronger model when Qwen-Image 2512 isn't
+  installed (its licence is non-commercial, so it is never suggested as a download). Before a
   video's first images you tick the models (remembered for the next video); only the quick ticked ones run
   first. When no picture is approved, "Try the stronger model" (Qwen-Image 2512) is offered with its time; it
   never starts by itself and keeps the earlier pictures. When the director's review finds no picture good
   enough (best score under `review_good_enough`, default 7), the screen says the main flaw and offers "Try
   again with these fixes". For ideas with people eating, drinking or holding things, the older SDXL models
   aren't ticked once a better model is installed.
-- **Time every image model on this Mac:** `.venv/bin/python scripts/real_test.py --time-images` makes one
-  picture per installed image model (the burger idea by default, `--prompt` to change it, `--models a,b` to
-  pick), saves the times for the app and writes a side-by-side `compare.html`.
+- **Time every image model on this Mac:** `.venv/bin/python scripts/real_test.py --time-images` makes two
+  pictures per installed image model (the burger idea by default, `--prompt` to change it, `--models a,b` to
+  pick): the first loads the model and is saved as a first (cold) time, the second is its time per picture and
+  decides quick or stronger. `--one-picture` makes only the first (which then doesn't decide). It saves the
+  times for the app and writes a side-by-side `compare.html`.
 - **Image model licences** (all allow commercial use, none is gated):
   Z-Image Turbo [Apache 2.0](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo);
   FLUX.2 klein 4B [Apache 2.0](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B);

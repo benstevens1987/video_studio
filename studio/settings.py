@@ -54,6 +54,12 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 PROVIDERS = ("auto", "claude_cli", "codex_cli", "claude", "offline")
 
 
+def _running(avg: float, runs: int, seconds: float) -> float:
+    """A running average over about the last 10 values."""
+    n = min(int(runs or 0), 9)
+    return round((float(avg) * n + float(seconds)) / (n + 1), 1)
+
+
 class SettingsError(ValueError):
     pass
 
@@ -396,11 +402,21 @@ class Settings:
             st = self.director_stats.get(f"{model}|{action}|{effort}")
             return dict(st) if st else None
 
-    def record_time(self, model_id: str, seconds: float) -> None:
+    def record_time(self, model_id: str, seconds: float, cold: bool = False) -> None:
+        """Keep a job's time: a running average over about the last 10 runs (``avg_seconds``, every run),
+        and apart from it the warm runs (``warm_avg_seconds``) and the cold ones, whose time includes loading
+        the model from disk (``cold_avg_seconds``). A model's first run after the studio starts, after
+        another model or after memory was freed is cold, so one slow first picture can't make a quick model
+        look heavy (``Studio.tier_seconds`` reads the warm runs only)."""
         with self._lock:
             s = self.model_stats.setdefault(model_id, {"runs": 0, "avg_seconds": seconds})
-            s["avg_seconds"] = round((s["avg_seconds"] * min(s["runs"], 9) + seconds) / (min(s["runs"], 9) + 1), 1)
+            if "warm_runs" not in s:   # kept before warm and cold were told apart: counted as warm
+                s.update(warm_runs=s["runs"], warm_avg_seconds=s["avg_seconds"], cold_runs=0)
+            s["avg_seconds"] = _running(s["avg_seconds"], s["runs"], seconds)
             s["runs"] += 1
+            part = "cold" if cold else "warm"
+            s[f"{part}_avg_seconds"] = _running(s.get(f"{part}_avg_seconds", seconds), s[f"{part}_runs"], seconds)
+            s[f"{part}_runs"] += 1
             self.stats_path.write_text(json.dumps(self.model_stats, indent=2))
 
     def _save(self) -> None:

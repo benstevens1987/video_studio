@@ -137,6 +137,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         self._cancel: set[str] = set()
         self._running: tuple[str, str] | None = None
         self._last_kind: str | None = None
+        self._warm_model: str | None = None   # loaded by the last job, nothing freed since (warm)
         self._qcond = threading.Condition()
         self._installed_cache: tuple[float, dict | None] = (0.0, None)
         self._install_info: dict = {}
@@ -150,6 +151,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         self._motion_samples: dict[tuple[str, str], tuple[tuple, list]] = {}
         self.memory_wait_seconds = MEMORY_WAIT_SECONDS
         self._stop = False
+        self._threads: set[threading.Thread] = set()   # director calls still running (stop waits for them)
         self._recover()
         self._worker = None
         if start_worker:
@@ -202,14 +204,23 @@ class Studio(BuildMixin, ImageRoundsMixin):
             d.stats = self.settings.director_stat
         return d
 
-    def stop(self):
-        """Stop the studio: the GPU worker, and any director call still running (its CLI process)."""
+    def stop(self, wait: float = 5.0):
+        """Stop the studio: the GPU worker, and any director call still running (its CLI process).
+
+        Then wait up to ``wait`` seconds for the worker's current job and the director threads to end, so
+        nothing writes into the data folder after ``stop`` returns (a test's temporary folder was removed
+        while the worker still saved a picture: "Directory not empty" in rmtree). A long ComfyUI job isn't
+        waited for past ``wait``: it is cut off with the process, as before."""
         self._stop = True
         with self._qcond:
             self._qcond.notify_all()
         for live in list(self._director_live.values()):
             live["event"].set()
         cli_director.stop_all()
+        end = time.time() + max(0.0, float(wait or 0))
+        for th in [self._worker, *list(self._threads)]:
+            if th is not None and th is not threading.current_thread() and th.is_alive():
+                th.join(max(0.0, end - time.time()))
 
     def stop_director(self, pid: str, test=None) -> bool:
         """Stop the project's running director call (its CLI process) when ``test(call)`` says so.
@@ -486,7 +497,8 @@ class Studio(BuildMixin, ImageRoundsMixin):
             for m in self.registry.list(kind):
                 st = self._model_status(m, inst)
                 items.append({**m, **st, "avg_seconds": self.eta_seconds(m["id"]),
-                              "timed": self._stats_for(m["id"]) is not None})
+                              "timed": self._stats_for(m["id"]) is not None,
+                              "load_seconds": round(self.load_seconds(m["id"]))})   # a first job's extra
                 if m.get("qualities"):
                     # One clip's time per quality (a preview takes about a third of full quality).
                     items[-1]["quality_seconds"] = {q: round(self.eta_seconds(m["id"], q)) for q in m["qualities"]}
@@ -655,9 +667,35 @@ class Studio(BuildMixin, ImageRoundsMixin):
         return [v * k for v in values]
 
     def eta_seconds(self, model_id: str, quality: str | None = None) -> float:
+        """One job's time with the model already loaded: the warm runs' average once there is one; with only
+        cold runs (each one included loading the model) their average, so the time shown is never better
+        than what was seen; else the model's starting time."""
         s = self._stats_for(model_id, quality)
         if s:
-            return s["avg_seconds"]
+            return s["warm_avg_seconds"] if s.get("warm_runs") else s.get("cold_avg_seconds", s["avg_seconds"])
+        return self._estimate(model_id, quality)
+
+    def tier_seconds(self, model_id: str, quality: str | None = None) -> float:
+        """The time that decides quick or heavy: warm runs only. A cold run includes loading the model from
+        disk, so a quick model's slow first picture never makes it heavy; with only cold runs the model's
+        starting time decides until a warm run is timed (task 06c review)."""
+        s = self._stats_for(model_id, quality)
+        if s and (s.get("warm_runs") or "cold_runs" not in s):
+            return s.get("warm_avg_seconds", s["avg_seconds"])
+        return self._estimate(model_id, quality)
+
+    def load_seconds(self, model_id: str, quality: str | None = None) -> float:
+        """How much longer a first (cold) job took than a warm one, when both were timed; else 0."""
+        s = self._stats_for(model_id, quality)
+        if not s or not s.get("warm_runs") or not s.get("cold_runs"):
+            return 0.0
+        return max(0.0, s["cold_avg_seconds"] - s["warm_avg_seconds"])
+
+    def is_loaded(self, model_id: str) -> bool:
+        """The worker's last job was this model and nothing was freed since (its next job is warm)."""
+        return self._warm_model == model_id
+
+    def _estimate(self, model_id: str, quality: str | None = None) -> float:
         m = self.registry.get(model_id) or {}
         q = workflows.clip_quality(m, quality)
         est = ((m.get("qualities") or {}).get(q) or {}).get("est_seconds") if q else None
@@ -843,7 +881,10 @@ class Studio(BuildMixin, ImageRoundsMixin):
                 if (self._director_live.get(pid) or {}).get("event") is stop:
                     self._director_live.pop(pid, None)
                 self._advance(pid)  # the director is free again: start the next waiting item
-        threading.Thread(target=run_then_advance, daemon=True, name=f"director-{action}").start()
+                self._threads.discard(threading.current_thread())
+        th = threading.Thread(target=run_then_advance, daemon=True, name=f"director-{action}")
+        self._threads.add(th)
+        th.start()
 
     # -- concepts ------------------------------------------------------------
     def clip_seconds(self) -> float:
@@ -1036,7 +1077,11 @@ class Studio(BuildMixin, ImageRoundsMixin):
             split = self.first_round([m["id"] for m in models], payload)
             later = split["later_model_ids"]
             models = [m for m in models if m["id"] in split["model_ids"]]
-            if payload.get("remember"):
+
+        def remember():
+            # Only once the round is accepted (project, shot and theme checked, the round queued or its
+            # prompts on the way): a refused round never changes the next video's choice.
+            if kind == "first" and named and payload.get("remember"):
                 self.settings.update({"default_image_models": list(named)})
         notes = [str(x)[:600] for x in (payload.get("notes") or []) if str(x).strip()][:10]
         comment = str(payload.get("comment") or "")[:500]
@@ -1077,6 +1122,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
 
         if all(v and v.get("prompt") for v in have.values()):
             self.projects.mutate(pid, lambda p: enqueue(p, have))
+            remember()
             return self.projects.get(pid)
 
         def work(d, p):
@@ -1124,6 +1170,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
         except ProjectError:
             self.projects.mutate(pid, failed, persist=False)
             raise
+        remember()
         return self.projects.get(pid)
 
     def add_own_image(self, pid: str, sid: str, reference_id: str) -> dict:
@@ -2698,10 +2745,10 @@ class Studio(BuildMixin, ImageRoundsMixin):
             if missing:
                 raise ProjectError(missing_message(model, missing))
             kind = model["kind"]
-            heavy = tiers.is_heavy(model)
             if self._last_kind and self._last_kind != kind and self.settings.get("free_memory_between_stages") \
-                    and not heavy:   # a heavy job frees memory itself, just below
+                    and not model.get("min_free_gb"):   # check_memory frees memory itself, just below
                 backend.free()
+                self._warm_model = None
             self._last_kind = kind
             if model.get("min_free_gb"):
                 self._update(pid, cid, persist=False, stage="checking memory")
@@ -2720,6 +2767,11 @@ class Studio(BuildMixin, ImageRoundsMixin):
             def cancelled():
                 return cid in self._cancel
 
+            # Cold: this model isn't loaded yet, so the job's time includes loading it from disk and is kept
+            # apart (Settings.record_time). A model freed after every job (free_after) is always loaded
+            # first, so its times are its real ones and count as warm.
+            cold = not model.get("free_after") and self._warm_model != model["id"]
+            self._warm_model = model["id"]
             if kind == "image":
                 init = None
                 if c.get("init_reference_id"):
@@ -2813,21 +2865,23 @@ class Studio(BuildMixin, ImageRoundsMixin):
                     dims["motion_check"] = check
             elapsed = round(time.time() - started, 1)
             self._update(pid, cid, status="done", stage="done", progress=1.0, file=name, media_type=mtype,
-                         finished_at=now(), elapsed_seconds=elapsed, **dims)
+                         finished_at=now(), elapsed_seconds=elapsed, cold_start=cold, **dims)
             if alike:
                 self._mark_alike(pid, cid, alike)
             if not getattr(backend, "mock", False) and not isinstance(backend, MockComfy):
-                self.settings.record_time(self.stats_key(model, model["id"], c.get("quality")), elapsed)
+                self.settings.record_time(self.stats_key(model, model["id"], c.get("quality")), elapsed, cold=cold)
             if model.get("free_after"):
                 backend.free()     # ComfyUI keeps much of LTX 2.5's memory otherwise
+                self._warm_model = None
             self._after_done(pid, cid)
         except Exception as e:  # noqa: BLE001
             was_cancelled = cid in self._cancel or str(e) == "Cancelled."
             if not isinstance(e, (ComfyError, ProjectError)):
                 traceback.print_exc()
-            if model and model.get("free_after") and model.get("kind") == "video" and not isinstance(e, ProjectError):
+            self._warm_model = None   # a failed or stopped job may have left a model half loaded
+            if model and not isinstance(e, ProjectError) and (model.get("free_after") or self.is_heavy_model(model)):
                 try:
-                    backend.free()   # a stopped or failed heavy job leaves its memory behind too
+                    backend.free()   # a stopped or failed heavy job (image or video) leaves its memory behind too
                 except Exception:  # noqa: BLE001
                     pass
             self._update(pid, cid, status="cancelled" if was_cancelled else "failed",
@@ -2849,6 +2903,7 @@ class Studio(BuildMixin, ImageRoundsMixin):
             return None
         before = read()
         backend.free()           # always: LTX-Video 2B or an image model may still be loaded
+        self._warm_model = None
         if before is None:
             return None
         mem = read() or before

@@ -35,7 +35,7 @@ import json
 from typing import Any
 
 from . import motion
-from .ideas import needs as idea_needs
+from .ideas import needs as idea_needs, person_action
 from .projects import LOOK_FIELDS, is_advert, video_type_of
 
 # USD per million tokens: (input, output, cache-read multiplier of the input price).
@@ -876,26 +876,56 @@ _LEADS = ("a short film about", "short film about", "a music video for", "a musi
 
 
 _RUNNY = re.compile(r"\b(melting|melted|dripping|drips|dripped|oozing|oozes|stringy|gooey|runny)\b\s*", re.I)
-_EAT = re.compile(r"\b(eats?|eating|ate|bites?|biting|bit into|munch(?:es|ing)?|devour(?:s|ing)?|chew(?:s|ing)?|"
-                  r"tastes?|tasting)\b", re.I)
+_EAT = re.compile(r"\b(eats?|eating|ate|bites?|biting|bit into|takes? a bite of|taking a bite of|munch(?:es|ing)?|"
+                  r"devour(?:s|ing)?|chew(?:s|ing)?)\b", re.I)
 _DRINK = re.compile(r"\b(drinks?|drinking|drank|sips?|sipping|gulps?|gulping|slurps?|slurping)\b", re.I)
+# What a drink is held in: the one the idea names, else the usual one for the drink, else "the glass".
+_VESSEL = re.compile(r"\b(bottle|glass|can|mug|cup|pint|flute|tumbler|teacup|carton|jar|goblet|stein|"
+                     r"coconut|thermos|flask)s?\b", re.I)
+_DRINK_VESSEL = [(r"beer|lager|ale|cider|kombucha", "bottle"), (r"coffee|tea|latte|cappuccino|espresso|cocoa|"
+                  r"hot chocolate|flat white|americano", "cup"), (r"cola|soda|energy drink|fizzy|lemonade", "can"),
+                 (r"wine|champagne|prosecco|cocktail|whisky|whiskey|gin|juice|milk|water|smoothie", "glass")]
+
+
+def _vessel(text: str) -> str:
+    m = _VESSEL.search(text)
+    if m:
+        return m.group(1).lower()
+    for words, vessel in _DRINK_VESSEL:
+        if re.search(rf"\b({words})\b", text, re.I):
+            return vessel
+    return "glass"
+
+
+def _about(m: re.Match, verb: str) -> str:
+    """"about to <verb>", with "is" for a verb that said it by itself ("A man eats" -> "A man is about to")."""
+    w = m.group(0).lower()
+    finite = w in ("ate", "drank") or (w.endswith("s") and not w.endswith("ss"))
+    return ("is about to " if finite else "about to ") + verb
 
 
 def sdxl_moment(desc: str) -> str:
-    """An action in the middle turned into one clear moment SDXL can draw (SDXL_MOMENT): eating becomes
-    the food held just in front of the open mouth with its layers facing the camera, drinking the cup just
-    before the lips, and no 'melting' or 'dripping' words near the face."""
+    """An action in the middle turned into one clear moment SDXL can draw (SDXL_MOMENT), only when a person
+    does the eating or drinking (``ideas.person_action``; "The soup tastes great" stays as it is): eating
+    becomes the food held just in front of the open mouth with its layers facing the camera, drinking the
+    drink's own bottle, glass, can or mug just before the lips, and no 'melting' or 'dripping' words near
+    the face."""
+    action = person_action(desc)
+    if not action:
+        return str(desc or "").strip()
     d = _RUNNY.sub("", str(desc or "")).strip()
-    if _EAT.search(d):
-        d = _EAT.sub("about to bite into", d, count=1)
+    if action == "eat" and _EAT.search(d):
+        d = _EAT.sub(lambda m: _about(m, "bite into"), d, count=1)
         layers = ("bun, juicy patty, melted cheese on the patty, tomato and lettuce each visible"
                   if re.search(r"\b(burger|cheeseburger|hamburger|sandwich|sub|wrap|taco)\b", d, re.I)
                   else "every part of the food visible")
         return (d.rstrip(". ") + ", held in both hands just in front of the open mouth, not touching the lips, "
                 f"its layers facing the camera, {layers}, five fingers on each hand")
-    if _DRINK.search(d):
-        d = _DRINK.sub("about to sip", d, count=1)
-        return d.rstrip(". ") + ", the cup held just below the lips, hand wrapped around it, five fingers"
+    if action == "drink" and _DRINK.search(d):
+        d = _DRINK.sub(lambda m: _about(m, "sip"), d, count=1)
+        d = re.sub(rf"\babout to sip (?:from |out of )?(?=(?:a|an|the|her|his|their|my|your) (?:\w+ )?{_VESSEL.pattern[2:]})",
+                   "about to sip from ", d, flags=re.I)
+        return d.rstrip(". ") + f", the {_vessel(d)} held just below the lips, hand wrapped around it, five fingers"
     return d
 
 

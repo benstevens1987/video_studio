@@ -17,7 +17,14 @@
   // ---------------------------------------------------------------------------------------------
   const Logic = (() => {
     const ACTIVE_ST = new Set(["queued", "running"]);
-    const firstShot = (p) => (p && p.shots && p.shots[0]) || null;
+    // The hero shot: where images and example clips are explored, remembered by id (hero_shot_id) so
+    // moving shots around can't put another shot on screen. The first shot only for older projects, as
+    // on the server (projects.hero_shot).
+    const heroShot = (p) => {
+      const shots = (p && p.shots) || [];
+      return shots.find((s) => p.hero_shot_id && s.id === p.hero_shot_id) || shots[0] || null;
+    };
+    const firstShot = heroShot;
     const SETUP_ACTIONS = ["image_prompts", "concepts"];
     const CLIP_ACTIONS = ["video_prompts", "refine"];
 
@@ -94,14 +101,21 @@
       const heavy = ((choices && choices.heavy) || []).filter((r) => on.has(r.id));
       const now = quick.length ? quick : heavy;
       const n = (choices && choices.variations) || 1;
-      const seconds = now.reduce((t, r) => t + (r.eta_seconds || 0), 0) * n;
+      // Each picture, plus once per model the time a first picture took to load it (when it isn't loaded now).
+      const seconds = now.reduce((t, r) => t + (r.eta_seconds || 0) * n + (r.loaded ? 0 : r.load_seconds || 0), 0);
       return { model_ids: now.map((r) => r.id), later: quick.length ? heavy.length : 0, image_count: now.length * n,
         estimate_seconds: seconds, heavy_only: !quick.length && heavy.length > 0, timed: now.every((r) => r.timed) };
     }
-    // "About 2 min per image · Not timed on this Mac yet"
+    // "About 2 min per image · Not timed on this Mac yet". A first image also loads the model from disk:
+    // when that was timed it is said ("the first one about 3 min more"), and a time measured only on first
+    // images says it includes loading.
+    function loadNote(r) {
+      if (r && r.first_only) return " (timed only on first images, with loading the model)";
+      return r && r.load_seconds >= 30 ? ` (the first one about ${mins(r.load_seconds)} more, to load the model)` : "";
+    }
     function perImageText(r) {
       if (!r) return "";
-      return `About ${mins(r.eta_seconds)} per image` + (r.timed ? " · Measured on this Mac" : " · Not timed on this Mac yet");
+      return `About ${mins(r.eta_seconds)} per image${loadNote(r)}` + (r.timed ? " · Measured on this Mac" : " · Not timed on this Mac yet");
     }
     // Which notice goes above the images after a round (GET /images/plan): fixes (B: the review found no
     // picture good enough), stronger (C: nothing approved), busy (stronger images on their way), add (no
@@ -122,7 +136,7 @@
       const m = st && st.model;
       if (!m) return "";
       const total = st.image_count > 1 ? `, ${mins(st.estimate_seconds)} in total` : "";
-      return `About ${mins(m.eta_seconds)} per image${total}` + (m.timed ? "" : " (not timed on this Mac yet)");
+      return `About ${mins(m.eta_seconds)} per image${total}` + (m.timed ? loadNote(m) : " (not timed on this Mac yet)");
     }
 
     // Which concept to use when starting: the one asked for, the only one there is, a new one made from
@@ -468,7 +482,7 @@
       needsSetup, setupError, setupAction, conceptPlan, errorRetry, newConceptId, clipRoundRetry,
       errorOnClipRound, lookSummary, planCancelClips, lateClipsToCancel, watchOnNewClipRequest, reallyCancelled, clipsActive,
       notifyStep, shouldFetch, watchAfterCancel, imagesNeedingClips, bootstrapStep, runBootstrap,
-      nameFrom, newProjectBody, plainError, chooserPlan, perImageText, imageOffer, strongerLine, mins,
+      nameFrom, newProjectBody, plainError, chooserPlan, perImageText, imageOffer, strongerLine, mins, heroShot,
     };
   })();
   if (typeof document === "undefined") {
@@ -849,7 +863,7 @@
     async tick(p) {
       if (!p || this.running.has(p.id)) return;
       const steps = Steps.list(p.id);
-      const shot = p.shots && p.shots[0];
+      const shot = Logic.heroShot(p);
       if (!steps.length) { if (shot) this.reconcile(p, shot); return; }
       this.running.add(p.id);
       let fresh = null;
@@ -934,7 +948,7 @@
     if (!err) return false;
     const dismissed = store.get(`vs.dismissed.${p.id}`);
     if (dismissed && dismissed >= err.at) return false;
-    const shot = p.shots && p.shots[0];
+    const shot = Logic.heroShot(p);
     if (shot) {
       const newest = [...shot.images, ...shot.videos].reduce((m, c) => (c.created_at > m ? c.created_at : m), "");
       if (newest && newest > err.at) return false;
@@ -945,7 +959,7 @@
   // Per-image director failures of the clip rounds (newest per image), minus those dismissed and
   // those for images that are rejected, gone or already have clips on the way again.
   function roundFailures(p) {
-    const shot = p.shots && p.shots[0];
+    const shot = Logic.heroShot(p);
     if (!shot) return [];
     const byImage = new Map();
     for (const r of (p.exploration && p.exploration.clip_rounds) || []) {
@@ -979,7 +993,7 @@
     },
     unwatch(pid) { this.setWatch(pid, false); },
     check(p) {
-      const shot = p && p.shots && p.shots[0];
+      const shot = Logic.heroShot(p);
       if (!shot) return;
       const { watch, notify } = Logic.notifyStep({
         active: Logic.clipsActive(p, clipsWaiting(p)), watched: this.watching(p.id),
@@ -1017,7 +1031,7 @@
   });
 
   function stepFor(p) {
-    const shot = p.shots && p.shots[0];
+    const shot = Logic.heroShot(p);
     const hasClips = shot && shot.videos.some((v) => v.status !== "cancelled");
     const waitingClips = clipsWaiting(p) > 0 || (p.busy && p.busy.action === "video_prompts");
     return hasClips || waitingClips ? "clips" : "images";
@@ -1511,7 +1525,7 @@
     const update = () => {
       const p = state.project;
       title.textContent = p ? p.name : "Loading…";
-      const shot = p && p.shots && p.shots[0];
+      const shot = Logic.heroShot(p);
       const clipsOpen = p && stepFor(p) === "clips";
       const imagesDone = shot && shot.images.some((c) => c.favorite) && clipsOpen;
       const clipsDone = shot && !!shot.chosen_video_id && shot.videos.some((v) => v.favorite);
@@ -1563,7 +1577,7 @@
           shownList = key;
         }
         if (!saving && document.activeElement !== sel) sel.value = p.brief.video_type || "advert";
-        const shot = p.shots && p.shots[0];
+        const shot = Logic.heroShot(p);
         const made = shot && (shot.images.length || shot.videos.length);
         const guessed = store.get(`vs.typeguess.${pid}`, false);
         hint.textContent = guessed ? "Guessed from your description. Change it if it's wrong."
@@ -1853,7 +1867,7 @@
         .catch(() => { if (choicesKey === key) { choices = null; update(); } });
     }
     function refreshImagePlan(p) {
-      const shot = p.shots && p.shots[0];
+      const shot = Logic.heroShot(p);
       if (!shot || !shot.images.length) { imgPlan = null; imgPlanKey = null; return; }
       const key = [shot.images.map((c) => `${c.id}:${c.status}:${c.approval || ""}:${c.favorite ? 1 : 0}`).join(","),
         (shot.image_review || {}).at || "", p.busy ? p.busy.action : "", (state.queue.items || []).length].join("|");
@@ -1900,7 +1914,7 @@
       return h("section", { class: "chooser", "aria-label": "Choose your image models" }, kids);
     }
     async function makeImages() {
-      const p = state.project, shot = p && p.shots && p.shots[0];
+      const p = state.project, shot = Logic.heroShot(p);
       if (!shot || !ticked || !ticked.size || starting) return;
       starting = true; make.disabled = true;
       try { state.project = await api("POST", `/api/projects/${pid}/shots/${shot.id}/images`, { models: [...ticked], remember: true }); }
@@ -1953,7 +1967,7 @@
       },
       reject: (c) => {
         const p = state.project;
-        const warning = c.status === "done" && Logic.rejectImageWarning(p && p.shots[0], c);
+        const warning = c.status === "done" && Logic.rejectImageWarning(Logic.heroShot(p), c);
         if (warning && !window.confirm(warning)) return;
         rejectCandidate(p, c, "Image");
       },
@@ -1966,7 +1980,7 @@
       const text = feedback.value.trim();
       if (!p) return;
       if (!text) { feedback.focus(); feedbackHint.textContent = "Describe what to change in everyday words, for example “warmer light, less clutter”."; return; }
-      const shot = p.shots[0];
+      const shot = Logic.heroShot(p);
       const done = shot.images.filter((c) => c.status === "done" && c.model_id !== "upload" && shown(c));
       const approved = done.filter((c) => c.favorite);
       const targets = (approved.length ? approved : done).slice(0, 6);
@@ -1987,7 +2001,7 @@
     next.onclick = async () => {
       const p = state.project;
       if (!p) return;
-      const shot = p.shots[0];
+      const shot = Logic.heroShot(p);
       const approved = shot.images.filter((c) => c.favorite && c.status === "done" && shown(c));
       if (!approved.length) return;
       // The server makes clips for the approved images that have none yet (an image whose clips all
@@ -2003,7 +2017,7 @@
     // The clips "Make example clips" would start and how long they take, from the server.
     let plan = null, planKey = null;
     function refreshPlan(p, approvedIds) {
-      const shot = p.shots && p.shots[0];
+      const shot = Logic.heroShot(p);
       if (!shot) { plan = null; planKey = null; return; }
       const key = [approvedIds.join(","), shot.videos.length, (p.pending || []).length, (state.queue.items || []).length].join("|");
       if (key === planKey) return;
@@ -2026,7 +2040,7 @@
       }
       if (p.name) document.title = `${p.name} · Images · Video Studio`;
       // New or half-started project: finish setting it up (by itself only if nothing failed yet).
-      const shot = p.shots && p.shots[0];
+      const shot = Logic.heroShot(p);
       const bootFail = BootFail.get(pid);
       const setup = Logic.setupAction(p, { failure: bootFail });
       if (setup === "start") Runner.bootstrap(p);
@@ -2253,7 +2267,7 @@
     const stronger = () => state.models && state.models.install && state.models.install.stronger_video_model;
     let strongPlan = null, strongKey = null, strongQuality = null;
     function refreshStrongPlan(p, m) {
-      const shot = p.shots[0];
+      const shot = Logic.heroShot(p);
       const approved = shot.images.filter((c) => c.favorite && c.status === "done" && shown(c)).map((c) => c.id);
       const quality = strongQuality || m.example_quality || "preview";
       const key = [m.id, quality, approved.join(","), shot.videos.length, (p.pending || []).length].join("|");
@@ -2309,7 +2323,7 @@
       if (!p) return;
       // The server drops clip work still waiting for the director, cancels queued and running clips,
       // and drops clips that planning already under way would add. Finished clips are kept.
-      const shot = p.shots[0];
+      const shot = Logic.heroShot(p);
       const before = new Set(shot.videos.filter((v) => ACTIVE.has(v.status)).map((v) => v.id));
       Steps.save(pid, Steps.list(pid).filter((x) => x.t !== "clips"));
       try {
@@ -2330,7 +2344,7 @@
         return;
       }
       if (p.name) document.title = `${p.name} · Example clips · Video Studio`;
-      const shot = p.shots[0];
+      const shot = Logic.heroShot(p);
       if (!shot) { go(`/v/${pid}/images`, { replace: true }); return; }
       const q = queueFor(pid);
       const clips = shot.videos.filter((v) => v.status !== "cancelled" && shown(v));
@@ -2439,7 +2453,7 @@
       const el = h("div", { class: "group-label" });
       return {
         el, update: (it) => {
-          const img = shot.images.find((c) => c.id === it.src) || (state.project && state.project.shots[0].images.find((c) => c.id === it.src));
+          const img = shot.images.find((c) => c.id === it.src) || ((Logic.heroShot(state.project) || { images: [] }).images.find((c) => c.id === it.src));
           setKids(el, img && img.file_url ? h("img", { src: img.file_url, alt: "" }) : null,
             `From the ${img ? modelName(img.model_id) : "approved"} image`);
         },

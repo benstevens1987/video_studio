@@ -4,7 +4,8 @@ Mixed into ``Studio`` (task 06c), the way ``build.py`` is:
 
 * ``model_tier``       quick or heavy. An image model is heavy when one picture takes longer than the
                        setting ``heavy_image_seconds`` (3 minutes) on this Mac: its measured average
-                       (``Settings.record_time``) once there is one, else its ``est_seconds``.
+                       with the model loaded (``tier_seconds``: cold first pictures never count) once
+                       there is one, else its ``est_seconds``.
 * ``image_choices``    before a video's first images: the installed image models to tick, each with its
                        style in a few words and its time per picture, quick ones and stronger ones apart,
                        the ones not installed apart with their download size and command. The last choice
@@ -55,19 +56,30 @@ class ImageRoundsMixin:
         """Quick or heavy on this Mac. Image models: by their time per picture (measured once there is a
         time, else the estimate) against ``heavy_image_seconds``. Video models: their entry's ``tier``."""
         if m and (m.get("kind") == "image" or m.get("family") in ("sdxl", "flux", "zimage", "flux2", "qwen_image")):
-            return tiers.image_tier(self.eta_seconds(m["id"]), self.heavy_image_limit())
+            return tiers.image_tier(self.tier_seconds(m["id"]), self.heavy_image_limit())
         return tiers.tier(m)
 
     def is_heavy_model(self, m: dict | None) -> bool:
         return self.model_tier(m) == tiers.HEAVY
 
     def image_time(self, m: dict) -> dict:
-        """One picture's expected time: ``{eta_seconds, timed, range_seconds}`` (a range only when not timed
-        and the model has one)."""
-        timed = self._stats_for(m["id"]) is not None
+        """One picture's expected time: ``{eta_seconds, timed, range_seconds, load_seconds, first_only}``.
+        ``eta_seconds`` is with the model loaded; ``load_seconds`` how much longer the first picture took
+        while it loaded from disk (when both were timed); ``first_only`` when only first pictures were timed,
+        so ``eta_seconds`` includes the loading. A range only when not timed and the model has one."""
+        st = self._stats_for(m["id"])
+        timed = st is not None
         rng = m.get("est_range_seconds") if not timed else None
         return {"eta_seconds": round(self.eta_seconds(m["id"])), "timed": timed,
-                "range_seconds": list(rng) if rng else None}
+                "range_seconds": list(rng) if rng else None, "load_seconds": round(self.load_seconds(m["id"])),
+                "first_only": bool(timed and not st.get("warm_runs") and st.get("cold_runs")),
+                "loaded": self.is_loaded(m["id"])}
+
+    def round_seconds(self, models: list[dict], n: int) -> float:
+        """``n`` pictures on each model, one after another: each picture's time, plus once per model the
+        time it took to load when it isn't loaded now (measured first pictures, ``load_seconds``)."""
+        return sum(self.eta_seconds(m["id"]) * n + (0 if self.is_loaded(m["id"]) else self.load_seconds(m["id"]))
+                   for m in models)
 
     # -- before the first round -------------------------------------------------------------------
     def _available(self, m: dict, inst) -> bool | None:
@@ -156,7 +168,7 @@ class ImageRoundsMixin:
         heavy = [m for m in models if self.is_heavy_model(m)]
         now_, later = (quick, heavy) if quick else (heavy, [])
         n = self._variations(payload)
-        work = sum(self.eta_seconds(m["id"]) for m in now_) * n
+        work = self.round_seconds(now_, n)
         ahead = self.queue()["total_eta_seconds"]
         return {"model_ids": [m["id"] for m in now_], "later_model_ids": [m["id"] for m in later],
                 "image_count": len(now_) * n, "variations": n, "estimate_seconds": round(work),
@@ -276,7 +288,7 @@ class ImageRoundsMixin:
         out = {"stage": "making" if active else "done", "choices": None, "verdict": verdict,
                "approved": len(approved), "finished": len(done), "active": len(active)}
         quick_last = [m for m in last if not self.is_heavy_model(m)] or last
-        fixes_work = sum(self.eta_seconds(m["id"]) for m in quick_last) * n
+        fixes_work = self.round_seconds(quick_last, n)
         out["fixes"] = {"model_ids": [m["id"] for m in quick_last], "names": [m["name"] for m in quick_last],
                         "image_count": len(quick_last) * n, "estimate_seconds": round(fixes_work),
                         "finishes_in_seconds": round(fixes_work + ahead),
@@ -302,7 +314,7 @@ class ImageRoundsMixin:
         busy = any(c["status"] in ACTIVE for c in mine) or (
             s.get("image_round_waiting") == "stronger" and bool(p.get("busy")))
         t = self.image_time(m)
-        work = self.eta_seconds(m["id"]) * n
+        work = self.round_seconds([m], n)
         return {"state": "busy" if busy else "offer", "add": None,
                 "model": {"id": m["id"], "name": m["name"], "tagline": m.get("tagline"), **t,
                           "license": m.get("license"), "license_url": m.get("license_url")},

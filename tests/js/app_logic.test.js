@@ -472,6 +472,18 @@ test("06c: the chooser runs the quick ticked models now and keeps the stronger o
   assert.equal(L.perImageText(row("k", 75, { timed: true })), "About 1 min per image · Measured on this Mac");
 });
 
+test("06c review: a first image's loading time is said, not hidden, and counted once per model", () => {
+  const cold = row("z", 60, { timed: true, load_seconds: 180 });
+  assert.equal(L.perImageText(cold), "About 1 min per image (the first one about 3 min more, to load the model) · Measured on this Mac");
+  assert.equal(L.perImageText(row("z", 250, { timed: true, first_only: true })),
+    "About 4 min per image (timed only on first images, with loading the model) · Measured on this Mac");
+  const ch = { quick: [cold], heavy: [], variations: 2 };
+  assert.equal(L.chooserPlan(ch, ["z"]).estimate_seconds, 60 * 2 + 180, "the load once, not per picture");
+  assert.equal(L.chooserPlan({ ...ch, quick: [{ ...cold, loaded: true }] }, ["z"]).estimate_seconds, 120, "already loaded");
+  assert.equal(L.strongerLine({ model: { eta_seconds: 300, timed: true, load_seconds: 120 }, image_count: 1 }),
+    "About 5 min per image (the first one about 2 min more, to load the model)");
+});
+
 test("06c: the chooser comes before the first images and nothing starts by itself", async () => {
   let cur = project({}, { concept_id: null, shots: [], concepts: [] });
   const calls = [];
@@ -510,4 +522,13 @@ test("06c: after a round, one notice: fixes when the review finds nothing good e
   assert.equal(L.imageOffer(offer({ stronger: { state: "add", add: { name: "Qwen", download_gb: 40 } } })).kind, "add");
   assert.equal(L.imageOffer(offer({ stronger: { state: "none" } })), null);
   assert.equal(L.strongerLine(offer().stronger), "About 5 min per image, 20 min in total (not timed on this Mac yet)");
+});
+
+test("06c review: the Images screen shows the hero shot, even after shots are moved", () => {
+  const a = { id: "a", images: [] }, b = { id: "b", images: [{ id: "i1" }] };
+  assert.equal(L.heroShot({ hero_shot_id: "b", shots: [a, b] }), b);
+  assert.equal(L.heroShot({ shots: [a, b] }), a, "older projects: the first shot");
+  assert.equal(L.heroShot({ hero_shot_id: "gone", shots: [a, b] }), a);
+  assert.equal(L.heroShot(null), null);
+  assert.equal(L.needsSetup({ hero_shot_id: "b", shots: [a, b] }), false, "the hero has images: no chooser again");
 });

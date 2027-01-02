@@ -508,9 +508,10 @@ ALT_NAMES = {
     "qwen_3_4b.safetensors": {"match": ["qwen_3_4b*.safetensors"], "avoid": ["fp4", "fp8"]},
     "flux-2-klein-4b.safetensors": {"match": ["flux-2-klein-4b*.safetensors"], "avoid": ["base", "9b", "nvfp4", "fp4"]},
     "flux2-vae.safetensors": {"match": ["flux2-vae*.safetensors", "flux2_vae*.safetensors"]},
-    "qwen-image-2512-Q8_0.gguf": {"match": ["qwen-image-2512-q8*.gguf", "qwen-image-2512-q6*.gguf",
-                                            "qwen_image_2512*bf16*.safetensors"],
-                                  "avoid": ["edit", "layered", "lora"]},
+    # Only the GGUF copies: the 40.9 GB bf16 file would stand in for 22 GB, and with the 16.6 GB text encoder it
+    # needs far more memory than the check before each job (min_free_gb 28) allows for.
+    "qwen-image-2512-Q8_0.gguf": {"match": ["qwen-image-2512-q8*.gguf", "qwen-image-2512-q6*.gguf"],
+                                  "avoid": ["edit", "layered", "lora", "bf16", "fp16"]},
     "qwen_2.5_vl_7b.safetensors": {"match": ["qwen_2.5_vl_7b*.safetensors"]},
     "qwen_image_vae.safetensors": {"match": ["qwen_image_vae*.safetensors"]},
     "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors": {

@@ -119,7 +119,10 @@ Big "New video" primary button. An empty state with a short explainer of the wor
   empty grid (`GET /api/projects/<id>/images/choices`): one list with hairline dividers, the whole row
   clickable with a tick box, grouped "Quick models" and "Stronger models · Over 3 min per image". Each row
   has the model's style in a few words and "About N min per image · Not timed on this Mac yet" (or
-  "Measured on this Mac"). Models not installed sit in a collapsed "Not installed (N)" with their download
+  "Measured on this Mac"). A model's first picture also loads it from disk: once that was timed the row says
+  "(the first one about N min more, to load the model)", and a time measured only on first pictures says
+  "(timed only on first images, with loading the model)"; the footer's total counts the loading once per
+  model. Models not installed sit in a collapsed "Not installed (N)" with their download
   size and the command (Copy command); the app never downloads them. The footer (`.action-bar`) says
   "4 images · About 8 min", "1 stronger model saved for later." and has **Make images** (disabled when
   nothing is ticked), which sends `POST …/shots/<sid>/images {models, remember: true}`. Nothing starts by

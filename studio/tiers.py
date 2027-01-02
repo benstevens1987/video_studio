@@ -15,8 +15,9 @@ A video model is heavy when its entry says ``"tier": "heavy"`` (``studio/models.
 ``data/models.json`` for one added without code). Everything else is quick.
 
 An **image** model is quick or heavy by its time per picture on this Mac (task 06c): the average the
-studio measured (``Settings.record_time``) once there is one, else the model's ``est_seconds``, against
-the setting ``heavy_image_seconds`` (3 minutes). So a model that turns out faster on the Mac than guessed
+studio measured with the model already loaded (``Settings.record_time``; a first, cold picture that also
+loaded the model from disk is kept apart and never counts) once there is one, else the model's
+``est_seconds``, against the setting ``heavy_image_seconds`` (3 minutes). So a model that turns out faster on the Mac than guessed
 becomes quick by itself, and one that turns out slower becomes heavy. ``image_tier`` decides it;
 ``Studio.model_tier`` feeds it the time.
 """

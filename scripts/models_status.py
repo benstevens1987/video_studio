@@ -66,9 +66,9 @@ def report(studio: Studio, refresh: bool = True) -> str:
                     lines.append(f"              {x.get('tagline') or ''}")
                     lines.append(f"              {image_time(x)}; licence: {x.get('license', '?')}"
                                  + (f" ({x['license_url']})" if x.get("license_url") else ""))
-                if x.get("tier") == "heavy":
-                    lines.append("              heavy: used only when you choose it (\"Try the stronger model\"); "
-                                 f"licence: {x.get('license', '?')}")
+                if x.get("tier") == "heavy":   # an image model's licence is on its line above already
+                    lines.append("              heavy: used only when you choose it (\"Try the stronger model\")"
+                                 + ("" if kind == "image" else f"; licence: {x.get('license', '?')}"))
                 for sub in x["substitutes"]:
                     lines.append(f"              using your {sub['using']} for {sub['wanted']}")
                     if sub.get("warning"):
@@ -110,7 +110,10 @@ def image_time(x: dict) -> str:
     """"quick, about 2 min a picture (not timed on this Mac yet)"."""
     secs = x.get("avg_seconds") or x.get("est_seconds") or 0
     words = f"about {secs / 60:.0f} min" if secs >= 90 else f"about {secs:.0f} s"
-    return (f"{'stronger (slow)' if x.get('tier') == 'heavy' else 'quick'}, {words} a picture "
+    load = x.get("load_seconds") or 0
+    first = f", the first about {load / 60:.0f} min more to load the model" if load >= 90 else \
+        f", the first about {load:.0f} s more to load the model" if load >= 30 else ""
+    return (f"{'stronger (slow)' if x.get('tier') == 'heavy' else 'quick'}, {words} a picture{first} "
             + ("(measured on this Mac)" if x.get("timed") else "(not timed on this Mac yet)"))
 
 

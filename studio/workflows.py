@@ -207,8 +207,9 @@ def build_image(model: dict, prompt: str, negative: str, seed: int, aspect: str,
         m, clip, vae = out(sampling), out(clip_n), out(vae_n)
         pos = g.add("CLIPTextEncode", text=prompt, clip=clip)
         pos_o = out(pos)
-        if fam == "zimage" or float(p["cfg"]) <= 1.0 and not (negative or model.get("negative")):
-            # Z-Image Turbo runs at cfg 1 (its template zeroes the negative).
+        if (fam == "zimage") or (float(p["cfg"]) <= 1.0):
+            # At cfg 1 or less the sampler ignores the negative (Z-Image Turbo's template and Qwen-Image with
+            # its Lightning LoRA), so it is zeroed as the templates do; a negative counts only above cfg 1.
             neg_o = out(g.add("ConditioningZeroOut", conditioning=out(pos)))
         else:
             neg_o = out(g.add("CLIPTextEncode", text=negative or model.get("negative") or "", clip=clip))

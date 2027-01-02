@@ -3,7 +3,7 @@
 
     python3 scripts/download_models.py --list
     python3 scripts/download_models.py --preset starter          # ~30 GB, quickest way to try everything
-    python3 scripts/download_models.py --preset recommended      # every default model (~110 GB)
+    python3 scripts/download_models.py --preset recommended      # the default models but Qwen-Image (~130 GB)
     python3 scripts/download_models.py --models flux_schnell wan22_ti2v_5b
     python3 scripts/download_models.py --preset all --dry-run
     python3 scripts/download_models.py --models z_image_turbo flux2_klein_4b --yes   # no question
@@ -32,9 +32,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 PRESETS = {
-    "starter": ["dreamshaper_xl_lightning", "juggernaut_xl", "ltxv_2b_distilled", "ultrasharp_4x"],
-    "recommended": None,  # every model marked default
-    "all": "all",
+    "starter": ["dreamshaper_xl_lightning", "juggernaut_xl", "ltxv_2b_distilled", "ultrasharp_4x"],   # ~30 GB
+    "recommended": None,  # every model marked default, except those below (~130 GB)
+    "all": "all",         # ~230 GB
+}
+# Default models the "recommended" preset leaves out, and why (each can still be added with --models).
+NOT_RECOMMENDED = {
+    "qwen_image_2512": "Qwen-Image 2512 is 40 GB and hasn't been tested on a Mac yet; add it when you want the "
+                       "stronger image model: --models qwen_image_2512",
 }
 
 
@@ -85,6 +90,17 @@ def download(url: str, dest: Path, token: str | None) -> None:
     part.replace(dest)
 
 
+def preset_ids(reg, name: str) -> list[str]:
+    """The model ids of a preset: starter's list, every model (all), or the default models minus
+    NOT_RECOMMENDED (recommended)."""
+    preset = PRESETS[name]
+    if preset == "all":
+        return [m["id"] for m in reg.list()]
+    if preset is None:
+        return [m["id"] for m in reg.list() if m.get("default") and m["id"] not in NOT_RECOMMENDED]
+    return list(preset)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--comfy-dir", default=os.environ.get("COMFY_DIR"),
@@ -112,13 +128,10 @@ def main() -> None:
 
     ids = list(args.models)
     if args.preset:
-        preset = PRESETS[args.preset]
-        if preset == "all":
-            ids += [m["id"] for m in reg.list()]
-        elif preset is None:
-            ids += [m["id"] for m in reg.list() if m.get("default")]
-        else:
-            ids += preset
+        ids += preset_ids(reg, args.preset)
+        if args.preset == "recommended":
+            for why in NOT_RECOMMENDED.values():
+                print(f"Left out of the recommended preset: {why}")
     if not ids:
         ap.error("choose --models and/or --preset (or --list)")
     unknown = [i for i in ids if not reg.get(i)]

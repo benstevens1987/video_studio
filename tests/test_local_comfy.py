@@ -379,10 +379,21 @@ class RealTestScriptTests(unittest.TestCase):
         self.assertIn("Z-Image Turbo", out)
         stats = json.loads((self.data / "model_stats.json").read_text())   # the main data folder: the app reads it
         self.assertEqual(set(stats), {"dreamshaper_xl_lightning", "z_image_turbo"})
+        for st in stats.values():   # the first picture loads the model: kept apart from the warm one
+            self.assertEqual((st["cold_runs"], st["warm_runs"]), (1, 1), st)
+        self.assertIn("with loading the model", out)
         report = json.loads((self.data / "real_test" / "last_report.json").read_text())
         page = Path(report["project_dir"]) / "compare.html"
         self.assertIn("<img", page.read_text())
         self.assertFalse(any(s["step"] == "clip" for s in report["steps"]))   # images only
+
+    def test_time_images_one_picture_is_saved_as_a_first_time(self):
+        FakeComfyHandler.files = {"checkpoints": ["DreamShaperXL_Lightning.safetensors"]}
+        code, out = self.run_script("--time-images", "--one-picture")
+        self.assertEqual(code, 0, out)
+        st = json.loads((self.data / "model_stats.json").read_text())["dreamshaper_xl_lightning"]
+        self.assertEqual((st["cold_runs"], st["warm_runs"]), (1, 0), "it never decides quick or stronger")
+        self.assertIn("doesn't decide quick or stronger", out)
 
     def test_time_images_says_which_nodes_an_old_comfyui_lacks(self):
         FakeComfyHandler.files = {"diffusion_models": ["z_image_turbo_bf16.safetensors"],
