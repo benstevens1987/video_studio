@@ -15,6 +15,8 @@ scenario.json: {"mode": ..., "answer": {...}, "login": "chatgpt", "ok_calls": 0,
 help: new (``codex exec --help`` lists --no-subagents and --no-read-memories) | old (it doesn't)
 modes: ok | no_answer_file | bad_answer | not_json | model_unsupported | plan_limit | not_signed_in |
        busy | server_error | offline | sleep | silent | too_old | runs_command | ok_then_limit
+``codex login`` (task 06b) follows "sign_in": {"mode": "ok" | "ok_stay" | "fail" | "hang", "delay": s}
+like the stand-in claude's "login" (it sets "login" to "chatgpt" in scenario.json).
 logins: chatgpt | api_key | none | other | garbage
 """
 import json
@@ -66,12 +68,41 @@ def fail(message: str, code: int = 1) -> int:
     return code
 
 
+def sign_in(sc: dict, args: list) -> int:
+    (HERE / "login.pid").write_text(str(os.getpid()))
+    log({"argv": args, "env": dict(os.environ), "cwd": os.getcwd(), "cwd_listing": os.listdir(os.getcwd()),
+         "pid": os.getpid()})
+    how = sc.get("sign_in") or {}
+    mode = how.get("mode", "ok")
+    print("Starting local login server on http://localhost:1455.")
+    print("If your browser did not open, navigate to this URL to authenticate:\n\nhttps://auth.openai.com/oauth/"
+          "authorize?response_type=code&client_id=x&state=SECRET-STATE-xyz&code_challenge=SECRET", flush=True)
+    if mode == "fail":
+        sys.stderr.write("Error: port 1455 is already in use\n")
+        return 1
+    if mode == "hang":
+        while True:
+            time.sleep(1)
+    time.sleep(how.get("delay", 0.3))
+    fresh = scenario()
+    fresh["login"] = "chatgpt"
+    tmp = HERE / "scenario.json.tmp"
+    tmp.write_text(json.dumps(fresh))
+    tmp.replace(HERE / "scenario.json")
+    print("Successfully logged in", flush=True)
+    if mode == "ok_stay":
+        sys.stdin.read()
+    return 0
+
+
 def main() -> int:
     sc = scenario()
     args = sys.argv[1:]
     if args == ["--version"]:
         print("codex-cli 0.180.0")
         return 0
+    if args == ["login"]:
+        return sign_in(sc, args)
     if args[:2] == ["login", "status"]:
         log({"argv": args, "env": dict(os.environ), "cwd": os.getcwd()})
         time.sleep(sc.get("login_delay", 0))
