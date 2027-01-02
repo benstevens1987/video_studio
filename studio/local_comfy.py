@@ -10,9 +10,10 @@ Nothing here installs, changes or downloads anything. It answers:
 * ``model_folders()``  every folder that install loads models from: its own
   ``models/`` plus the folders in its ``extra_model_paths.yaml`` (e.g. a shared
   models folder used by several installs). When that ComfyUI is running, its own
-  command line counts too: ``--base-directory`` and ``--extra-model-paths-config``
-  are read from ``/system_stats`` (``argv``).
-* ``remember_launch()`` / ``launch_flags()``  keep those two options in
+  command line counts too: ``--base-directory``, ``--models-directory`` (newer
+  ComfyUI: a models folder anywhere, e.g. one shared by several installs) and
+  ``--extra-model-paths-config`` are read from ``/system_stats`` (``argv``).
+* ``remember_launch()`` / ``launch_flags()``  keep those options in
   ``data/comfy_launch.json`` so ``scripts/start.sh`` can start ComfyUI the same way.
 * ``scan_folders()``   the model files in them (``{folder: {relative names}}``,
   the same shape ComfyUI's ``/models/<folder>`` API returns).
@@ -125,7 +126,8 @@ def _install(kind: str, code_dir, base_dir, how: str, port: int = 8188) -> dict:
         "default_port": port,
         "found_by": how,
         "extra_yamls": [],                                # --extra-model-paths-config files it was started with
-        "launch": None,                                   # {base_directory, extra_model_paths_config} if known
+        "launch": None,                                   # {base_directory, models_directory, extra_model_paths_config} if known
+        "matched_by": None,                               # how it was tied to the running ComfyUI (see SURE_MATCHES)
     }
 
 
@@ -264,8 +266,10 @@ def _listener_cwd(port: int) -> str | None:
 def launch_options(argv, cwd=None) -> dict:
     """What a running ComfyUI's command line says about where it reads models from.
 
-    ``{"main": path to main.py | None, "base_directory": str | None, "extra_model_paths_config": [files]}``.
-    Relative paths are resolved against the folder it runs from (``cwd``), else main.py's folder.
+    ``{"main": path to main.py | None, "base_directory": str | None, "models_directory": str | None,
+    "extra_model_paths_config": [files]}``. ``--models-directory`` (newer ComfyUI) replaces
+    ``<base directory>/models`` as the models folder. Relative paths are resolved against the folder
+    it runs from (``cwd``), else main.py's folder.
     """
     argv = [a for a in (argv or []) if isinstance(a, str)]
     main = next((a for a in argv if a.endswith("main.py")), None)
@@ -277,16 +281,17 @@ def launch_options(argv, cwd=None) -> dict:
             p = Path(root) / p
         return os.path.normpath(str(p)) if p.is_absolute() else str(p)
 
-    base, yamls, i = None, [], 0
+    single = {"--base-directory": None, "--models-directory": None}
+    yamls, i = [], 0
     while i < len(argv):
         a = argv[i]
         key, _, inline = a.partition("=")
-        if key == "--base-directory":
+        if key in single:
             v = inline or (argv[i + 1] if i + 1 < len(argv) else "")
             if not inline:
                 i += 1
             if v:
-                base = absolute(v)
+                single[key] = absolute(v)
         elif key == "--extra-model-paths-config":  # nargs="+", and may be given more than once
             if inline:
                 yamls.append(absolute(inline))
@@ -295,19 +300,25 @@ def launch_options(argv, cwd=None) -> dict:
                     i += 1
                     yamls.append(absolute(argv[i]))
         i += 1
-    return {"main": absolute(main) if main else None, "base_directory": base, "extra_model_paths_config": yamls}
+    return {"main": absolute(main) if main else None, "base_directory": single["--base-directory"],
+            "models_directory": single["--models-directory"], "extra_model_paths_config": yamls}
 
 
 def with_launch(install: dict, launch: dict | None) -> dict:
-    """A copy of ``install`` as it was started: its --base-directory and --extra-model-paths-config."""
+    """A copy of ``install`` as it was started: its --base-directory, --models-directory and
+    --extra-model-paths-config. A --models-directory folder is its models folder (and where
+    downloads go), wherever it is."""
     out = dict(install)
     if not launch:
         return out
     if launch.get("base_directory"):
         out["base_dir"] = launch["base_directory"]
         out["models_dir"] = str(Path(launch["base_directory"]) / "models")
+    if launch.get("models_directory"):
+        out["models_dir"] = launch["models_directory"]
     out["extra_yamls"] = list(launch.get("extra_model_paths_config") or [])
     out["launch"] = {"base_directory": launch.get("base_directory"),
+                     "models_directory": launch.get("models_directory"),
                      "extra_model_paths_config": out["extra_yamls"]}
     return out
 
@@ -334,7 +345,9 @@ def running_install(installs: list[dict], comfy_url: str, stats=None, cwd=None) 
 
     def done(i, how):
         # Folder it runs from unknown: relative paths are most likely relative to its code folder.
-        return with_launch(i, launch if cwd or not i.get("code_dir") else launch_options(argv, i["code_dir"])), how
+        out = with_launch(i, launch if cwd or not i.get("code_dir") else launch_options(argv, i["code_dir"]))
+        out["matched_by"] = how
+        return out, how
 
     if launch["main"] and os.path.isabs(launch["main"]):  # launched as /full/path/main.py (or main.py + cwd)
         code = Path(launch["main"]).parent
@@ -408,13 +421,17 @@ def pick_install(comfy_dir=None, comfy_url="http://127.0.0.1:8188", installs=Non
 # -- remembering how ComfyUI was started (for scripts/start.sh) ---------------------
 
 def remember_launch(path, launch: dict | None) -> bool:
-    """Save a running ComfyUI's launch options (``running_launch``) to ``path``, per install folder."""
+    """Save a running ComfyUI's launch options (``running_launch``) to ``path``, per install folder.
+
+    Only call it for a sure match (``SURE_MATCHES``): ``running_launch`` is one by construction.
+    """
     if not launch or not launch.get("code_dir"):
         return False
     p = Path(path)
     data = _read_launches(p)
     key = os.path.realpath(launch["code_dir"])
     entry = {"base_directory": launch.get("base_directory"),
+             "models_directory": launch.get("models_directory"),
              "extra_model_paths_config": launch.get("extra_model_paths_config") or []}
     for k in ("url", "argv"):  # details, kept when known
         if launch.get(k):
@@ -462,7 +479,8 @@ def remember_fresh_install(path, code_dir) -> bool:
     key = os.path.realpath(str(Path(code_dir).expanduser()))
     if isinstance(data.get(key), dict):
         return True
-    data[key] = {"base_directory": None, "extra_model_paths_config": [], "fresh_install": True}
+    data[key] = {"base_directory": None, "models_directory": None, "extra_model_paths_config": [],
+                 "fresh_install": True}
     _write_launches(p, data)
     return True
 
@@ -484,10 +502,28 @@ def launch_flags(launch: dict) -> list[str]:
     flags = []
     if launch.get("base_directory"):
         flags += ["--base-directory", launch["base_directory"]]
+    if launch.get("models_directory"):
+        flags += ["--models-directory", launch["models_directory"]]
     yamls = [y for y in launch.get("extra_model_paths_config") or [] if y]
     if yamls:
         flags += ["--extra-model-paths-config", *yamls]
     return flags
+
+
+def launch_models_dir(launch: dict | None) -> str | None:
+    """The models folder a remembered launch gives ComfyUI, or None if it uses its own models/."""
+    if not launch:
+        return None
+    if launch.get("models_directory"):
+        return launch["models_directory"]
+    if launch.get("base_directory"):
+        return str(Path(launch["base_directory"]) / "models")
+    return None
+
+
+def is_sure_match(install: dict | None) -> bool:
+    """The install was tied to the running ComfyUI for certain, so its launch options may be saved."""
+    return bool(install) and install.get("matched_by") in SURE_MATCHES
 
 
 # -- where an install loads models from ------------------------------------------
@@ -747,7 +783,8 @@ def main(argv=None) -> int:
     ap.add_argument("--remember-fresh-install", metavar="FILE",
                     help="record in FILE that --comfy-dir (just installed) starts with no model-folder options")
     ap.add_argument("--launch-flags", metavar="FILE",
-                    help="print LAUNCH_KNOWN / LAUNCH_ARGS (shell) for --comfy-dir from FILE; exit 4 if never seen")
+                    help="print LAUNCH_KNOWN / LAUNCH_ARGS / LAUNCH_MODELS_DIR (shell) for --comfy-dir from FILE; "
+                         "exit 4 if never seen")
     args = ap.parse_args(argv)
     if args.extra_paths_yaml:
         Path(args.extra_paths_yaml[1]).write_text(extra_paths_yaml(args.extra_paths_yaml[0]))
@@ -770,9 +807,13 @@ def main(argv=None) -> int:
         if got is None:
             print("LAUNCH_KNOWN=0")
             print("LAUNCH_ARGS=()")
+            print("LAUNCH_MODELS_DIR=''")
             return 4
         print("LAUNCH_KNOWN=1")
         print("LAUNCH_ARGS=(" + " ".join(shlex.quote(f) for f in launch_flags(got)) + ")")
+        # The models folder it starts with: --models-directory, else <--base-directory>/models, else ''
+        # (its own models/ folder).
+        print("LAUNCH_MODELS_DIR=" + shlex.quote(launch_models_dir(got) or ""))
         return 0
     try:
         best, installs, why = pick_install(args.comfy_dir, args.comfy_url, search_depth=0 if args.no_search else 3)

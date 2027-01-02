@@ -14,6 +14,7 @@ Director calls run in their own threads and mark the project ``busy``.
 from __future__ import annotations
 
 import copy
+import os
 import threading
 import time
 import traceback
@@ -160,10 +161,13 @@ class Studio:
         launch_file = self.data_dir / local_comfy.LAUNCH_FILE
         if inst and inst.get("launch") is not None:
             # Seen running: remember how it was started, so scripts/start.sh can start it the same way.
-            try:
-                local_comfy.remember_launch(launch_file, {**inst["launch"], "code_dir": inst["code_dir"]})
-            except OSError:
-                pass
+            # Only when it is surely this install (its command line or the folder it runs from), with or
+            # without a comfy_dir setting: a shared version number proves nothing.
+            if local_comfy.is_sure_match(inst):
+                try:
+                    local_comfy.remember_launch(launch_file, {**inst["launch"], "code_dir": inst["code_dir"]})
+                except OSError:
+                    pass
         elif inst:
             # Not running now: use what its command line said last time (e.g. a shared models folder).
             out["install"] = inst = local_comfy.with_launch(inst, local_comfy.remembered_launch(launch_file, inst["code_dir"]))
@@ -182,8 +186,17 @@ class Studio:
         return self._installs
 
     def models_dirs(self) -> list[str]:
-        """The models folders in use on disk (for showing where the studio looked)."""
-        return local_comfy.folder_roots(self.local_install()["folders"])
+        """The models folders in use on disk (for showing where the studio looked). The first is the
+        main one, where downloads go: the models folder setting, else ComfyUI's own models folder
+        (its --models-directory when it was started with one)."""
+        local = self.local_install()
+        roots = local_comfy.folder_roots(local["folders"])
+        setting = (self.settings.get("models_dir") or "").strip()
+        inst = local.get("install")
+        main = str(local_comfy.normalise_models_dir(setting)) if setting else (inst or {}).get("models_dir")
+        if main and Path(main).is_dir():
+            roots = [main] + [r for r in roots if os.path.realpath(r) != os.path.realpath(main)]
+        return roots
 
     def _folders(self) -> set[str]:
         return {f["folder"] for f in self.registry.all_files()}
@@ -215,7 +228,7 @@ class Studio:
                 cache, source = disk, "disk"
             else:
                 cache, source = None, "demo" if demo else "unknown"
-            self._install_info = {"source": source, "models_dirs": local_comfy.folder_roots(local["folders"]),
+            self._install_info = {"source": source, "models_dirs": self.models_dirs(),
                                   "disk": disk, "comfy_install": (local["install"] or {}).get("base_dir"),
                                   "why": local["why"], "ambiguous": local["ambiguous"]}
             self._installed_cache = (time.time(), cache)

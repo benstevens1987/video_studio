@@ -21,13 +21,22 @@ re-fetch the affected project(s). It sends a comment keepalive every 15 s. Recon
 `other` (labels in `GET /api/presets`). The director's concepts and prompts are worded for that kind:
 only adverts get product hero shots, brand colours, ad copy and an end card. When `video_type` is left
 out, empty or `null` on a new project, it is guessed from whole words in the description, with hyphens
-treated as spaces ("short-film" matches "short film"): words that name a kind outright ("short film",
-"music video", "documentary", "explainer", "how to", "tutorial") win first; then advert words ("ad",
-"advert", "advertising", "commercial", "promo"); then a filled-in product or brand means `advert`; then
-weaker hints ("story of", "song", "lyrics", "portrait of"); else `other`. So "a documentary about a
-commercial fishing crew" is a documentary, "music video for my band, no ads" is a music video,
-"a lyrical ad for Aurora cold brew" is an advert, and "the story of our brand" with a product set stays
-an advert. On an update, an empty or `null` `video_type` keeps the current type. Projects saved before
+treated as spaces ("short-film" matches "short film"), in this order:
+1. a kind word describing an advert means `advert` ("an explainer ad", "a documentary-style commercial");
+2. words that name a kind outright ("short film", "music video", "documentary", "explainer", "how to",
+   "tutorial", "social clip", "social post");
+3. advert words ("ad", "advert", "advertising", "commercial", "promo"), unless they are negated:
+   "no ads", "ad-free", "non-commercial", "not an advert" and "without adverts" don't count;
+4. a filled-in product or brand means `advert`;
+5. weaker hints ("story of", "film about", "song", "lyrics", "portrait of", and platforms such as
+   "TikTok" or "reels" for `social`); else `other`.
+
+So "a documentary about a commercial fishing crew" is a documentary, "music video for my band, no ads"
+is a music video, "a 15s TikTok ad for Aurora cold brew" and "an explainer ad for our app" are adverts,
+"an ad-free family vlog" is `other`, "a non-commercial film about my gran" is a short film, and "the story
+of our brand" with a product set stays an advert. The screens never fill in `product` from the
+description; the person can change the guessed kind at any time (PATCH the brief's `video_type`).
+On an update, an empty or `null` `video_type` keeps the current type. Projects saved before
 video types existed, or with an empty `video_type`, load and behave as adverts.
 
 ### Shot planning
@@ -204,7 +213,7 @@ Nothing is ever downloaded by the app. Show the command for one model: `python3 
 ### Projects
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/projects` | Summaries: `[{id, name, created_at, updated_at, stage, aspect_ratio, product, video_type, thumbnail_url, shots, busy, director_cost_usd}]` |
+| GET | `/api/projects` | Summaries: `[{id, name, created_at, updated_at, stage, aspect_ratio, product, video_type, thumbnail_url, shots, busy, failed, director_cost_usd}]`. `failed` is `{step: "images"\|"clips", error}` when the hero shot's work all stopped (every image failed, every clip of the chosen image failed, or the director failed before any image was made), else `null`. |
 | POST | `/api/projects` | `{name?, brief: {...Brief fields}, image_models?, video_models?, auto_concepts?: bool}` → 201 Project. The smallest brief is `{"description": "…"}`. `name` defaults to the product, else the start of the description. With `auto_concepts: true` the director starts on concepts right away. |
 | GET | `/api/projects/<id>` | Full Project. |
 | PATCH | `/api/projects/<id>` | `{name?, brief?: {partial brief}, image_models?, video_models?}`. Changing `video_type` to a different kind without sending `end_card` / `ad_copy` resets those to the new type's defaults; sending the same type again, or an empty/`null` one, leaves them as they are. |

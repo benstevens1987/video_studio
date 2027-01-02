@@ -52,26 +52,38 @@ def new_id() -> str:
 
 # Words that name the kind of video, matched as whole words/phrases against the description
 # when no video_type is given (hyphens count as spaces, so "short-film" matches "short film").
-# STRONG phrases name the kind outright and are checked first, so "a documentary about a
-# commercial fishing crew" is a documentary. Advert words come next, so "a lyrical ad for X" stays
-# an advert. Then a filled-in product or brand means an advert; WEAK words only hint at the kind,
-# so a brief with a product set and "the story of our brand" stays an advert.
-ADVERT_WORDS = ("advert", "adverts", "advertisement", "advertising", "commercial", "ad", "ads", "promo",
-                "promotional")
+# Order:
+#   1. a kind word used to describe an advert ("an explainer ad", "a documentary-style commercial")
+#      means an advert;
+#   2. STRONG phrases name the kind outright, so "a documentary about a commercial fishing crew" is
+#      a documentary;
+#   3. advert words, so "a lyrical ad for X" or "a 15s TikTok ad" is an advert. An advert word that
+#      is negated ("no ads", "ad-free", "non-commercial", "not an advert") doesn't count;
+#   4. a filled-in product or brand means an advert;
+#   5. WEAK words only hint at the kind (a platform such as TikTok is one), so a brief with a product
+#      set and "the story of our brand" stays an advert.
+ADVERT_WORDS = ("advert", "adverts", "advertisement", "advertisements", "advertising", "commercial",
+                "commercials", "ad", "ads", "promo", "promos", "promotional")
 STRONG_TYPE_WORDS = (
     ("music_video", ("music video",)),
     ("explainer", ("explainer", "how to", "tutorial")),
     ("documentary", ("documentary",)),
     ("short_film", ("short film",)),
-    ("social", ("tiktok", "social clip", "social post")),
+    ("social", ("social clip", "social post")),
 )
 WEAK_TYPE_WORDS = (
     ("music_video", ("song", "lyric", "lyrics", "lyrical")),
     ("explainer", ("explain", "explains", "explaining")),
     ("documentary", ("portrait of",)),
     ("short_film", ("film about", "story about", "story of", "narrative")),
-    ("social", ("reel", "reels")),
+    ("social", ("tiktok", "reel", "reels")),
 )
+# Words between a kind word and the advert word it describes ("explainer video ad").
+_KIND_MODIFIERS = r"(?:\s+(?:style|styled|type|video|videos|clip|film))*"
+# Before an advert word: "no ads", "non commercial", "not an ad", "without adverts", "zero ads".
+_NEGATED_BEFORE = re.compile(r"(?<!\w)(?:no|non|not|without|zero|never|anti)(?:\s+(?:an?|any|the))?\s+$")
+# After an advert word: "ad free", "commercial free".
+_NEGATED_AFTER = re.compile(r"^\s+free(?!\w)")
 
 
 def _match_text(text: str) -> str:
@@ -79,9 +91,25 @@ def _match_text(text: str) -> str:
     return (text or "").lower().replace("-", " ")
 
 
+def _word_rx(words) -> str:
+    return r"(?<!\w)(?:" + "|".join(re.escape(_match_text(w)) for w in sorted(words, key=len, reverse=True)) + r")(?!\w)"
+
+
 def _has_word(text: str, words) -> bool:
-    text = _match_text(text)
-    return any(re.search(r"(?<!\w)" + re.escape(_match_text(w)) + r"(?!\w)", text) for w in words)
+    return bool(re.search(_word_rx(words), _match_text(text)))
+
+
+def _advert_words_at(text: str) -> list[re.Match]:
+    """Every advert word in ``text`` that isn't negated."""
+    return [m for m in re.finditer(_word_rx(ADVERT_WORDS), text)
+            if not _NEGATED_BEFORE.search(text[:m.start()]) and not _NEGATED_AFTER.match(text[m.end():])]
+
+
+def _kind_describes_advert(text: str) -> bool:
+    """A kind word right before an advert word: "an explainer ad", "a short film style commercial"."""
+    kinds = [w for _, words in STRONG_TYPE_WORDS for w in words]
+    rx = re.compile(_word_rx(kinds) + _KIND_MODIFIERS + r"\s+$")
+    return any(rx.search(text[:m.start()]) for m in _advert_words_at(text))
 
 
 def _has_advert_fields(brief: dict) -> bool:
@@ -90,14 +118,14 @@ def _has_advert_fields(brief: dict) -> bool:
 
 
 def infer_video_type(brief: dict) -> str:
-    """Guess the kind of video when none was given (see ADVERT_WORDS / STRONG_TYPE_WORDS /
-    WEAK_TYPE_WORDS): strong words, then advert words, then a filled-in product or brand means an
-    advert, then weak words, else 'other'."""
+    """Guess the kind of video when none was given (see the order above ADVERT_WORDS)."""
     text = _match_text(brief.get("description") or "")
+    if _kind_describes_advert(text):
+        return "advert"
     for kind, words in STRONG_TYPE_WORDS:
         if _has_word(text, words):
             return kind
-    if _has_word(text, ADVERT_WORDS):
+    if _advert_words_at(text):
         return "advert"
     if _has_advert_fields(brief):
         return "advert"
@@ -257,6 +285,35 @@ def project_stage(p: dict) -> str:
     return shot_stage(shots[0]) if shots else "concepts"
 
 
+def _all_stopped(cands: list) -> dict | None:
+    """The first failed candidate when none of them finished or is still on its way, else None."""
+    if not cands or any(c["status"] in ACTIVE or c["status"] == "done" for c in cands):
+        return None
+    return next((c for c in cands if c["status"] == "failed"), None)
+
+
+def project_failure(p: dict) -> dict | None:
+    """``{"step": "images" | "clips", "error": str}`` when the hero shot's work all stopped, so the
+    project can't go on by itself (every image failed, every clip of the chosen image failed, or the
+    director failed before any image was made). None otherwise, and never while the director works."""
+    if p.get("busy"):
+        return None
+    shots = p.get("shots") or []
+    shot = shots[0] if shots else None
+    if shot and shot.get("chosen_image_id") and not shot.get("chosen_video_id"):
+        failed = _all_stopped([v for v in shot.get("videos", []) if v.get("source_image_id") == shot["chosen_image_id"]])
+        if failed:
+            return {"step": "clips", "error": failed.get("error") or ""}
+    if shot and not shot.get("chosen_image_id"):
+        failed = _all_stopped(shot.get("images", []))
+        if failed:
+            return {"step": "images", "error": failed.get("error") or ""}
+    err = p.get("last_error")
+    if err and err.get("action") in ("concepts", "image_prompts") and (not shot or (not shot.get("images") and not shot.get("image_prompts"))):
+        return {"step": "images", "error": err.get("message") or ""}
+    return None
+
+
 def find_candidate(p: dict, cid: str):
     for s in p.get("shots", []):
         for c in s["images"] + s["videos"]:
@@ -338,7 +395,8 @@ class ProjectStore:
                 "stage": project_stage(p), "aspect_ratio": p["brief"].get("aspect_ratio"),
                 "product": p["brief"].get("product"), "video_type": video_type_of(p["brief"]),
                 "thumbnail_url": thumb, "shots": len(p.get("shots", [])),
-                "busy": bool(p.get("busy")), "director_cost_usd": p["director_usage"]["cost_usd"]}
+                "busy": bool(p.get("busy")), "failed": project_failure(p),
+                "director_cost_usd": p["director_usage"]["cost_usd"]}
 
     def get(self, pid: str) -> dict | None:
         with self.lock:
