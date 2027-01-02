@@ -27,12 +27,15 @@ ComfyUI docs (no weights were downloaded and combining was not tried on the Mac)
   is fine). bf16 files 7.75 + 8.04 + 0.34 GB, already in models.py (task 06c); runs on PyTorch MPS in
   bf16/fp16 (fp8 doesn't run on the Mac). The ComfyUI template image_flux2_klein_image_edit_4b_distilled
   takes two pictures (one ReferenceLatent each), so it combines 2 things.
-* Qwen-Image-Edit-2511 (Qwen, Apache 2.0: commercial and UK use allowed). Template
-  image_qwen_image_edit_2511, node TextEncodeQwenImageEditPlus: up to 3 pictures. bf16 is about 40.9 GB
-  (too big for most Macs), fp8 about 20.4 GB (doesn't run on MPS); the GGUF Q8_0 (about 21.8 GB, with
-  the 16.6 GB Qwen2.5-VL 7B text encoder and the 0.25 GB VAE) is the Mac route, as for Qwen-Image-2512.
-  An int8-convrot file of it isn't published, so that kind couldn't be checked. It is listed as the
-  stronger option but not wired in yet: its workflow isn't in workflows.py.
+* Qwen-Image-Edit-2511 is not offered. Checked at the source on 2 January 2027 (docs.comfy.org
+  tutorials/image/qwen/qwen-image-edit-2511, the template image_qwen_image_edit_2511.json in
+  Comfy-Org/workflow_templates, and the Hugging Face file lists): Apache 2.0; the template loads
+  qwen_image_edit_2511_fp8mixed.safetensors (20.53 GB) and qwen_2.5_vl_7b_fp8_scaled.safetensors (9.38 GB),
+  both fp8, which doesn't run on this Mac; bf16 is 40.86 GB, int8_convrot 20.50 GB, the unsloth GGUF Q8_0
+  22.35 GB, the VAE 0.25 GB. Its graph (TextEncodeQwenImageEditPlus with up to 3 pictures,
+  FluxKontextMultiReferenceLatentMethod, CFGNorm, ModelSamplingAuraFlow shift 3.1, 40 steps cfg 4) isn't
+  built in workflows.py yet and no Mac-runnable text encoder was found, so it is left out of COMBINERS
+  rather than shown with numbers the app can't stand behind.
 
 More things than a combining model takes: places are left to the words first (the scene prompt
 describes the bar), then any further things are described in words too (``combine_split``).
@@ -57,11 +60,6 @@ COMBINERS = [
      "license": "Apache 2.0: commercial use allowed, including in the UK",
      "template": "image_flux2_klein_image_edit_4b_distilled", "mac": "bf16 runs on PyTorch MPS; fp8 doesn't",
      "size_gb": 16.13, "command": "python3 -m studio.server --download flux2_klein_4b"},
-    {"id": "qwen_image_edit_2511", "name": "Qwen-Image-Edit-2511", "pictures": 3, "quick": False, "wired": False,
-     "license": "Apache 2.0: commercial use allowed, including in the UK",
-     "template": "image_qwen_image_edit_2511", "node": "TextEncodeQwenImageEditPlus",
-     "mac": "GGUF Q8_0 is the Mac route (fp8 doesn't run on MPS; bf16 is 40.9 GB); not tried",
-     "size_gb": 38.65, "url": "https://docs.comfy.org/tutorials/image/qwen/qwen-image-edit-2511"},
 ]
 
 # Objects worth a picture of their own: "a bottle of beer", "a can of cola", "the red trainers".

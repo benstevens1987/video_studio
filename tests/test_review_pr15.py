@@ -233,3 +233,29 @@ class SceneReviewTests(Base):
         from studio.director import _review_schema
         self.assertNotIn("thing_checks", _review_schema(["a"], "image")["properties"])
         self.assertIn("thing_checks", _review_schema(["a"], "image", ["t1"])["properties"])
+
+
+class CombinerListTests(unittest.TestCase):
+    def test_qwen_edit_is_not_offered_until_its_workflow_runs_on_the_mac(self):
+        self.assertEqual([c["id"] for c in T.COMBINERS], ["flux2_klein_4b"])
+        for c in T.COMBINERS:
+            self.assertTrue(c["wired"])
+
+
+class BackAndUndoRemoveTests(Base):
+    def test_undo_remove_brings_back_the_thing_with_its_approval(self):
+        pid, p = self.planned()
+        ref = self.s.refs.add_upload(media.placeholder_png(64, 96, 7), "bottle.png", "image/png")
+        bottle = next(x for x in p["things"]["items"] if x["kind"] == "object")
+        p = self.s.thing_photo(pid, bottle["id"], ref.id)
+        before = [{"id": x["id"], "name": x["name"], "description": x["description"]} for x in p["things"]["items"]]
+        self.s.update_things(pid, {"things": [x for x in before if x["id"] != bottle["id"]]})
+        p = self.s.update_things(pid, {"things": before})
+        back = next(x for x in p["things"]["items"] if x["id"] == bottle["id"])
+        self.assertTrue(back["approved_id"])
+
+    def test_back_from_scenes_to_the_groups(self):
+        pid, p = self.planned()
+        self.s.projects.mutate(pid, lambda p: p["things"].update(status="scenes"))
+        p = self.s.back_to_thing(pid, p["things"]["items"][0]["id"])
+        self.assertEqual(p["things"]["status"], "pictures")

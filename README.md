@@ -516,8 +516,10 @@ build that shows that thing. A one-subject idea ("a red fox exploring a snowy to
 
 Combining models: FLUX.2 klein 4B (Apache 2.0, commercial and UK use allowed; bf16, about 16 GB with its
 text encoder and VAE; runs on PyTorch MPS; its edit template takes 2 pictures) is used when installed.
-Qwen-Image-Edit-2511 (Apache 2.0; up to 3 pictures; fp8 doesn't run on the Mac, GGUF Q8_0 about 22 GB
-plus the 16.6 GB text encoder) is listed as the stronger option but isn't wired in yet. With more things
+Qwen-Image-Edit-2511 has been taken out of the list: its files were checked at the source (docs.comfy.org
+and the Hugging Face file lists, 2 January 2027; Apache 2.0), but ComfyUI's template uses fp8 files
+(qwen_image_edit_2511_fp8mixed, 20.53 GB, and the qwen_2.5_vl_7b_fp8_scaled text encoder, 9.38 GB), fp8
+doesn't run on this Mac, and its workflow isn't built in the app yet. With more things
 than a model takes, the place is left to the words first. No combining model installed: the app says so
 before any picture is made and offers to carry on with one whole-scene prompt. Nothing downloads by itself.
 

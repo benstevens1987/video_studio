@@ -457,15 +457,35 @@ Page one is "What’s the video?": "Your idea" (required; empty says "Tell us wh
 "Mood or style", "Anything to avoid?", "Product", "Brand" and "Closing message". The button is "Continue
 to images". Uploads, links and style or motion references stay on the form as before.
 
-Page two (Images, still step 1 of the bar) reads the idea, then shows "Check what’s in the video before
-you make any pictures." with one editable row per thing (name, how it looks, why), a bin, "Add another",
-"Upload your own" (person rows say "Only use a photo of someone who has agreed to it."; over 25 MB says
-"Choose a photo up to 25 MB."), the count of pictures and the time, and "Make pictures". Each thing is its
-own group: "Approve" (one per group), "Try again" for that thing only, "Replace" after an own photo. When
-every thing is approved: "Make scenes"; scenes appear in the usual image grid and go on to example clips.
-No combining model: a notice with the size and command, "Check again" and "Carry on with one picture of
-the whole scene". One thing (the red fox): no list and no scenes.
+Page two (Images, still step 1 of the bar). The idea is read once, straight after "Continue to images";
+opening the page never calls the director. If reading failed or the director was busy, a notice offers "Try
+again" (and "Make images of the whole idea"). While reading: "<ChatGPT|Claude|The director> is reading your
+idea…".
 
-Not done yet in this run: the design's full layouts for states 03–17 (summary links, Undo on remove and
-reject, per-picture "Ask for a change" field next to a thing picture, the 768/375 px rearrangements),
-and the scene review that compares the scene with the approved pictures.
+Plan (states 03–06): "Check what’s in the video before you make any pictures." A table at 1440 px (icon,
+Name, Description, "Your photo · Optional", bin), stacked rows at 1023 px and under. Rows keep their inputs
+across live updates, so typing and focus survive; every edit sends the whole list as it is on screen, so a
+second edit never undoes the first. The bin removes with Undo in a toast. "Add another" adds a blank row, up
+to 6 ("The list is full: up to 6 things. Remove one to add another."). The image model chooser sits in
+"Image models for these pictures" under the list; the bottom bar has the one "Make pictures" button with
+"N pictures · about X min on this Mac" and "Upload a photo and we’ll use it instead." The old "Make images"
+chooser and its button are hidden while the list is shown.
+
+Choose (07–11): summary cards link to each group ("Choose one", "Approved", "Your photo"), "N of M chosen".
+Each group: title, description, state, then picture cards (model name, "Reject" with Undo, "Approve" /
+"Approved", "Ask for a change" opening a field with "Send": a new picture with the change, the original
+kept) and an "Upload your own" drop tile (wrong type: "That file type can’t be used. Choose a JPG, PNG, GIF,
+WebP, HEIC or AVIF photo."; over 25 MB: "Choose a photo up to 25 MB."; any earlier approval stays). A failed
+picture says "Picture failed" with "Try again" for that picture alone. A thing whose words changed after
+approval says "You changed the words after approving this picture, so it may no longer match." with "Make
+new pictures". Three columns at 1440, two with the upload tile first at 768, one at 375.
+
+Finish (12–17): the bar's button becomes "Make scenes" once every thing is chosen. Scenes appear in the
+usual image grid; above it, a chip per approved thing ("Change") goes back to its group. A scene's card
+lists each thing that doesn't match its approved picture, one plain line each. No combining model: a notice
+with the size and command, "View download" (when the model has a page), "Check again" and "Carry on with
+one picture of the whole scene", and "We’ll use your words alone. The picture may look different." One
+thing (the red fox): no list and no scenes.
+
+Page one still has uploads, links and style or motion references on the form, so nothing that exists today
+became unreachable; moving the upload box to page two as the design shows is not done yet.
