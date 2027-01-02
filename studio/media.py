@@ -235,9 +235,11 @@ def has_filter(ff: str, name: str) -> bool:
             text = r.stdout.decode(errors="replace")
         except (OSError, subprocess.SubprocessError):
             text = ""
-        _FILTERS[ff] = {m.group(1) for m in re.finditer(r"^\s*[T.][S.][C.]\s+(\w+)\s", text, re.M)} if text else None
+        found = {m.group(1) for m in re.finditer(r"^\s*[T.][S.][C.]\s+(\w+)\s", text, re.M)}
+        # Nothing read, or a list in a form this doesn't know (nothing matched): unknown, not "none".
+        _FILTERS[ff] = found or None
     found = _FILTERS[ff]
-    return True if found is None else name in found     # couldn't ask: try drawtext as before
+    return True if found is None else name in found     # unknown: try drawtext as before
 
 
 def _esc(text: str) -> str:

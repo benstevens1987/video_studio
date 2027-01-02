@@ -103,6 +103,15 @@ class StandInTests(unittest.TestCase):
     def test_an_ffmpeg_that_cant_be_asked_is_tried_as_before(self):
         self.assertTrue(media.has_filter(str(self.dir / "missing-ffmpeg"), "drawtext"))
 
+    def test_a_filter_list_that_cant_be_read_is_unknown_and_drawtext_is_tried(self):
+        # ffmpeg answered, but in a form nothing matched (a new layout, or an error): not "no drawtext".
+        for answer in ("Filters:\n  drawtext   V->V   Draw text\n", "Unrecognized option 'filters'.\n"):
+            media._FILTERS.clear()
+            with mock.patch.object(media.subprocess, "run",
+                                   return_value=subprocess.CompletedProcess([], 0, answer.encode(), b"")):
+                self.assertTrue(media.has_filter(str(self.ff), "drawtext"), answer)
+                self.assertTrue(media.has_filter(str(self.ff), "anything"), "unknown: nothing is ruled out")
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg is not installed")
 class RealFfmpegTests(unittest.TestCase):
