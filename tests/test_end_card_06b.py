@@ -155,6 +155,51 @@ class LetteringTests(unittest.TestCase):
         self.assertEqual(media.image_size(png), (1280, 720))
 
 
+class ShortenedTests(unittest.TestCase):
+    """Words too long for the card even at the smallest size: cut at a word, with "...", and said."""
+
+    def test_too_long_is_shortened_at_a_word_with_dots(self):
+        long = " ".join(["COFFEE", "BEANS", "ROASTED"] * 20)
+        s, lines, short = lettering._layout(long, 320, 4, 2)
+        self.assertTrue(short)
+        self.assertEqual(s, 2, "only after the smallest size")
+        self.assertEqual(len(lines), 2)
+        per_line = int(320 * 0.88) // ((lettering.COLS + 1) * 2)
+        self.assertTrue(all(len(x) <= per_line for x in lines), lines)
+        self.assertTrue(lines[-1].endswith("..."))
+        words = set(long.split())
+        for w in " ".join(lines)[:-3].split():
+            self.assertIn(w, words, "whole words only")
+
+    def test_one_word_longer_than_a_line_is_cut(self):
+        s, lines, short = lettering._layout("A" * 200, 320, 4, 2)
+        self.assertTrue(short and lines[-1].endswith("..."))
+        self.assertEqual(len(lines), 2)
+
+    def test_what_fits_is_not_shortened(self):
+        self.assertFalse(lettering._layout("SHOP NOW", 1280, 6, 2)[2])
+
+    def test_the_export_note_says_so(self):
+        _, info = lettering.end_card_png(320, 180, "#102030", "Fresh " * 40, "Go")
+        self.assertEqual(info["shortened"], ["headline"])
+        with tempfile.TemporaryDirectory() as tmp:
+            ff = Path(tmp, "ffmpeg")
+            ff.write_text(f"#!{sys.executable}\n" + FAKE_FFMPEG)
+            ff.chmod(0o755)
+            clip = Path(tmp, "a.mp4")
+            clip.write_bytes(b"x")
+            notes = []
+            media._FILTERS.clear()
+            try:
+                with mock.patch.object(media, "which", lambda c: str(ff) if c == "ffmpeg" else None):
+                    media.export_ad([clip], Path(tmp, "out.mp4"), 320, 180, {"headline": "Fresh " * 40, "cta": "Go"},
+                                    None, shot_seconds=1.0, notes=notes)
+            finally:
+                media._FILTERS.clear()
+        self.assertIn('the headline was too long to fit the card, so it was shortened at a word and ends with "..."',
+                      notes[0])
+
+
 class ExportNoteTests(unittest.TestCase):
     def test_the_note_reaches_the_finished_video(self):
         with tempfile.TemporaryDirectory() as tmp:

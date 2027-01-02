@@ -84,16 +84,51 @@ def _wrap(text: str, per_line: int) -> list[str] | None:
     return lines
 
 
-def _layout(text: str, width: int, scale: int, max_lines: int, min_scale: int = 2) -> tuple[int, list[str]]:
-    """The largest square size up to ``scale`` at which ``text`` fits ``width`` in ``max_lines`` lines."""
+def _layout(text: str, width: int, scale: int, max_lines: int,
+            min_scale: int = 2) -> tuple[int, list[str], bool]:
+    """The largest square size up to ``scale`` at which ``text`` fits ``width`` in ``max_lines`` lines:
+    (size, lines, shortened). Too long even at the smallest size: shortened at a word, with "...".
+    """
     for s in range(max(min_scale, scale), min_scale - 1, -1):
         per_line = max(1, int(width * 0.88) // ((COLS + 1) * s))
         lines = _wrap(text, per_line)
         if lines is not None and len(lines) <= max_lines:
-            return s, lines
+            return s, lines, False
     s = min_scale
-    per_line = max(1, int(width * 0.88) // ((COLS + 1) * s))
-    return s, [text[i:i + per_line] for i in range(0, len(text), per_line)][:max_lines]
+    per_line = max(4, int(width * 0.88) // ((COLS + 1) * s))
+    return s, _shorten(text, per_line, max_lines), True
+
+
+def _shorten(text: str, per_line: int, max_lines: int) -> list[str]:
+    """As many whole words as fit in ``max_lines`` lines of ``per_line`` letters, then "...".
+    Only a single word longer than a whole line is cut inside the word."""
+    lines, cur = [], ""
+    for word in text.split(" "):
+        while len(word) > per_line:            # one word wider than a line: cut, then go on
+            if cur:
+                lines.append(cur)
+                cur = ""
+            lines.append(word[:per_line])
+            word = word[per_line:]
+        if not word:
+            continue
+        if not cur:
+            cur = word
+        elif len(cur) + 1 + len(word) <= per_line:
+            cur += " " + word
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    kept = lines[:max_lines]
+    last = kept[-1]
+    while len(last) + 3 > per_line and " " in last:
+        last = last.rsplit(" ", 1)[0]          # drop whole words to make room for the dots
+    if len(last) + 3 > per_line:
+        last = last[:per_line - 3]
+    kept[-1] = last.rstrip(" .,;:-") + "..."
+    return kept
 
 
 def _hex(color: str) -> bytes:
@@ -107,11 +142,13 @@ def _hex(color: str) -> bytes:
 
 
 def end_card_png(width: int, height: int, color: str, headline: str | None, cta: str | None) -> tuple[bytes, dict]:
-    """The end card as a PNG and what was drawn: ``{"headline": drawn?, "cta": drawn?, "left_off": [...]}``.
-    ``left_off``: "headline" / "cta" that had characters the font can't draw (so weren't drawn)."""
+    """The end card as a PNG and what was drawn:
+    ``{"headline": drawn?, "cta": drawn?, "left_off": [...], "shortened": [...]}``.
+    ``left_off``: "headline" / "cta" that had characters the font can't draw (so weren't drawn).
+    ``shortened``: the ones too long for the card even at the smallest size (cut at a word, with "...")."""
     bg, fg = _hex(color), b"\xff\xff\xff"
     buf = bytearray(bg * (width * height))
-    blocks, info = [], {"headline": False, "cta": False, "left_off": []}
+    blocks, info = [], {"headline": False, "cta": False, "left_off": [], "shortened": []}
     base = max(2, round(max(24, height // 14) * 0.72 / ROWS))
     for key, text, scale, max_lines in (("headline", headline, base, 3), ("cta", cta, max(2, round(base * 0.6)), 2)):
         if not text or not str(text).strip():
@@ -120,7 +157,9 @@ def end_card_png(width: int, height: int, color: str, headline: str | None, cta:
         if t is None or not t.strip():
             info["left_off"].append(key)
             continue
-        s, lines = _layout(t, width, scale, max_lines)
+        s, lines, short = _layout(t, width, scale, max_lines)
+        if short:
+            info["shortened"].append(key)
         blocks.append((s, lines))
         info[key] = True
     gap_lines = lambda s: 3 * s                      # noqa: E731  between lines of one block

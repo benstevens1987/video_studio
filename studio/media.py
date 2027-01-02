@@ -292,11 +292,16 @@ def export_ad(clips: list[Path], out_path: Path, width: int, height: int, end_ca
             inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{END_CARD_SECONDS:g}", "-i", str(card_file)]
             filters.append(f"[{n}:v]scale={width}:{height},fps={fps},format=yuv420p,setsar=1[v{n}]")
             if notes is not None:
-                left = [{"headline": "headline", "cta": "call to action"}[k] for k in drawn["left_off"]]
+                label = {"headline": "headline", "cta": "call to action"}
+                left = [label[k] for k in drawn["left_off"]]
+                short = [label[k] for k in drawn.get("shortened", [])]
                 notes.append("This Mac's ffmpeg can't write text (it has no drawtext filter), so the studio drew the "
                              "end card's words itself in a simple block font"
                              + (f"; the {' and the '.join(left)} had letters that font can't draw, so "
                                 f"{'they were' if len(left) > 1 else 'it was'} left off" if left else "")
+                             + (f"; the {' and the '.join(short)} {'were' if len(short) > 1 else 'was'} too long to fit "
+                                f"the card, so {'they were' if len(short) > 1 else 'it was'} shortened at a word and "
+                                f"ends with \"...\"" if short else "")
                              + ". For the usual lettering, install an ffmpeg with drawtext (brew install ffmpeg).")
         else:
             inputs += ["-f", "lavfi", "-t", f"{END_CARD_SECONDS:g}", "-i", f"color=c=0x{color}:s={width}x{height}:r={fps}"]

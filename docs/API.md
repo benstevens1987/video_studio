@@ -499,8 +499,11 @@ picture, the same colour with the words in white in a built-in block font (capit
 punctuation; accents are dropped), so the finished video is still made, and `note` says so: "This Mac's
 ffmpeg can't write text (it has no drawtext filter), so the studio drew the end card's words itself in a
 simple block font…". Words in a script that font doesn't have (or emoji) are left off the card, and the note
-says which ("the headline had letters that font can't draw, so it was left off"). Show `note` with the
-finished video. With `drawtext`, the end card is made as before.
+says which ("the headline had letters that font can't draw, so it was left off"). Words too long for the
+card even at the smallest size are cut at a word and end with "...", and the note says so ("the headline
+was too long to fit the card, so it was shortened at a word and ends with "...""). When the filter list
+can't be read, drawtext is tried as before. Show `note` with the finished video. With `drawtext`, the end
+card is made as before.
 
 ### Model (from `/api/models`)
 ```jsonc
